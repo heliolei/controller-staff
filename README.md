@@ -92,6 +92,41 @@ The first `./board open` prints the one command that installs Electron, the boar
 newer Ubuntu it ends with two `sudo` steps for Electron's sandbox). Run it, then `./board open` again. The window is
 the same app as in A: go on from its step 3 (the skills are already installed). `./board down` stops the board.
 
+## Uninstall
+
+Remove the skills first, then the app: the script that removes the skills is part of the package and goes with it.
+
+1. Type `/save` in your controllers and close your Claude Code sessions. Removing the app does not end them: they run on
+   in tmux.
+2. Remove the skills. `--dry-run` only shows what would go; the second line does it:
+   ```bash
+   /opt/controller-staff-board/app-root/skill-bundle/install.sh --uninstall --dry-run
+   /opt/controller-staff-board/app-root/skill-bundle/install.sh --uninstall
+   ```
+   This takes the skills and their hooks out of `~/.claude` and puts back any file of yours the install had replaced.
+   If you installed from this repository, run `skill/install.sh --uninstall` there instead.
+3. Remove the app: `sudo apt remove controller-staff-board`. It stops the board and closes its window. If you installed
+   from this repository: `./board down`, then delete the clone, and
+   `~/.local/share/applications/controller-staff-board.desktop` if you had made that launcher.
+
+**Removed the app first?** Clone this repository and run `skill/install.sh --uninstall` in it. It goes by the record the
+install left in `~/.claude/.cs-install/`, so it also removes skills that the app installed.
+
+**What stays, for you to keep or delete:**
+
+- **Your project folders**, with the work orders and notes in `_beacons/`. A workspace's `.claude/settings.json` also keeps
+  two hooks, `reanchor` and `compact-mark`, whose scripts are now gone: delete those two entries if you go on using
+  Claude Code in that folder.
+- **In `~/.claude`**: the list of your workspaces and its log, in `skills/controller-staff/releases/`, and copies of
+  installed files you had edited, in `.cs-install-backup-<time>/`. The rest of `~/.claude` belongs to Claude Code: do not
+  delete the whole folder.
+- **The board's settings, window data and logs**, and the skills' own logs. To delete them all:
+  ```bash
+  rm -rf ~/.config/controller-staff-board ~/.local/share/controller-staff-board \
+         ~/.local/state/controller-staff-board ~/.cache/controller-staff-board
+  rm -rf ~/.config/controller-staff ~/.local/state/controller-staff ~/.local/state/cs ~/.local/state/tmux-guard.log
+  ```
+
 ## Good to know
 
 - **Early software.** Used daily since September 2026, but not yet tried on a fresh machine by

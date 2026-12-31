@@ -79,7 +79,9 @@ read and the health rows are simply absent.
 The package carries a read-only copy of the workflow skills in `app-root/skill-bundle/`; it reaches `~/.claude`
 **only** when the user clicks Install (or an update) on the start page, which runs that `install.sh` after showing its
 dry run. The package's own scripts (postinst / prerm / postrm) never touch `~/.claude`; removing the package leaves the
-installed skills alone (`install.sh --uninstall` removes them).
+installed skills alone. To remove them too, run `/opt/controller-staff-board/app-root/skill-bundle/install.sh --uninstall`
+**before** removing the package: the script goes with it. Afterwards, `skill/install.sh --uninstall` in a clone of this
+repository does the same; it goes by the record in `~/.claude/.cs-install/`, not by the copy that did the install.
 
 The copy comes from this repository's `skill/` by `git archive REF:skill` of one ref (`--skill-ref`, default the
 newest `skill-v*` tag that `skill/sync.sh` writes at each release, else `HEAD`), never from the work tree. `build.sh`
@@ -97,6 +99,8 @@ binary, which is the path both `board` and `server.py` expect. Then `cd` there a
 
 Run-time state stays where the repo version keeps it: `~/.cache/controller-staff-board/` (logs),
 `~/.config/controller-staff-board/` (terminal renderer and font), `~/.local/state/controller-staff-board/` (restart jobs, new sessions).
+Removing (or purging) the package leaves these three and `~/.local/share/controller-staff-board/` in place; the README's
+Uninstall section says how to delete them.
 The three services are transient `systemd --user` units, as before; the package adds no timer or daemon.
 
 ## Known limits of v1

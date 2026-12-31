@@ -2,6 +2,14 @@
 
 Every user-visible change, newest first.
 
+## v0.1.228 · 2027-01-01
+
+**The README says how to uninstall**
+
+[README.md](README.md#uninstall) has an Uninstall section: remove the skills first, then the app, because the script that removes
+the skills goes with the package. It also says what to do if you removed the app first, what stays on your machine, and how to
+delete that too. `packaging/README.md` gives the script's full path and the same order.
+
 ## v0.1.227 · 2027-01-01
 
 **The third-party notices say where FFmpeg's source is, and list what was missing**
