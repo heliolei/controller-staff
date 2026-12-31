@@ -1,0 +1,28 @@
+#!/bin/bash
+# csb-board — launcher of the packaged Controller-Staff Board (B110).
+#
+# The board's own programs (board, csb/server.py, csb/collector.py) take "the directory I live in" as the app root
+# and write board.json there. /opt is read-only, so this launcher builds a per-user writable app root under
+# ~/.local/share and links every read-only piece into it, then runs the repo's own `board` from there. No source
+# change: board sees H=<user root>, server.py / collector.py see ROOT=<user root> (symlinked csb/ is not resolved
+# by os.path.abspath), and both find the Electron binary at the path they expect.
+#
+#   csb-board            open the window (= board open electron; starts the server first if needed)
+#   csb-board <args...>  any `board` subcommand: up | down | status | open | host | ttyd …
+set -e
+OPT="${CSB_OPT:-/opt/controller-staff-board}"   # CSB_OPT: tests only (test/smoke/176-*)
+U="${XDG_DATA_HOME:-$HOME/.local/share}/controller-staff-board/app"
+
+mkdir -p "$U/electron/node_modules/electron/dist"
+# skill-bundle: the workflow skills the package carries (#164); csb/actions.py bundle_dir() looks for <user root>/skill-bundle
+for f in board view.sh csb web assets skill-bundle; do ln -sfn "$OPT/app-root/$f" "$U/$f"; done
+# main.js takes path.resolve(__dirname, '..') as the root: copies (not links) so __dirname is the user root.
+# Every .js the package carries (#176: a list by name missed tray-labels.js, and the tray never came up).
+cp -f "$OPT"/app-root/electron/*.js "$OPT/app-root/electron/package.json" "$U/electron/"
+ln -sfn "$OPT/electron/electron" "$U/electron/node_modules/electron/dist/electron"
+
+export TTYD="${TTYD:-$OPT/bin/ttyd}"
+export PYTHONDONTWRITEBYTECODE=1     # no __pycache__ under /opt (the units inherit this through `board up`)
+cd "$U"
+# no arguments = the menu's Exec (controller-staff-board.desktop): board tells the desktop when the window cannot open (#236)
+if [ $# -eq 0 ]; then CSB_DESKTOP=1 exec "$U/board" open electron; else exec "$U/board" "$@"; fi

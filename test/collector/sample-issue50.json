@@ -1,0 +1,105 @@
+{
+ "source": "constructed from #50: `claude attach 3c17a456` (pid 1987480) in pane controller-staff:3.%1355 shows background session 1529701",
+ "agents": [
+  {
+   "pid": 128038,
+   "name": "issue230-omega-0p1",
+   "cwd": "/Users/demo/workspace/web-app/line3",
+   "sessionId": "s-line3",
+   "status": "idle",
+   "kind": "interactive",
+   "startedAt": 1000
+  },
+  {
+   "pid": 1529701,
+   "name": "controller-staff (3)",
+   "cwd": "/Users/demo/work/controller-staff",
+   "sessionId": "3c17a456-bg",
+   "status": "idle",
+   "kind": "background",
+   "startedAt": 3000,
+   "id": "3c17a456"
+  }
+ ],
+ "panes": [
+  [
+   "web-app",
+   "1",
+   "%45",
+   "63637",
+   "bash"
+  ],
+  [
+   "controller-staff",
+   "3",
+   "%1355",
+   "1987400",
+   "bash"
+  ]
+ ],
+ "proc": {
+  "ppid": {
+   "50": 1,
+   "63637": 50,
+   "128038": 63637,
+   "1068508": 128038,
+   "1529682": 1068508,
+   "1529701": 1529682,
+   "1987400": 50,
+   "1987480": 1987400
+  },
+  "exe": {
+   "128038": "/Users/demo/.local/share/claude/versions/2.1.300",
+   "1068508": "/Users/demo/.local/share/claude/versions/2.1.300",
+   "1529701": "/Users/demo/.local/share/claude/versions/2.1.300",
+   "1987480": "/Users/demo/.local/share/claude/versions/2.1.300"
+  },
+  "cmdline": {
+   "128038": [
+    "claude"
+   ],
+   "1068508": [
+    "claude",
+    "daemon",
+    "run",
+    "--origin",
+    "transient"
+   ],
+   "1529701": [
+    "claude"
+   ],
+   "1987480": [
+    "claude",
+    "attach",
+    "3c17a456"
+   ]
+  },
+  "cwd": {
+   "1987480": "/Users/demo/work/controller-staff"
+  },
+  "start": {
+   "1987480": 4000.0
+  }
+ },
+ "sessions": {},
+ "expected": [
+  {
+   "pid": 128038,
+   "name": "issue230-omega-0p1",
+   "sid": "s-line3",
+   "status": "idle",
+   "cwd": "/Users/demo/workspace/web-app/line3",
+   "target": "web-app:1.%45",
+   "front": null
+  },
+  {
+   "pid": 1529701,
+   "name": "controller-staff (3)",
+   "sid": "3c17a456-bg",
+   "status": "idle",
+   "cwd": "/Users/demo/work/controller-staff",
+   "target": "controller-staff:3.%1355",
+   "front": 1987480
+  }
+ ]
+}

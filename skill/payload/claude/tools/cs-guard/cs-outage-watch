@@ -1,0 +1,18 @@
+#!/bin/bash
+# cs-outage-watch — side monitor for the main tmux server (controller-staff B46, 2026-10-18; user ruling Q4: watch the
+# server as it runs today, restart nothing). Waits on the server's pid (tail --pid: ~1 s after it exits), confirms the
+# socket no longer answers, then runs cs-outage-alert once; afterwards polls every 5 s until a server is back and
+# watches that one. Read-only towards tmux: `display -p` and `has-session`, always with -S.
+S="${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}"
+D="$(cd "$(dirname "$0")" && pwd)"
+unset TMUX TMUX_PANE
+while :; do
+  pid="$(timeout 5 tmux -S "$S" display -p '#{pid}' 2>/dev/null)"
+  if [ -z "$pid" ]; then sleep "${CS_WATCH_POLL:-5}"; continue; fi
+  echo "watching tmux server pid $pid at $S"
+  tail --pid="$pid" -f /dev/null
+  sleep 1
+  timeout 5 tmux -S "$S" has-session 2>/dev/null && continue        # a server answers again (restarted at once): watch it
+  echo "tmux server pid $pid at $S is gone"
+  "$D/cs-outage-alert" "$pid" "$S"
+done

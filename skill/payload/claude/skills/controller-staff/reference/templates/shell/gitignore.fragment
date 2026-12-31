@@ -1,0 +1,10 @@
+# >>> shell-init(v4.27,v5 规则 4):壳内的代码仓、worktree 线、issue 目录各有自己的仓 / 体积,不进壳仓
+# 代码仓(shell-init 的每个 --repo 一行)
+/@REPO@/
+/line*/
+# 员工线工位的容器(B222;/line*/ 盖不住下划线开头的 _lines/)
+/_lines/
+/issues/
+# 实例 bin 是指向 skill 发布版的软链,由 upgrade 管,不入壳仓(v4.32 B93)
+/_beacons/bin/
+# <<< shell-init

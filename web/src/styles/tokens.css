@@ -1,0 +1,86 @@
+/* Design tokens (B78, 1-3 x 2-4): the only place colours, font sizes, radii and shadows come from.
+   Colour roles (24), counted from app.html's 28 variables:
+     surfaces bg panel panel2 pane · line · states hover sel · text fg mute dim · accents acc ask
+     status ok busy warn bad idle · usage meter u-ok u-warn u-over
+     single-use (S1 review): outage (red bar) · veil-fg (text on the restart cover, always dark) · flow-link (delivered
+     message in the flow view) · head-accent (the head workspace's card and cluster)
+   Font sizes: meta 11 · body 12.5 · title 15, plus h1 17. Radii: sm 4 · md 8 · full 999. Shadows: none / card.
+   Spacing is Tailwind's default 4 px scale. Tailwind's own palettes and scales are switched off below, so a value
+   that is not a token does not compile into a class. The five theme blocks keep app.html's palettes as they are. */
+@import "tailwindcss";
+
+:root,:root[data-theme=dark]{--bg:#121211;--panel:#1f1f1d;--panel2:#262623;--pane:#1e1e1e;--line:#36352f;--hover:#2a2a27;--sel:#302b26;--fg:#e8e6e1;--mute:#8e8b85;--dim:#5e5c57;--acc:#d97757;--ask:#e5534b;--ok:#5fb37a;--busy:#5fb37a;--warn:#fb923c;--bad:#ef4444;--idle:#5e5c57;--u-ok:#e5c07b;--u-warn:#e8a06b;--u-over:#ef5350;--outage:#c62828;--veil-fg:#e8e6e1;--flow-link:#60a5fa;--head-accent:#d97757;--card-shadow:0 1px 0 rgba(255,255,255,.04) inset,0 8px 24px rgba(0,0,0,.35);color-scheme:dark}
+:root[data-theme=graphite]{--bg:#1e1f22;--panel:#27292d;--panel2:#2e3035;--line:#3c3f45;--hover:#33363b;--sel:#3a3631;--fg:#e9e9ea;--mute:#9a9ca3;--dim:#6b6e75;--idle:#6b6e75}
+:root[data-theme=slate]{--bg:#1b2027;--panel:#232a33;--panel2:#2a323c;--line:#36404b;--hover:#2e3741;--sel:#3a3a34;--fg:#e6ebf0;--mute:#97a3b0;--dim:#66717e;--idle:#66717e}
+:root[data-theme=light]{--bg:#f4f3ef;--panel:#ffffff;--panel2:#fbfaf7;--line:#dcd9d1;--hover:#f1efe9;--sel:#f6e9df;--fg:#1f1e1b;--mute:#6f6c65;--dim:#a6a39b;--ok:#2f9e5b;--busy:#2f9e5b;--warn:#c2410c;--bad:#dc2626;--idle:#a6a39b;--u-ok:#9a7414;--u-warn:#b8611f;--u-over:#d32f2f;--flow-link:#2563eb;--card-shadow:0 1px 2px rgba(0,0,0,.06),0 6px 18px rgba(0,0,0,.08);color-scheme:light}
+:root[data-theme=sepia]{--bg:#efe7d8;--panel:#f8f2e6;--panel2:#fcf7ee;--line:#d9ccb5;--hover:#f1e8d6;--sel:#f3dfc9;--fg:#2b241b;--mute:#7a6e5c;--dim:#ad9f88;--ok:#3f9a5c;--busy:#3f9a5c;--warn:#c2410c;--bad:#dc2626;--idle:#ad9f88;--u-ok:#9a7414;--u-warn:#b8611f;--u-over:#d32f2f;--flow-link:#2563eb;--card-shadow:0 1px 2px rgba(0,0,0,.06),0 6px 18px rgba(0,0,0,.08);color-scheme:light}
+
+@theme inline {
+  --color-*: initial;
+  --text-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-panel2: var(--panel2);
+  --color-pane: var(--pane);
+  --color-line: var(--line);
+  --color-hover: var(--hover);
+  --color-sel: var(--sel);
+  --color-fg: var(--fg);
+  --color-mute: var(--mute);
+  --color-dim: var(--dim);
+  --color-acc: var(--acc);
+  --color-ask: var(--ask);
+  --color-ok: var(--ok);
+  --color-busy: var(--busy);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-idle: var(--idle);
+  --color-u-ok: var(--u-ok);
+  --color-u-warn: var(--u-warn);
+  --color-u-over: var(--u-over);
+  --color-outage: var(--outage);
+  --color-veil-fg: var(--veil-fg);
+  --color-flow-link: var(--flow-link);
+  --color-head-accent: var(--head-accent);
+  --color-white: #fff;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  /* shadcn's names, so its component sources read unchanged; each is one of the roles above */
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--fg);
+  --color-popover: var(--panel);
+  --color-popover-foreground: var(--fg);
+  --color-primary: var(--acc);
+  --color-primary-foreground: #fff;
+  --color-secondary: var(--panel2);
+  --color-secondary-foreground: var(--fg);
+  --color-muted: var(--panel2);
+  --color-muted-foreground: var(--mute);
+  --color-accent: var(--hover);
+  --color-accent-foreground: var(--fg);
+  --color-destructive: var(--bad);
+  --color-border: var(--line);
+  --color-input: var(--line);
+  --color-ring: var(--acc);
+
+  --text-meta: 11px;
+  --text-meta--line-height: 1.4;
+  --text-body: 12.5px;
+  --text-body--line-height: 1.45;
+  --text-title: 15px;
+  --text-title--line-height: 1.35;
+  --text-h1: 17px;
+  --text-h1--line-height: 1.3;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-full: 999px;
+
+  --shadow-card: var(--card-shadow);
+}

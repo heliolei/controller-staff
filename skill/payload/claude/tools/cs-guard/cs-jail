@@ -1,0 +1,16 @@
+#!/bin/sh
+# cs-jail <command> [args…] — run a test that touches tmux / processes so that it cannot reach anything outside itself
+# (controller-staff B46, 2026-10-18; measured in the maintainers' design notes):
+#   - /tmp/tmux-$UID is an empty tmpfs: the main tmux server's socket does not exist in here; `tmux -L t52 …` works
+#     and lives only in here
+#   - $XDG_RUNTIME_DIR/cc-socks hidden: no messages to other Claude sessions
+#   - the user systemd manager and the session bus are hidden (no systemctl --user / systemd-run / notify-send):
+#     a transient unit would run OUTSIDE the jail. CS_JAIL_BUS=1 keeps the session bus, for a notify-send test only.
+#   - own PID namespace: kill / pkill / killall only see processes started inside the jail
+#   - TMUX / TMUX_PANE unset
+# Everything else (files, network, the board's HTTP port) is the normal machine.
+U=$(id -u); R=/run/user/$U
+bus="--ro-bind /dev/null $R/bus"; [ "$CS_JAIL_BUS" = 1 ] && bus=""
+exec bwrap --dev-bind / / --proc /proc --unshare-pid --die-with-parent \
+  --perms 0700 --tmpfs "/tmp/tmux-$U" --tmpfs "$R/cc-socks" --tmpfs "$R/systemd" $bus \
+  --unsetenv TMUX --unsetenv TMUX_PANE -- "$@"

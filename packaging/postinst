@@ -1,0 +1,5 @@
+#!/bin/sh
+# Electron's SUID sandbox helper must be root-owned 4755, or the window refuses to start.
+set -e
+chmod 4755 /opt/controller-staff-board/electron/chrome-sandbox || true
+exit 0

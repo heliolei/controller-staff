@@ -1,0 +1,6 @@
+#!/bin/sh
+# Python writes __pycache__ next to the shipped .py files; dpkg does not know them, so remove them on the way out.
+set -e
+rm -rf /opt/controller-staff-board/app-root/csb/__pycache__
+rmdir /opt/controller-staff-board/app-root/csb /opt/controller-staff-board/app-root /opt/controller-staff-board 2>/dev/null || true
+exit 0

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# 壳仓 pre-commit(v4.27,v5 规则 4;skill controller-staff reference/templates/shell,shell-init 装):
+#   拒 gitlink(index 里 mode 160000 = 把代码仓 / worktree 当子模块提交了,壳不用 submodule)
+#   拒单文件 > 10 MB(大文件住 ~/data/<项目>/,仓里只放指针;阈值 SHELL_MAX_MB)
+# 确需放行:git commit --no-verify(事后在流水记一句为什么)。
+set -uo pipefail
+max=$(( ${SHELL_MAX_MB:-10} * 1024 * 1024 )); bad=0
+while read -r mode _ _ path; do
+  [[ $mode == 160000 ]] && { echo "pre-commit: 拒 gitlink $path(代码仓 / worktree 不进壳仓;git rm --cached $path 并在 .gitignore 加 /$path/)" >&2; bad=1; }
+done < <(git ls-files -s)
+while IFS= read -r -d '' f; do
+  s=$(git cat-file -s ":$f" 2>/dev/null) || continue
+  (( s > max )) && { echo "pre-commit: 拒大文件 $f($(awk -v s=$s 'BEGIN{printf "%.1f", s/1048576}') MB > ${SHELL_MAX_MB:-10} MB;放 ~/data/<项目>/,仓里留指针)" >&2; bad=1; }
+done < <(git diff --cached --name-only --diff-filter=AMC -z)
+exit $bad

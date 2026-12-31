@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""verify-delivery —— 逐条跑工单「完成判据」里的 `验:<命令>`(N4,2026-10-02 A 批;出处 /goal 文档:判据写成命令)。
+
+用法: verify-delivery [<assignment.md>] [--timeout 秒(缺省 120)] [--dry]
+  缺省工单:本目录是员工线 ⇒ 门禁(boot-report --gate)给出的 <信标>/<角色>/assignment.md。
+  判据写法(工单模板「完成判据」格,每条一个子项):
+    - C1 <判据一句> · 验:`<命令>`     ⇒ 在工作区根用 bash 跑,退出 0 = 过
+    - C2 <判据一句> · 人审             ⇒ 不跑,列为人审(写不成命令的诚实标出来);「验:人审…」同义(v4.21)
+  没写「验:」的子项一律算人审。命令只读为宜:它会被员工和总控各跑一遍。
+  v4.89:旧写法「验:」后不带反引号的,不再整段当 bash 跑 —— 与下面宽写法同一套筛选:只放行整段是只读白名单命令的
+  (test / ls / grep / cat …,后面不能再跟别的文字),人话、写操作开头、重定向一律列人审并写原因;带反引号的照跑不变。
+  v4.88:上面的写法一条命令都认不出时,再认 dispatch kv() 口径的三种 ——`## 完成判据` 标题下的列表、行首裸「完成判据:」、
+  「- 完成判据: … · 验:`…`」行内(可多条);只认紧跟「验:」的反引号命令,或不带反引号的只读白名单命令(ls / test / grep / cat …);
+  占位符 <…>、写操作(rm / mv / git 写 / sed -i / 重定向写文件 / 发版派工 …)一律不认,列人审并在 --dry 里写原因。
+输出: 终端 ≤5 行(总账一行 + 没过的前 4 条);每条命令的全量输出进 <信标>/<角色>/_runs/verify-<时间>.log。
+退出码: 0 全过(可有人审)· 1 有没过 · 2 一条「验:」都没有 · 4 用法 / 找不到工单。 --dry 只列不跑。
+"""
+import os, re, subprocess, sys, time
+
+SKILL_BIN = os.path.dirname(os.path.realpath(__file__))
+
+
+def die(msg, code=4):
+    print(f'verify-delivery: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+args = sys.argv[1:]
+timeout, dry, path = 120, False, None
+while args:
+    a = args.pop(0)
+    if a == '--timeout' and args:
+        timeout = int(args.pop(0))
+    elif a == '--dry':
+        dry = True
+    elif a in ('-h', '--help'):
+        print(__doc__); sys.exit(0)
+    elif not path and not a.startswith('-'):
+        path = a
+    else:
+        die(f'未知参数 {a}')
+
+gate = {}
+r = subprocess.run([os.path.join(SKILL_BIN, 'boot-report'), '--gate', 'boot'], capture_output=True, text=True)
+if r.returncode == 0:
+    gate = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
+if not path:
+    if not gate or gate.get('role') in (None, 'controller'):
+        die('不在员工线目录,要给工单路径:verify-delivery <assignment.md>')
+    path = os.path.join(gate['beacons'], gate['role'], 'assignment.md')
+if not os.path.isfile(path):
+    die(f'找不到工单 {path}')
+path = os.path.realpath(path)
+# 工作区根 = 工单所在 _beacons 的上一级(表式实例取门禁的 root)
+bdir = os.path.dirname(os.path.dirname(path))
+root = gate.get('root') if gate.get('beacons') and os.path.realpath(gate['beacons']) == bdir else os.path.dirname(bdir)
+
+# v4.88(Orca 复核 #1b):旧写法一条命令都认不出 ⇒ 再按 dispatch kv() 的口径找「完成判据」格 ——
+#   `## 完成判据` 标题 · 行首裸 `完成判据:` · `- 完成判据: … · 验:`…`` 行内(同一行可多条,「;」分开)· 格下不缩进的 `- …` / `验:…` / `· 验:…` 行。
+# 宽写法只认安全的:命令须紧跟「验:」用反引号包住(或不带反引号但整段是只读白名单命令);占位符 `<…>`、写操作、重定向写文件 ⇒ 不认,列人审并注明原因。
+RO_HEAD = r'(?:ls|test|\[|grep|cat|head|tail|wc|readlink|stat|file|diff|cmp|sha256sum|du|realpath)'
+UNSAFE = [
+    (r'<[^<>\s]+>', '占位符'),
+    (r'(^|[^0-9&<>-])>{1,2}\s*(?!&|/dev/null)', '重定向写文件'),
+    (r'(^|[\s;&|(`])(rm|rmdir|mv|cp|ln|mkdir|touch|tee|truncate|dd|chmod|chown|kill|pkill|killall|shred|install|rsync|scp)(\s|$)', '写操作'),
+    (r'\bsed\s+(-\S*\s+)*-i', '写操作 sed -i'),
+    (r'\bgit\s+(-C\s+\S+\s+)?(commit|push|add|reset|checkout|switch|rebase|merge|tag|pull|fetch|stash|clean|rm|mv|restore|cherry-pick|revert|am|apply|init|clone|gc|prune|worktree\s+(add|remove|prune)|branch\s+-[dDmM]|remote\s+(add|remove|set-url|rename))\b', '写操作 git'),
+    (r'--frozen-accept|--freeze\b', '写操作 冻结'),
+    (r'\bsystemctl\b(?!.*\b(is-active|is-enabled|status|show|list-\S+)\b)', '写操作 systemctl'),
+    (r'\b(curl|wget)\b.*(-X\s*(POST|PUT|DELETE|PATCH)|--data|\s-d\s|-o\s|-O\b)', '写操作 网络'),
+    (r'\bgh\b(?!\s+(issue|pr|repo|run|release|label)\s+(view|list|status|diff|checks)\b)', '写操作 gh(只认 view / list)'),
+    (r'\bfind\b.*\s-(delete|exec|execdir|ok|fprint\S*)\b', '写操作 find'),
+    (r'\bxargs\b', '写操作 xargs'),
+    (r'\bawk\b.*\bsystem\s*\(', '写操作 awk system'),
+    (r'(^|\s)(dispatch|release-smoke)\b(?!.*(--check|\shead\b|\scurrent\b|\sv\d))', '写操作(派工 / 发版只认 --check / head)'),
+    (r'\bsudo\b|\bpkexec\b', '提权'),
+    (r'(^|[\s;&|(])(python[0-9.]*|pytest|bash|sh|zsh|make|cmake|npm|npx|node|cargo|gfortran|gcc|mpirun|srun|uv|conda|pip[0-9.]*)(\s|$)', '跑程序(非只读)'),
+    (r'\b(sbatch|scancel|apptainer|singularity|ssh)\b', '跑作业 / 远程'),
+]
+RO_CMDS = {'ls', 'test', '[', 'grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'readlink', 'stat', 'file', 'diff', 'cmp',
+           'sha256sum', 'md5sum', 'du', 'df', 'realpath', 'basename', 'dirname', 'cd', 'cut', 'sort', 'uniq', 'awk', 'sed', 'tr',
+           'echo', 'printf', 'true', 'false', 'find', 'git', 'gh', 'pdfinfo', 'jq', 'date', 'column', 'xargs', 'comm', 'nl'}
+RO_TOOLS = {'beacon-size', 'check-pointers', 'sessions-here', 'boot-report', 'release-status', 'release-smoke', 'line-metrics',
+            'boot-cost', 'issue-titles', 'metrics', 'dispatch'}  # 以路径调用的本 skill 只读工具;写法限制见 UNSAFE
+CJK = re.compile(r'[　-〿㐀-鿿＀-￯]')
+
+
+def shell_segments(c):
+    segs, cur, q, i = [], '', None, 0
+    while i < len(c):
+        ch = c[i]
+        if q:
+            cur += ch
+            if ch == '\\' and q == '"' and i + 1 < len(c):
+                cur += c[i + 1]; i += 1
+            elif ch == q:
+                q = None
+        elif ch in '\'"':
+            q = ch; cur += ch
+        elif ch == '\\' and i + 1 < len(c):
+            cur += c[i:i + 2]; i += 1
+        elif c.startswith(('&&', '||', '$(', '<('), i):
+            segs.append(cur); cur = ''; i += 1
+        elif ch in ';|(`':
+            segs.append(cur); cur = ''
+        else:
+            cur += ch
+        i += 1
+    segs.append(cur)
+    return segs
+
+
+def wide_cmd(after):
+    """「验:」后的文字 ⇒ (命令, None) 或 (None, 不认的原因);人审 ⇒ (None, None)。"""
+    a = after.strip()
+    if not a or re.match(r'^人审', a):
+        return None, None
+    bt = re.match(r'`([^`]+)`', a)
+    if bt:
+        c = bt.group(1).strip()
+    else:
+        c = re.split(r'\s+[··]\s+|[;;。]', a)[0].strip()
+        if not re.match(RO_HEAD + r'(\s|$)', c) or CJK.search(c) or '`' in c or '$(' in c:
+            return None, '无反引号的文字'
+    if c.startswith('-') or not re.match(r'^[\w./~$\[(!]', c):
+        return None, '不像命令'
+    for seg in shell_segments(c):  # 每段(&& || ; | $( <( 切开,引号内不切)的第一个词须在只读白名单里
+        w = seg.strip().lstrip('!').strip().split()
+        if not w:
+            continue
+        w0 = w[0]
+        tool = os.path.basename(w0)
+        if '/' in w0 and tool in RO_TOOLS:
+            continue
+        if w0 not in RO_CMDS:
+            return None, f'命令不在只读白名单({w0[:20]})'
+    for pat, why in UNSAFE:
+        if re.search(pat, c):
+            return None, why
+    return c, None
+
+
+# 取「完成判据」格:从该行起,到下一个顶层「- **字段**」为止(旧写法 —— 认出 ≥1 条命令就只用它,结果与 v4.87 逐字同)
+lines = open(path, encoding='utf-8', errors='replace').read().splitlines()
+start = next((i for i, l in enumerate(lines) if re.match(r'^[-*]\s+\**完成判据', l)), None)
+items, old_msg = [], None  # items: (标签, 判据, 命令或 None[, 不认的原因])
+if start is None:
+    old_msg = f'{path} 没有「完成判据」格'
+else:
+    block = []
+    for l in lines[start + 1:]:
+        if re.match(r'^[-*]\s+\*\*', l):
+            break
+        if re.match(r'^\s+[-*]\s+', l):
+            block.append(re.sub(r'^\s+[-*]\s+', '', l).strip())
+        elif block and l.strip():  # 续行
+            block[-1] += ' ' + l.strip()
+    for k, t in enumerate(block, 1):
+        m = re.search(r'(?:^|·)\s*验[::]\s*(.+)$', t)  # 「验:」须在行首或「·」后,正文里提到「验:」不算
+        cmd, why = None, None
+        if m:
+            c = m.group(1).strip()
+            bt = re.match(r'`([^`]+)`', c)
+            if bt:  # 反引号命令:照跑,与 v4.88 逐字同
+                cmd = bt.group(1)
+            elif not re.match(r'^人审', c):  # v4.21:「验:人审…」不是命令,列为人审
+                # v4.89:不带反引号 ⇒ 走宽写法同一套筛选(只放行只读白名单);以前整段当 bash 跑:人话误报没过、真命令开头的句子真执行
+                cmd, why = wide_cmd(c)
+                if cmd and cmd != c:
+                    cmd, why = None, '无反引号的文字(命令后还有别的)'
+        lab = re.match(r'^(C\d+|N\d+)\b', t)
+        body = re.sub(r'^(C\d+|N\d+)\s*', '', re.sub(r'\s*(?:^|·)\s*验[::].*$', '', t))
+        items.append((lab.group(1) if lab else f'#{k}', body[:60], cmd, why))
+    if not any(it[2] for it in items):
+        nwhy = sum(1 for it in items if it[3])
+        old_msg = (f'{len(items)} 条判据,没有一条写「验:<命令>」⇒ 全部人审(工单模板「完成判据」格)'
+                   + (f';其中 {nwhy} 条「验:」后是不带反引号的文字,不当命令跑' if nwhy else ''))
+
+def wide_items():
+    hdr = re.compile(r'^(?:[-*]\s+\**完成判据\**|#+\s*完成判据\b[^::]*?|\**完成判据\**)\s*(?:[(（][^)）]*[)）])?\s*[::]?\**\s*(.*)$')
+    s = next((i for i, l in enumerate(lines) if hdr.match(l)), None)
+    if s is None:
+        return []
+    kind = 'head' if lines[s].startswith('#') else 'line'
+    texts = []  # 每段判据文字
+    first = hdr.match(lines[s]).group(1).strip()
+    if first:
+        texts.append(first)
+    for l in lines[s + 1:]:
+        if re.match(r'^#', l):
+            break
+        if re.match(r'^[-*]\s+\*\*', l):
+            break
+        mf = re.match(r'^[-*]?\s*([^\s·::`]{1,14})\s*[::]', l)  # 顶层下一字段(禁区: / - 档位: …);C1: / N2: 是判据标签
+        if mf and not l[:1].isspace() and not re.match(r'^(C|N)\d+$|^验$', mf.group(1)):
+            break
+        if not l.strip():
+            continue
+        if kind == 'line' and not l[:1].isspace() and not re.match(r'^([-*]\s+|[··]\s*验|验[::])', l):
+            break  # 裸写法下非列表、非「验」的顶层行 = 格结束
+        st = l.strip()
+        if re.match(r'^[-*]\s+', st):
+            texts.append(re.sub(r'^[-*]\s+', '', st))
+        elif re.match(r'^[··]?\s*验[::]', st):
+            texts.append(st)
+        elif texts:
+            texts[-1] += ' ' + st
+    out = []
+    for t in texts:
+        ms = list(re.finditer(r'(?:^|[··;;]|。)\s*验[::]\s*', t))
+        if not ms:
+            out.append((t, None, None))
+            continue
+        prev = 0
+        for j, m in enumerate(ms):
+            end = ms[j + 1].start() if j + 1 < len(ms) else len(t)
+            body = t[prev:m.start()].strip(' ·;;。') or (out[-1][0] if out else '')
+            cmd, why = wide_cmd(t[m.end():end])
+            out.append((body, cmd, why))
+            prev = end
+    res = []
+    for k, (body, cmd, why) in enumerate(out, 1):
+        lab = re.match(r'^(C\d+|N\d+)\b', body)
+        res.append((lab.group(1) if lab else f'#{k}', re.sub(r'^(C\d+|N\d+)\s*', '', body)[:60], cmd, why))
+    return res
+
+
+if old_msg:
+    w = wide_items()
+    if any(it[2] for it in w):
+        items, old_msg = w, None
+if old_msg:
+    print(f'verify-delivery: {old_msg}', file=sys.stderr) if start is None else print(f'verify-delivery: {old_msg}')
+    sys.exit(2)
+if dry:
+    for it in items:
+        lab, t, c = it[:3]
+        why = it[3] if len(it) > 3 else None
+        print(f'{lab:5} {"验 " + c if c else "人审" + (f"(不认:{why})" if why else "")}')
+    sys.exit(0)
+
+runs = os.path.join(os.path.dirname(path), '_runs')
+os.makedirs(runs, exist_ok=True)
+log = os.path.join(runs, time.strftime('verify-%Y%m%d-%H%M%S.log'))
+res = []
+with open(log, 'w') as fh:
+    fh.write(f'# verify-delivery {time.strftime("%F %T")} · 工单 {path} · cwd {root}\n')
+    for it in items:
+        lab, t, c = it[:3]
+        if not c:
+            why = f'(不认:{it[3]})' if len(it) > 3 and it[3] else ''
+            res.append((lab, t, '人审', None)); fh.write(f'\n## {lab} 人审{why} · {t}\n'); continue
+        t0 = time.time()
+        try:
+            p = subprocess.run(['bash', '-c', c], cwd=root, capture_output=True, text=True, timeout=timeout)
+            st, out = ('过' if p.returncode == 0 else f'没过(退出 {p.returncode})'), p.stdout + p.stderr
+        except subprocess.TimeoutExpired as e:
+            st, out = f'没过(超时 {timeout}s)', str(e)
+        res.append((lab, t, st, c))
+        fh.write(f'\n## {lab} {st} · {time.time() - t0:.1f}s · {t}\n$ {c}\n{out[-4000:]}\n')
+
+ok = sum(1 for r in res if r[2] == '过'); bad = [r for r in res if r[2].startswith('没过')]; hum = sum(1 for r in res if r[2] == '人审')
+print(f'verify-delivery:{"全过" if not bad else "有没过"} · 过 {ok} · 没过 {len(bad)} · 人审 {hum} · 日志 {log}')
+for lab, t, st, c in bad[:4]:
+    print(f'  {lab} {st} · {t} · $ {c[:60]}')
+sys.exit(1 if bad else 0)

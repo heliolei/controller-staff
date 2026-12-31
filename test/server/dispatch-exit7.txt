@@ -1,0 +1,8 @@
+dispatch: warn 完成判据没有一条「验:<命令>」⇒ 交付只能人审(N4;模板「完成判据」格,bin/verify-delivery 跑)
+check: role=monitor class=T dir=/Users/u/ws/_lines/monitor live_pid=- wake=- shell=- reading=- verdict=n/a order=/Users/u/ws/_beacons/monitor/assignment.md 252B title=test order
+check: tmux 名 mon-test
+check: 算力 scope CPUWeight=20 + nice 10
+check: 会话名 mon-test(开线 --name)
+check: 模型 sonnet/medium(非默认 ⇒ 不开线,退出 7,等用户手动开)
+  当前终端:cd /Users/u/ws/_lines/monitor && claude --permission-mode bypassPermissions --name mon-test --remote-control-session-name-prefix monitor --model sonnet --effort medium
+  tmux 新会话:tmux new-session -s mon-test -c /Users/u/ws/_lines/monitor '/Users/u/.claude/skills/controller-staff/reference/bin/line-hold claude --permission-mode bypassPermissions --name mon-test --remote-control-session-name-prefix monitor --model sonnet --effort medium'

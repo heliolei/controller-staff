@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""issue-titles — 检查 GitLab issue 标题是否以自己的 #序号 开头(用户规矩:先建单拿号,再把标题改成「#N · …」)。
+用法: issue-titles [--all] [--since YYYY-MM-DD]   默认只查 opened;退出 1 = 有违规。
+修法提示: 子单写「#N · Part of #M: …」(10-14 起;标题全英文、只写问题)。
+token 顺序:GITLAB_TOKEN 环境变量 → ~/.claude.json 里 GitLab MCP 的 token → glab 配置;都没有则退出 2,改用 MCP list_issues 手查。"""
+import os,sys,json,re,urllib.request,urllib.parse
+PROJ='your-gitlab-user%2Fappsim'
+tok=os.environ.get('GITLAB_TOKEN') or os.environ.get('GITLAB_PRIVATE_TOKEN')
+if not tok:  # 与 GitLab MCP 同一把 token(~/.claude.json mcpServers.gitlab-com.env)
+    try:
+        cj=json.load(open(os.path.expanduser('~/.claude.json')))
+        tok=(cj.get('mcpServers',{}).get('gitlab-com',{}).get('env',{}) or {}).get('GITLAB_PERSONAL_ACCESS_TOKEN')
+    except Exception: pass
+if not tok:
+    try:
+        import yaml
+        cfg=yaml.safe_load(open(os.path.expanduser('~/.config/glab-cli/config.yml')))
+        tok=cfg['hosts']['gitlab.com']['token']
+    except Exception: pass
+state='all' if '--all' in sys.argv else 'opened'
+q={'state':state,'per_page':'100','scope':'all'}
+if '--since' in sys.argv: q['updated_after']=sys.argv[sys.argv.index('--since')+1]+'T00:00:00Z'
+url='https://gitlab.com/api/v4/projects/%s/issues?%s'%(PROJ,urllib.parse.urlencode(q))
+req=urllib.request.Request(url,headers={'PRIVATE-TOKEN':tok} if tok else {})
+try: data=json.load(urllib.request.urlopen(req,timeout=30))
+except Exception as e: print('issue-titles: 拉不到列表(%s);没有 token 时改用 GitLab MCP list_issues 手查'%e); sys.exit(2)
+bad=[]
+for it in data:
+    m=re.match(r'^#(\d+)\b',it['title'])
+    if not m or int(m.group(1))!=it['iid']: bad.append(it)
+if not bad: print('issue-titles: %d 条 %s,标题全部以自己的 #序号 开头 ✓'%(len(data),state)); sys.exit(0)
+print('issue-titles: %d/%d 条违规(标题不以自己的 #序号 开头):'%(len(bad),len(data)))
+for it in sorted(bad,key=lambda x:-x['iid']): print('  #%d [%s] %s'%(it['iid'],it['state'],it['title'][:80]))
+print('修法:update_issue 把标题改成「#N · 原标题」;子单「#N · Part of #M: …」')
+sys.exit(1)

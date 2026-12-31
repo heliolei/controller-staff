@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""story-thread —— 按「题」(单号)捞故事线章节,给 /story 写「一题五句」用(只读,2026-11-05 v2.0)
+
+用法:
+  story-thread <story文件> [题号 ...] [--max N] [--all-rows] [--no-backlog]
+    题号写法:B47 · #230 · 230 · 看板#134 / board#134 · fem#100
+    无题号 ⇒ 列活跃题(最近两章出现过 + 信标 pending_rulings 里有的)≤ --max(默认 3)。
+  --all-rows   题号模式下把命中章的无题号行也打出来(上下文)。
+  --no-backlog 不附 <root>/plans/backlog.md 里的该条(head 区默认附)。
+
+读什么:`## / ### 第 N 章` 标题;表行(有「题」列用列,没有就按行内 B\\d+ / #\\d+ / 看板 #\\d+ 正则归题);
+      **否掉的路** / **卡在哪…** / **关联** 段里含题号的句。不改任何文件。退出码:0 正常;2 参数 / 文件错。
+"""
+import argparse, collections, os, re, sys
+
+CH = re.compile(r'^#{2,3}\s*第\s*(\d+)\s*章\s*·\s*(.*)$')
+BOLD = re.compile(r'^\*\*([^*]+)\*\*[::]\s*(.*)$')
+ID = re.compile(r'(看板\s*#\d+|board#\d+|[A-Za-z][\w-]*#\d{2,4}|(?<![\w&/])#\d{2,4}(?!\d)|(?<![A-Za-z0-9])B\d{1,3}(?![\d])|!\d{2,4})')
+SEP = re.compile(r'^\|\s*-{2,}')
+
+
+def norm(tok):
+    tok = tok.strip()
+    m = re.match(r'(看板\s*#|board#)(\d+)', tok)
+    if m:
+        return f'board#{m.group(2)}'
+    if re.fullmatch(r'\d+', tok):
+        return f'#{tok}'
+    if re.fullmatch(r'b\d+', tok):
+        return tok.upper()
+    return tok
+
+
+def ids_in(text):
+    out = []
+    for m in ID.finditer(text):
+        t = norm(m.group(1))
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def cells(line):
+    c = [x.strip() for x in line.strip().strip('|').split('|')]
+    return c
+
+
+def parse(path):
+    """返回 chapters: [{num,title,rows:[{time,line,ids,text,star,done}],sections:{name:[items]},all}]"""
+    chapters, cur, colmap, pending_sec = [], None, None, None
+    for raw in open(path, encoding='utf-8'):
+        line = raw.rstrip('\n')
+        m = CH.match(line)
+        if m:
+            cur = {'num': int(m.group(1)), 'title': m.group(2).strip(), 'rows': [],
+                   'sections': collections.OrderedDict(), 'head': line.lstrip('#').strip(),
+                   'title_ids': ids_in(m.group(2))}
+            chapters.append(cur); colmap = None; pending_sec = None
+            continue
+        if cur is None:
+            continue
+        if line.startswith('|'):
+            if SEP.match(line):
+                continue
+            c = cells(line)
+            if len(c) < 3:
+                continue
+            if colmap is None or any(h in c for h in ('时刻', '发生了什么', '事')) and (c[0] in ('时刻', '时间')):
+                if c[0] in ('时刻', '时间') or '发生了什么' in c or '事' in c:
+                    colmap = {'time': 0, 'line': 1, 'topic': c.index('题') if '题' in c else None,
+                              'text': len(c) - 1}
+                    continue
+                colmap = {'time': 0, 'line': 1, 'topic': None, 'text': len(c) - 1}
+            txt = c[colmap['text']] if colmap['text'] < len(c) else ''
+            topic = c[colmap['topic']] if colmap['topic'] is not None and colmap['topic'] < len(c) else ''
+            ids = [norm(t) for t in re.split(r'[·/,,、\s]+', topic) if t.strip()] if topic else []
+            ids = [i for i in ids if ID.fullmatch(i.replace('board#', '看板 #')) or i.startswith('board#')] or ids_in(txt + ' ' + c[1])
+            by_title = not ids and bool(cur['title_ids'])  # 无题号行归章标题里的题
+            ids = ids + [i for i in cur['title_ids'] if i not in ids]  # 章标题里的题,本章每行都算
+            cur['rows'].append({'time': c[0], 'line': c[1], 'ids': ids, 'text': txt, 'by_title': by_title,
+                                'star': '★' in line, 'done': '✅' in line})
+            pending_sec = None
+            continue
+        b = BOLD.match(line.strip())
+        if b:
+            name = b.group(1).strip(); body = b.group(2).strip()
+            key = ('否掉的路' if '否掉' in name else '卡在哪' if '卡在哪' in name or '下一步' in name
+                   else '关联' if name.startswith('关联') else name)
+            cur['sections'].setdefault(key, [])
+            pending_sec = key
+            if body:
+                cur['sections'][key].extend(split_items(body))
+            continue
+        s = line.strip()
+        if pending_sec and s and (re.match(r'^\d+[.、)]', s) or s.startswith('- ')):
+            cur['sections'][pending_sec].append(re.sub(r'^(\d+[.、)]|-)\s*', '', s))
+            continue
+        if not s:
+            pending_sec = None
+    return chapters
+
+
+def split_items(body):
+    parts = re.split(r'\s(?:·|;|;)\s|(?<=[。;])\s*(?=\d+[.、])', body)
+    out = []
+    for p in parts:
+        for q in re.split(r'(?<!\d)\s*(?=\b\d+\.\s)', p):
+            q = q.strip(' ;;')
+            if q:
+                out.append(q)
+    return out
+
+
+def chapter_ids(ch):
+    c = collections.Counter()
+    for r in ch['rows']:
+        for i in r['ids']:
+            c[i] += 2 if r['star'] else 1
+    for k in ('卡在哪', '否掉的路'):
+        for it in ch['sections'].get(k, []):
+            for i in ids_in(it):
+                c[i] += 3 if k == '卡在哪' else 1
+    for it in ch['sections'].get('关联', []):
+        for i in ids_in(it):
+            c[i] += 1
+    return c
+
+
+def root_of(path):
+    p = os.path.abspath(path)
+    if '/_beacons/story/' in p:
+        return p.split('/_beacons/story/')[0]
+    return None
+
+
+def pending_ids(root):
+    """信标 pending_rulings 段里的题号(总控 controller.md;没有就空)。"""
+    out = collections.OrderedDict()
+    if not root:
+        return out
+    f = os.path.join(root, '_beacons', 'controller.md')
+    if not os.path.isfile(f):
+        return out
+    on = False
+    for line in open(f, encoding='utf-8'):
+        if line.startswith('## '):
+            on = 'pending_rulings' in line
+            continue
+        if on and line.strip().startswith('-'):
+            for i in ids_in(line):
+                out.setdefault(i, line.strip()[:160])
+    return out
+
+
+def backlog_entry(root, tid):
+    if not root or not tid.startswith('B'):
+        return None
+    f = os.path.join(root, 'plans', 'backlog.md')
+    if not os.path.isfile(f):
+        return None
+    pat = re.compile(r'^- \*\*' + re.escape(tid) + r'\*\*')
+    for line in open(f, encoding='utf-8'):
+        if pat.match(line):
+            s = line.strip()
+            return s if len(s) <= 1800 else s[:1800] + '…'
+    return None
+
+
+def show_thread(chapters, tid, root, all_rows, with_backlog):
+    hits = [ch for ch in chapters if chapter_ids(ch).get(tid)]
+    print(f'# story-thread · {tid}')
+    if not hits:
+        print(f'(文件里没有 {tid};试试别的写法,或这题在别的线 / 主题文件里)')
+    else:
+        print('章节:' + ' · '.join(f'第 {ch["num"]} 章' for ch in hits))
+    for ch in hits:
+        print(f'\n## {ch["head"]}')
+        for r in ch['rows']:
+            mine = tid in r['ids']
+            if mine or (all_rows and not r['ids']):
+                tag = ('★ ' if r['star'] and '★' not in r['text'] else '') + ('✅ ' if r['done'] and '✅' not in r['text'] else '')
+                ctx = '' if mine and not r.get('by_title') else '(无题号,上下文)' if not mine else '(归章题)'
+                print(f'- {r["time"]} [{r["line"]}] {tag}{r["text"]}{ctx}')
+        for k in ('否掉的路', '卡在哪', '关联'):
+            its = [it for it in ch['sections'].get(k, []) if tid in ids_in(it)]
+            if its:
+                print(f'- **{k}**:' + ' · '.join(its))
+    pend = pending_ids(root)
+    if tid in pend:
+        print(f'\n## 信标 pending_rulings\n- {pend[tid]}')
+    if with_backlog:
+        e = backlog_entry(root, tid)
+        if e:
+            print(f'\n## backlog 该条(裁定与理由的正本)\n{e}')
+
+
+def show_active(chapters, root, nmax, path=''):
+    recent = chapters[-2:] if len(chapters) >= 2 else chapters
+    score = collections.Counter()
+    where = collections.defaultdict(set)
+    for ch in recent:
+        for i, w in chapter_ids(ch).items():
+            score[i] += w; where[i].add(ch['num'])
+    pend = pending_ids(root) if os.path.basename(path).startswith(('controller', 'topic-')) else {}  # pending 只加给总控 / 主题文件
+    for i in pend:
+        score[i] += 3; where[i].add('pending')
+    last = chapters[-1] if chapters else None
+    print(f'# story-thread · 活跃题(最近两章 + pending_rulings)')
+    if last:
+        print(f'最后一章:{last["head"]}')
+    if not score:
+        print('(没有题号;这条线的章节里没有 B\\d+ / #\\d+,按线读最后一章)')
+        return
+    for i, s in score.most_common(nmax):
+        w = ' '.join(f'第 {x} 章' if isinstance(x, int) else x for x in sorted(where[i], key=str))
+        rows = [r for ch in recent for r in ch['rows'] if i in r['ids']]
+        lastrow = rows[-1] if rows else None
+        tail = f' · 最近:{lastrow["time"]} {lastrow["text"][:60]}' if lastrow else ''
+        stuck = [it for it in (last['sections'].get('卡在哪', []) if last else []) if i in ids_in(it)]
+        st = f' · 卡在哪:{stuck[0][:80]}' if stuck else ''
+        print(f'- {i} · 权重 {s} · {w}{tail}{st}')
+    rest = [i for i, _ in score.most_common()][nmax:]
+    if rest:
+        print('其余:' + ' '.join(rest))
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument('file')
+    ap.add_argument('ids', nargs='*')
+    ap.add_argument('--max', type=int, default=3)
+    ap.add_argument('--all-rows', action='store_true')
+    ap.add_argument('--no-backlog', action='store_true')
+    a = ap.parse_args()
+    if not os.path.isfile(a.file):
+        print(f'story-thread: 没有文件 {a.file}', file=sys.stderr); return 2
+    chapters = parse(a.file)
+    root = root_of(a.file)
+    if not a.ids:
+        show_active(chapters, root, a.max, a.file); return 0
+    for k, tid in enumerate(a.ids):
+        if k:
+            print()
+        show_thread(chapters, norm(tid), root, a.all_rows, not a.no_backlog)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

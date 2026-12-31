@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""auto-verify —— 自动挡「验」:/save 时量当天自派单,不过就从改前 tar 还原开发头(B143 F-a,2026-11-07)
+
+用法(总控 /save 时,在工作区根跑):
+  auto-verify [--root <根>] [--today YYYY-MM-DD] [--dry]
+      读 plans/auto/ledger.tsv 当天最后一条 picked(且之后没有结果行)→ 跑 release-smoke head 与
+      metrics --only G,<指标> --against <改前>(REPRO 取单的 .repro 文件)→
+        开发头与改前 tar 一样(单没动)          ⇒ ledger 记 none(不算 rollback)
+        两者 rc=0 且指标「✓ 改善成立」           ⇒ ledger 记 ok
+        否则(任一 rc≠0,或「不算改善」)        ⇒ 从 tar 还原「范围」内文件 → 再跑 release-smoke head → ledger 记 rollback
+      连续两次 rollback(上次 resume 之后)⇒ 打印「自动挡停,等用户」并记 halt;auto-pick 读到 halt 即不再候选。
+      --dry 只量不写不还原。
+  auto-verify --resume "<用户原话>" [--root <根>]
+      用户点名解除 halt ⇒ ledger 记 resume(原话进 note)。只在用户说了才跑。
+退出码:0 ok / none / 今日无自改 · 1 rollback · 5 halt · 6 还原后开发头仍不过冒烟或范围外有变动(⇒ 停,报总控)· 2 用法
+范围外的文件(单没写在「范围」里)有变动 ⇒ 不碰它们(可能是别的线当天的正当改动),只列出来,报总控。
+"""
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import auto_common as C
+
+
+def main(a):
+    root, day, dry, resume = None, None, False, None
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x in ('-h', '--help'): print(__doc__); return 0
+        if x == '--dry': dry = True; i += 1; continue
+        if x in ('--root', '--today', '--resume') and i + 1 < len(a):
+            v = a[i + 1]; i += 2
+            if x == '--root': root = os.path.realpath(os.path.expanduser(v))
+            elif x == '--today': day = v
+            else: resume = v
+            continue
+        print(f'auto-verify: 未知参数 {x}', file=sys.stderr); return 2
+    root = root or C.find_root()
+    if not root: print('auto-verify: 找不到工作区根(给 --root)', file=sys.stderr); return 2
+    day = C.today(day)
+    rows = C.ledger_rows(root)
+    if resume is not None:
+        if not resume.strip(): print('auto-verify: --resume 要带用户原话', file=sys.stderr); return 2
+        h, _ = C.halt_state(rows)
+        if not h: print('auto-verify: 自动挡没停,不用 resume'); return 0
+        C.ledger_add(root, date=day, B='-', result='resume', note=f'用户:{resume}')
+        print('auto-verify: 已记 resume,auto-pick 恢复候选'); return 0
+    pend = None
+    for r in rows:
+        if r['date'] != day: continue
+        if r['result'] == 'picked': pend = r
+        elif pend and r['B'] == pend['B'] and r['result'] in ('ok', 'rollback', 'none'): pend = None
+    if not pend: print(f'auto-verify: {day} 无待验自改'); return 0
+    B = pend['B']
+    meta_p = os.path.join(C.auto_dir(root), f'{day}-{B}.meta.json')
+    meta = json.load(open(meta_p))
+    tar, scope = meta['tar'], meta['scope']
+    repro = open(meta['repro'], encoding='utf-8').read().strip() if os.path.isfile(meta['repro']) else ''
+    print(f'auto-verify · {day} · {B} · 指标 {meta["metric"]} · 范围 {",".join(scope)}')
+    old = C.tar_members(tar)
+    now = C.bin_files()
+    changed = sorted(k for k in set(old) | set(now) if old.get(k, (None,))[0] != now.get(k))
+    in_scope = {s[len('reference/bin/'):] for s in scope}
+    outside = [k for k in changed if k not in in_scope]
+    if not changed:
+        print('  开发头与改前 tar 一致(单没动过)⇒ none')
+        if not dry: C.ledger_add(root, date=day, B=B, order=pend['order'], tar=pend['tar'], result='none', note='开发头未改')
+        return 0
+    print(f'  改动:{", ".join(changed)}' + (f'(范围外 {", ".join(outside)})' if outside else ''))
+    rc1, o1 = C.sh([os.path.join(C.BIN, 'release-smoke'), 'head'], root)
+    rc2, o2 = C.sh([os.path.join(C.BIN, 'metrics'), '--only', meta['only'], '--against', meta['before']], root, env={'REPRO': repro})
+    mline = [l for l in o2.split('\n') if l.startswith(meta['metric'])]
+    improved = bool(mline) and '✓ 改善成立' in mline[0]
+    summ = C.metric_summary(o2, ['G', meta['metric']])
+    print(f'  C1 release-smoke head rc={rc1}' + ('' if rc1 == 0 else ' · ' + o1.strip().split('\n')[0][:120]))
+    print(f'  C2 metrics --against rc={rc2} · {summ} · {"✓ 改善成立" if improved else "· 不算改善"}')
+    if rc1 == 0 and rc2 == 0 and improved:
+        print(f'auto-verify: ok · {B}')
+        if not dry: C.ledger_add(root, date=day, B=B, order=pend['order'], tar=pend['tar'], result='ok', metrics=summ,
+                                 note=('范围外有变动 ' + ','.join(outside)) if outside else '')
+        return 6 if outside else 0
+    why = 'C1 冒烟不过' if rc1 else ('C2 守恒破 / 量不出' if rc2 else '指标不算改善')
+    if dry: print(f'auto-verify: --dry · 会 rollback({why}),未还原'); return 1
+    # 还原范围内文件
+    for k in changed:
+        if k not in in_scope: continue
+        dst = os.path.join(C.BIN, k)
+        if k not in old:
+            os.remove(dst); print(f'  还原:删新增 {k}'); continue
+        _, ti, data = old[k]
+        if os.path.lexists(dst): os.remove(dst)
+        if ti.issym(): os.symlink(ti.linkname, dst)
+        else:
+            with open(dst, 'wb') as fh: fh.write(data)
+            os.chmod(dst, ti.mode & 0o7777)
+        print(f'  还原:{k}')
+    after = C.bin_files()
+    left = [k for k in in_scope if old.get(k, (None,))[0] != after.get(k)]
+    rc3, o3 = C.sh([os.path.join(C.BIN, 'release-smoke'), 'head'], root)
+    print(f'  还原后 release-smoke head rc={rc3} · 范围内与 tar {"一致" if not left else "仍不一致 " + ",".join(left)}')
+    C.ledger_add(root, date=day, B=B, order=pend['order'], tar=pend['tar'], result='rollback', metrics=summ,
+                 note=why + (f';范围外有变动未碰 {",".join(outside)}' if outside else ''))
+    print(f'auto-verify: rollback · {B} · {why}')
+    rc = 1
+    if outside or left or rc3:
+        print('auto-verify: ⚠️ ' + ('范围外有变动(未碰)' if outside else '') + (' 还原后仍不过冒烟' if rc3 else '') + ' ⇒ 停,报总控'); rc = 6
+    halted, dec = C.halt_state(C.ledger_rows(root))
+    if not halted and dec[-2:] == ['rollback', 'rollback']:
+        C.ledger_add(root, date=day, B=B, result='halt', note='连续两次 rollback')
+        print('auto-verify: 自动挡停,等用户(连续两次 rollback;解除 = 用户点名后 auto-verify --resume "<原话>")'); return 5
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

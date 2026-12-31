@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# check-pointers — 找失效的绝对路径指针(改名/搬家后不会报错的那种漂移;2026-09-09 两例后立)。
+# 用法:check-pointers [文件或目录…]   缺省 = <根>/CLAUDE.md + <根>/_beacons 下全部 *.md(根 = 最近含 _beacons/ 的祖先,或 --root <dir>)
+# 只查 ~/… /home/… /mnt/… 形态;去掉尾随标点与 :行号;含 { * < 的模式跳过。输出 文件:行: 路径;退出 0 全通 / 1 有失效。
+# 跳过 archive/(历史 handoff 里的死路径是历史,不是债;每天开机重报同一批行会让真失效被当背景忽略——2026-09-30 v4 复核 B5)。
+# 也跳过 log-*.md(B22,2026-10-12):append-only 流水里的旧路径是历史、按规矩不改,目录搬迁后成批误报会淹掉真死指针;显式把 log 文件当参数传入仍会查(--exclude 只作用于递归)。
+# 也跳过 story/(v4.9,2026-10-12):故事线只追加,章里的路径是当时的历史,同 log 口径。
+# --defense [文件…](学 dsh(B58),v4.19):不查指针,改数「铁则」节(标题含「铁则」)每条顶层条目的防线标签与出处,一行输出
+#   `防线:文字 N / 模板 M / bin K · 未标 U | 出处:有 S / 无出处 X / 未标 Y(铁则 T 条)`;缺省文件 = <根>/CLAUDE.md + <根>/_beacons/staff-common.md。
+#   标签 [bin] 工具兜住 / [模板] 格子兜住 / [文字] 只靠读到(PROTOCOL §8);出处 → #N / → Bnn / → Nnn / 〔用户裁〕,找不到写 → 无出处;模板占位行写 → 实例填(v4.21 起单列「占位」,不算无出处也不算未标)。退出 0 全标 / 1 有未标。
+# --provenance [文件…](学 dsh(B58)D2,v4.21):查「→ 编号」出处是否活(编号只是文字,写错 / 条目归档后没人会报)。缺省文件 = <根>/CLAUDE.md + <根>/_beacons/staff-common.md
+#   + skill reference/PROTOCOL.md + 模板 templates/CLAUDE.md / templates/_beacons/staff-common.md。PROTOCOL 全文逐行;其它文件只扫标题含「铁则」或「on_boot」的节。
+#   编号:`#N` ⇒ skill reference/postmortems.md 有 `### #N` 节或 `N.` 行、或 PROTOCOL §8 表有 `| N |` 行;`Bnn` ⇒ <根>/plans/backlog.md 有 Bnn;
+#   其余前缀(N R V D W E P)⇒ <根>/references/README.md 表有 `| 编号 |` 行。索引文件不存在(实例多半没有 backlog / README)⇒ 该类「未索引」,不算死。
+#   输出总账一行 `出处 N · 活 a · 死 d · 未索引 u` + 逐条死的 `文件:行: → 编号`;退出 0 无死 / 1 有死。不带该旗标行为逐字不变。
+# 也查 roles.tsv 每行的目录(线目录改名后留下的陈旧行 / 别名什么都不报——2026-09-30 v4 复核 C2;wt 一行 appsim-models 即此类)。
+set -uo pipefail
+exec </dev/null   # B9(2026-10-02):本脚本不读 stdin;Bash 工具里 stdin 不关时曾 120 s 挂住 ⇒ 一律切断
+ROOT=""; T=(); DEF=0; PROV=0
+while [[ $# -gt 0 ]]; do case $1 in -h|--help) sed -n '2,16{s/^# \{0,1\}//;p}' "$0"; exit 0 ;; --root) ROOT=$2; shift 2 ;; --defense) DEF=1; shift ;; --provenance) PROV=1; shift ;; *) T+=("$1"); shift ;; esac; done
+if (( PROV )); then   # 学 dsh(B58)D2,v4.21:出处编号查活
+  SK=$(readlink -f "$0"); SK=${SK%%/controller-staff/*}/controller-staff   # 实例 bin 是 symlink(指 reference/bin 或 releases/<ver>/bin),索引一律取 skill 正本
+  [[ -d $SK/reference ]] || { echo "check-pointers --provenance: 找不到 skill 正本($SK)" >&2; exit 4; }
+  if [[ -z $ROOT ]]; then d=$PWD; while [[ -z $ROOT && $d != / ]]; do [[ -d $d/_beacons ]] && ROOT=$d; d=$(dirname "$d"); done; fi
+  if [[ ${#T[@]} -eq 0 ]]; then
+    for f in "$ROOT/CLAUDE.md" "$ROOT/_beacons/staff-common.md" "$SK/reference/PROTOCOL.md" "$SK/reference/templates/CLAUDE.md" "$SK/reference/templates/_beacons/staff-common.md"; do [[ -n $ROOT || $f != /CLAUDE.md && $f != /_beacons/* ]] && [[ -f $f ]] && T+=("$f"); done
+  fi
+  PM=$SK/reference/postmortems.md; PR=$SK/reference/PROTOCOL.md; BL=$ROOT/plans/backlog.md; RR=$ROOT/references/README.md
+  n=0; a=0; dd=0; u=0; dead=()
+  while IFS= read -r hit; do
+    f=${hit%%:*}; rest=${hit#*:}; ln=${rest%%:*}; id=${rest#*:}; n=$((n+1))
+    case $id in
+      '#'*) k=${id#\#}; if grep -qE "^### #$k( |$)|^$k\. " "$PM" 2>/dev/null || grep -qE "^\| *$k *\|" "$PR" 2>/dev/null; then a=$((a+1)); else dd=$((dd+1)); dead+=("$f:$ln: → $id"); fi ;;
+      B*) if [[ ! -f $BL ]]; then u=$((u+1)); elif grep -qE "(^|[^A-Za-z0-9])$id([^0-9]|$)" "$BL"; then a=$((a+1)); else dd=$((dd+1)); dead+=("$f:$ln: → $id"); fi ;;
+      *)  if [[ ! -f $RR ]]; then u=$((u+1)); elif grep -qE "^\| *$id *\|" "$RR"; then a=$((a+1)); else dd=$((dd+1)); dead+=("$f:$ln: → $id"); fi ;;
+    esac
+  done < <(for f in "${T[@]}"; do
+    awk -v F="$f" -v ALL="$([[ $f == */PROTOCOL.md ]] && echo 1 || echo 0)" '
+      /^#+ /{ on=($0~/铁则|on_boot/) }
+      (ALL || on) { s=$0
+        while (match(s, /→ (#[0-9]+|[BNRVDWEP][0-9]+)( (#[0-9]+|[BNRVDWEP][0-9]+))*/)) {
+          t=substr(s, RSTART+2, RLENGTH-2); gsub(/^ +/, "", t); m=split(t, ids, " ")
+          for (i=1;i<=m;i++) print F ":" NR ":" ids[i]
+          s=substr(s, RSTART+RLENGTH) } }' "$f"; done)
+  echo "出处 $n · 活 $a · 死 $dd · 未索引 $u(文件 ${#T[@]};索引 postmortems/PROTOCOL §8 + ${BL#$ROOT/} + ${RR#$ROOT/})"
+  printf '%s\n' "${dead[@]+"${dead[@]}"}" | sed '/^$/d'
+  exit $(( dd > 0 ))
+fi
+if (( DEF )); then   # 学 dsh(B58):铁则的防线 / 出处计数
+  if [[ ${#T[@]} -eq 0 ]]; then
+    if [[ -z $ROOT ]]; then d=$PWD; while [[ -z $ROOT && $d != / ]]; do [[ -d $d/_beacons ]] && ROOT=$d; d=$(dirname "$d"); done; fi
+    [[ -n $ROOT ]] || { echo "check-pointers --defense: 找不到工作区根;传文件或 --root" >&2; exit 4; }
+    for f in "$ROOT/CLAUDE.md" "$ROOT/_beacons/staff-common.md"; do [[ -f $f ]] && T+=("$f"); done
+  fi
+  awk 'function flush(){ if(it=="") return; n++
+         if(it~/\[bin\]/) b++; else if(it~/\[模板\]/) m++; else if(it~/\[文字\]/) w++; else u++
+         if(it~/→ 无出处/) x++; else if(it~/→ 实例填/) p++; else if(it~/→ (#|[BNRVDWEP])[0-9]|〔用户裁/) s++; else y++
+         it="" }
+       /^#+ /{ flush(); on=($0~/铁则/); next }
+       !on{ next }
+       /^([0-9]+\.|[-*]) /{ flush(); it=$0; next }
+       /^[[:space:]]+[^[:space:]]/ && it!=""{ it=it " " $0; next }
+       { flush() }
+       END{ flush(); printf "防线:文字 %d / 模板 %d / bin %d · 未标 %d | 出处:有 %d / 无出处 %d / 未标 %d / 占位 %d(铁则 %d 条)\n", w,m,b,u,s,x,y,p,n; exit (u||y) }' "${T[@]}"
+  exit $?
+fi
+if [[ ${#T[@]} -eq 0 ]]; then
+  if [[ -z $ROOT ]]; then me=$(cd "$(dirname "$0")" && pwd); [[ $me == */_beacons/bin ]] && ROOT=${me%/_beacons/bin}
+    d=$PWD; while [[ -z $ROOT && $d != / ]]; do [[ -d $d/_beacons ]] && ROOT=$d; d=$(dirname "$d"); done; fi
+  [[ -n $ROOT ]] || { echo "check-pointers: 找不到工作区根;传文件或 --root" >&2; exit 4; }
+  [[ -f $ROOT/CLAUDE.md ]] && T+=("$ROOT/CLAUDE.md"); T+=("$ROOT/_beacons")
+fi
+rc=0
+ck() {   # 清尾随标点 / 收尾撇号 / :行号 / 末尾斜杠;含模式字符 ⇒ 过;失效 ⇒ 打印清过的路径并返回 1
+  local p=$1 q
+  p=${p%%[.,;:)\]、。,;:)]}; p=${p%\'}; p=$(sed -E 's/:[0-9]+(-[0-9]+)?$//; s#/$##' <<<"$p")
+  [[ $p == *[\{\*\<]* ]] && return 0
+  q=${p/#\~/$HOME}; [[ -e $q ]] || { echo "$p"; return 1; }
+}
+PRE='^(~|/home/[a-z]+|/mnt)/.'
+while IFS= read -r line; do
+  f=${line%%:*}; rest=${line#*:}; n=${rest%%:*}; p=${rest#*:}
+  if [[ $p == *\'* ]]; then   # B170(2026-11-13):路径名里可以有撇号(O'Brien-lab)⇒ 先整段查;整段不在才按旧口径在撇号处拆开查(撇号当引号用的情形)
+    d=$(ck "$p") && continue
+    IFS=\' read -ra parts <<<"$p"; c=(); for x in "${parts[@]}"; do [[ $x =~ $PRE ]] && c+=("$x"); done
+    if (( ${#c[@]} <= 1 )); then ck "${c[0]:-$p}" >/dev/null || { echo "$f:$n: $d"; rc=1; }
+    else for x in "${c[@]}"; do d=$(ck "$x") || { echo "$f:$n: $d"; rc=1; }; done; fi
+  else d=$(ck "$p") || { echo "$f:$n: $d"; rc=1; }; fi
+done < <(grep -rnoE '(~|/home/[a-z]+|/mnt)/[A-Za-z0-9_./~{}<>*'\''-]+' "${T[@]}" --include='*.md' --exclude-dir=archive --exclude-dir=story --exclude='log-*.md' 2>/dev/null | sort -u)
+for tsv in "${T[@]}"; do [[ -d $tsv ]] && tsv=$tsv/roles.tsv; [[ -f $tsv && $tsv == *roles.tsv ]] || continue
+  n=0; while IFS=$'\t' read -r r d; do n=$((n+1)); [[ -z $r || $r == \#* ]] && continue
+    q=${d/#\~/$HOME}; [[ -d $q ]] || { echo "$tsv:$n: $d"; rc=1; }; done < "$tsv"; done
+exit $rc

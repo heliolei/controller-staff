@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# shell-init —— 给壳(总控员工工作区的根)写 v5 规则 4 的 .gitignore 片段;要 git 时(--git)再装 pre-commit 钩子并首次提交(v4.27;v4.81 git 改可选)
+#
+# 用法:shell-init <根> [--repo <代码仓名>]… [--git] [--dry-run]
+#   缺省(v4.81,用户 12-01 裁「skill 的成败不该依赖 git init」):只写 .gitignore 块;不 git init、不装钩子、不提交。工作区不是 git 仓也照常跑全流程,备份不靠 git。
+#   --git   要建仓 / 根已是仓并要守卫时才带:根不是仓 ⇒ git init;装钩子;提交(= v4.80 及以前的缺省行为,逐字不变)
+#   .gitignore:追加 reference/templates/shell/gitignore.fragment(`/<代码仓>/` 每个 --repo 一行 + `/line*/` `/issues/`);
+#               已有 `# >>> shell-init` 块 ⇒ 整块换新(幂等)
+#               例:v4.32 片段新增 `/_beacons/bin/`,对已装过的壳重跑即补上(--dry-run 打印整块可见)
+#   钩子:     拷 templates/shell/githooks/pre-commit → <根>/.githooks/pre-commit,`git config core.hooksPath .githooks`(相对,随仓走)
+#   提交:     只提交这两个路径(`git commit -- .gitignore .githooks/pre-commit`,别的暂存 / 未提交改动不带);根还不是 git 仓 ⇒ git init
+# ⚠️ 要在把代码仓搬进壳**之前**跑(准备清单 E1):否则第一次 git status 就把代码仓列成 untracked,一手滑就是 gitlink。
+# 退出码:0 · 2 根不对 / 不是工作区 · 3 代码仓已在 index 里(gitlink;只 --git 时查)· 4 用法
+set -uo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}"); SKILL=$(dirname "$SELF")
+case $SKILL in */releases/*) SKILL=${SKILL%%/releases/*} ;; */reference/bin) SKILL=${SKILL%/reference/bin} ;; esac
+TPL=${SHELL_INIT_TEMPLATES:-$SKILL/reference/templates/shell}
+die() { echo "shell-init: $2" >&2; exit "$1"; }
+
+ROOT= DRY=0 GIT=0 REPOS=()
+while (($#)); do case $1 in
+  --repo) [[ -n ${2:-} && $2 != */* ]] || die 4 "--repo 要一个目录名(不带 /)"; REPOS+=("$2"); shift 2 ;;
+  --dry-run) DRY=1; shift ;;
+  --git) GIT=1; shift ;;
+  -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | cut -c3-; exit 0 ;;
+  -*) die 4 "未知参数 $1" ;;
+  *) [[ -z $ROOT ]] || die 4 "只收一个根"; ROOT=$1; shift ;;
+esac; done
+[[ -n $ROOT && -d $ROOT ]] || die 4 "用法:shell-init <根> [--repo <代码仓名>]… [--git] [--dry-run]"
+ROOT=$(cd "$ROOT" && pwd -P)
+[[ -d $ROOT/_beacons ]] || die 2 "$ROOT 没有 _beacons/,不是总控员工工作区的根"
+[[ -f $TPL/gitignore.fragment && -f $TPL/githooks/pre-commit ]] || die 2 "模板缺:$TPL"
+
+# 片段:@REPO@ 行按 --repo 展开(没给 ⇒ 删掉该行)
+frag=$(while IFS= read -r l; do
+  if [[ $l == *@REPO@* ]]; then for r in "${REPOS[@]+"${REPOS[@]}"}"; do echo "${l//@REPO@/$r}"; done; else echo "$l"; fi
+done < "$TPL/gitignore.fragment")
+
+G=$ROOT/.gitignore
+if [[ -f $G ]] && grep -q '^# >>> shell-init' "$G"; then
+  new=$(awk -v f="$frag" '/^# >>> shell-init/{print f; skip=1; next} /^# <<< shell-init/{skip=0; next} !skip' "$G")
+else
+  new=$( [[ -f $G ]] && cat "$G"; [[ -s $G ]] && echo; echo "$frag")
+fi
+
+if (( ! GIT )); then   # v4.81 缺省:只写 .gitignore,一条 git 命令都不跑
+  if (( DRY )); then echo "[dry-run] 只写 .gitignore 的 shell-init 块(不 git init / 不装钩子 / 不提交;要这些加 --git):"; echo "$frag" | sed 's/^/    /'; exit 0; fi
+  printf '%s\n' "$new" > "$G"
+  echo "shell-init: ok · $ROOT · 只写了 .gitignore 块(忽略:${REPOS[*]/#//} /line*/ /_lines/ /issues/);没碰 git —— 根是 git 仓且要 gitlink / 大文件守卫 ⇒ 加 --git 再跑"
+  exit 0
+fi
+
+isrepo=0; git -C "$ROOT" rev-parse --show-toplevel >/dev/null 2>&1 && [[ $(git -C "$ROOT" rev-parse --show-toplevel) == "$ROOT" ]] && isrepo=1
+if (( isrepo )); then   # 代码仓已经被当 gitlink 进了 index ⇒ 先停,不替人 git rm
+  gl=$(git -C "$ROOT" ls-files -s | awk '$1==160000{print $4}')
+  [[ -z $gl ]] || die 3 "index 里已有 gitlink:$(echo $gl) —— 先 git -C $ROOT rm --cached <它> 再跑本命令"
+fi
+
+if (( DRY )); then
+  echo "[dry-run] 根 $ROOT($( ((isrepo)) && echo 已是 git 仓 || echo '将 git init'))"
+  echo "[dry-run] .gitignore 改后 shell-init 块:"; echo "$frag" | sed 's/^/    /'
+  echo "[dry-run] 拷 $TPL/githooks/pre-commit → $ROOT/.githooks/pre-commit;git config core.hooksPath .githooks"
+  echo "[dry-run] git commit -- .gitignore .githooks/pre-commit"; exit 0
+fi
+
+(( isrepo )) || git -C "$ROOT" init -q || die 2 "git init 失败"
+printf '%s\n' "$new" > "$G"
+mkdir -p "$ROOT/.githooks" && cp "$TPL/githooks/pre-commit" "$ROOT/.githooks/pre-commit" && chmod +x "$ROOT/.githooks/pre-commit"
+git -C "$ROOT" config core.hooksPath .githooks
+git -C "$ROOT" add -f -- .gitignore .githooks/pre-commit
+if git -C "$ROOT" diff --cached --quiet -- .gitignore .githooks/pre-commit; then echo "shell-init: 已是最新,无需提交"
+else git -C "$ROOT" commit -q -m "shell-init: ignore code repos / worktree lines / issues; pre-commit rejects gitlinks and files > 10 MB (v5 rule 4)" -- .gitignore .githooks/pre-commit \
+  || die 2 "提交失败(钩子拒了?看上面的输出)"; echo "shell-init: 已提交 $(git -C "$ROOT" log -1 --format=%h)"; fi
+echo "shell-init: ok · $ROOT · core.hooksPath=$(git -C "$ROOT" config core.hooksPath) · 忽略:${REPOS[*]/#//} /line*/ /_lines/ /issues/"

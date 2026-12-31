@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# compact-mark — PreCompact hook(matcher auto|manual):压缩前往当天 `_beacons/log-YYYY-MM-DD.md` 追一行留痕(B125,v4.43,2026-11-04)。
+#   `- HH:MM · compact · <role> · trigger=<auto|manual> · sid=<前 8 位>`
+# 为什么:Claude Code 2.1.290+ 闲置 ~1 h 且上下文 ≥ 阈值会自动压缩(用户裁不关);留痕让事后知道哪条线何时被压过,配合 reanchor 的 compact 注入。
+# 挂法:`_beacons/staff-settings.json`(dispatch 开的员工线)与 `<工作区>/.claude/settings.json`(templates/project-settings.json,upgrade 落地,总控)。
+# 只追加一行,stdout 不出任何东西(PreCompact 的 stdout 本来也不进上下文);任何异常 ⇒ 退出 0、零阻塞,错误进 hook 错误日志(照 reanchor)。
+# 测试态:CS_HOOK_TEST=1 ⇒ 不写真 log,写到 $CS_COMPACT_MARK_OUT(缺省 /tmp/compact-mark-test.log)。
+import json, os, sys, time, traceback
+
+ERRLOG = os.environ.get("CS_HOOK_ERRLOG") or os.path.expanduser("~/.local/state/controller-staff/hook-errors.log")
+
+
+def errlog(msg):
+    try:
+        os.makedirs(os.path.dirname(ERRLOG), exist_ok=True)
+        with open(ERRLOG, "a") as f:
+            tag = "[test] " if os.environ.get("CS_HOOK_FAULT") or os.environ.get("CS_HOOK_TEST") or "/tmp/" in msg else ""
+            f.write(f"{time.strftime('%F %T')} {tag}compact-mark {msg}\n")
+    except Exception:
+        pass
+
+
+def locate(cwd):
+    """与 reanchor.locate 同逻辑(两份,改一处要改两处):cwd → (root, beacons, role);不在工作区 ⇒ None。"""
+    d = os.path.realpath(cwd)
+    probe = d
+    while True:
+        if os.path.isdir(os.path.join(probe, "_beacons")):
+            break
+        if probe == "/":
+            return None
+        probe = os.path.dirname(probe)
+    root, b = probe, os.path.join(probe, "_beacons")
+    tsv = os.path.join(b, "roles.tsv")
+    if os.path.isfile(tsv):
+        best = None
+        for line in open(tsv):
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 2 or line.startswith("#"):
+                continue
+            r, p = parts[0], os.path.realpath(os.path.expanduser(parts[1]))
+            if (d == p or d.startswith(p + "/")) and (best is None or len(p) > len(best[1])):
+                best = (r, p)
+        if best:
+            return root, b, best[0]
+    if d == root:
+        return root, b, "controller"
+    return root, b, os.path.relpath(d, root).split("/")[0]
+
+
+def main():
+    data = json.load(sys.stdin)
+    loc = locate(data.get("cwd") or os.getcwd())
+    if not loc:
+        return
+    root, b, role = loc
+    trig = str(data.get("trigger") or "?")
+    sid = str(data.get("session_id") or "?")[:8]
+    line = f"- {time.strftime('%H:%M')} · compact · {role} · trigger={trig} · sid={sid}\n"
+    if os.environ.get("CS_HOOK_TEST"):
+        out = os.environ.get("CS_COMPACT_MARK_OUT") or "/tmp/compact-mark-test.log"
+    else:
+        out = os.path.join(b, time.strftime("log-%Y-%m-%d.md"))
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(line)
+
+
+if __name__ == "__main__":
+    try:
+        if os.environ.get("CS_HOOK_FAULT") == "compact-mark":
+            raise RuntimeError("故意出错(CS_HOOK_FAULT 测试钩子)")
+        main()
+    except Exception:
+        errlog(traceback.format_exc().strip().replace("\n", " | "))
+    sys.exit(0)

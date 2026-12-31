@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+# branch-line — 从一条线岔出一条分支线(B194,2026-11-17;用户裁:新话题另开干净的分支会话,原线记一句「停在哪」)。
+# 为什么:用户直聊时在同一个会话里接着谈新话题,会话越聊越大(15 MB、压缩 2 次),回头不知道原来那条线停在哪、谁从谁岔出来。
+#         岔出去必须便宜到一条命令;又不许破坏「同一角色目录两个活会话 ⇒ 停」⇒ 分支 = 一条有自己角色目录的新线。
+# 用法:
+#   branch-line <父角色> <话题短名> --stopped "<父线停在哪,一句>" [--from <一句话背景|文件>] [--title "<标题>"]
+#               [--role <分支角色>] [--cap <能力>] [--model <模型名>] [--no-open] [--dry-run] [--json] [--root <dir>] [--beacons <dir>]
+#   --model <名>(v4.97 B269;用户 12-09 定稿第 4 条「开线时可指定模型,不指定用派工默认」):只给模型名(opus / fable / sonnet、claude-fable-5-2 这类),
+#               不带 effort;写进工单「智力档位」格(带「开线时指定」字样),dispatch 认出它 + 工单有「岔自」⇒ 以该模型开线(effort 仍是派工默认)。不给 ⇒ 「默认」。
+#   只许一层(v4.97 B269,用户裁「暂时先」):父线自己带「岔自」(它本身是附属线)⇒ 退出 4,说明并给「改挂上一层父线」的照抄命令;
+#               已存在的更深的线照常能用(--list / --mark-closed / --register 不受限)。
+#   上级 = 父线(v4.97 B269):生成的工单「回报路由」= 中途提问与交付都 SendMessage 发父线(地址 `sessions-here --addr <父>` 现算;查不到 = 父线已关 / 睡着 ⇒ 发总控);
+#               开线、交付、关线各记流水一行,不给总控发消息。guard-sendmessage 放行附属线 ↔ 父线(双向)。
+#   --role <名>(v4.96 B267):分支角色名自己给(缺省 <父>-<短名>)。角色名规矩与 lines-layout --add / promote 同一份:小写字母开头,只许 a-z 0-9 -,≤24 字,
+#               不撞保留字与已有角色。缺省名超 24 字又没给 --role ⇒ 退出 4,报错里给一个可用的建议名和照抄即可的整条命令(--json:suggested_role / suggested_command)。
+#               会话名照旧 <短名>-from-<父>,不随 --role 变。
+#   --cap chrome(v4.78 B236):工单写 `- **能力**: chrome` ⇒ dispatch 开线带 --chrome(Claude in Chrome)。白名单由 dispatch 管(现只有 chrome),
+#               白名单外的值 ⇒ 第 3 步预检不过、建的东西撤掉;不给 ⇒ 工单不写这一格,行为与以前一样。
+#   branch-line --mark-closed <分支角色> [--result "<结论一句或指针>"] [--json] [--root <dir>] [--beacons <dir>]
+#   branch-line --list [<父角色>] [--json] [--root <dir>] [--beacons <dir>]
+#   branch-line --register <分支角色> [--parent <父>] [--stopped "<一句>"] [--dry-run] [--json] [--root <dir>] [--beacons <dir>]
+#               (v4.96 B267)补登记:没走 branch-line、手工 lines-layout --add + dispatch 开的线,工单里写了 `- **岔自**: <父>` ⇒ dispatch 装单后调这个,
+#               在父线信标 `## branches` 节追一行(与第 5 步同格式,--list 读得出);已有 ⇒ 退出 0 不重写。父线缺 md 信标 ⇒ 同第 1 步按模板补建;
+#               分支信标(若有)身份节缺「岔自」⇒ 补一行。--parent 缺省读分支信标 / 工单的「岔自」;--stopped 缺省读工单「父线停在」格,再没有就写「(手工开线,dispatch 补登;没写)」。
+# ⛔ 只许总控岔线(B194 续,总控 11-17 定):它会改总控信标的写权表,且「只有总控开线」。调用者按 `sessions-here --whoami` 判:
+#   不是 controller(员工线 / 分支线 / 认不出)⇒ 核完参数后**不建任何东西**,退出 6,打印一段照抄即可发给总控的消息
+#   (父角色 · 短名 · 停在哪 · 背景 + 总控该跑的那条命令;--json 里是 relay_message / controller_command / controller_addr)。
+#   员工线里用户想岔出去 ⇒ 员工线照样跑这条命令拿到消息 → SendMessage 给总控 → 总控跑 → 回「已岔出 <名>」→ 员工线转告用户。
+#   --dry-run / --list / --mark-closed 不受限。测试钩子:环境变量 BRANCH_LINE_AS=<角色>(只在沙箱里认 = CS_TMUX_SOCKET 指到独立 tmux 服务器;真服务器上设了也不认,B194-a)。
+# 岔出做什么(顺序即落盘顺序;前 3 步任何一步不过 ⇒ 磁盘零改动):
+#   1 核:父角色存在(controller 或登记过的员工线)· 父线信标:md ⇒ 用;JSON 信标(<父>/beacon.json 或 <父>.json)⇒ 拒(没有 branches 节可写);
+#     员工线一个信标都没有(只有 assignment.md)⇒ 第 5 步前按 _role-template 补建 <父>/beacon.md(v4.96 B267;以前退出 4)· 短名 [a-z0-9-]、不以 line 开头 · 分支角色 = <父>-<短名>(父 = controller ⇒ ctl-<短名>)
+#     分支角色名 ≤24 字(或 --role 给的名,v4.96 B267)·
+#     与已有目录 / 信标 / 角色撞名 ⇒ 拒(该角色有活会话 = 退出 3,否则 4);会话名 = <短名>-from-<父>,tmux 撞名 ⇒ 3。
+#   2 建 <根>/<分支>/(区开了 lines 布局 ⇒ <根>/lines/<分支>/;位置问 `sessions-here --new-dir`,B214 第二步)与 _beacons/<分支>/beacon.md(取模板 _role-template;身份节带一行 `- 岔自: <父>`);roles.tsv 形态的区插一行(B233:插在第一个前缀命中它的行 —— controller / 父线 —— 之前;没有就追加)。
+#   3 写工单(带机器可读的 `- **岔自**: <父>`),`dispatch <分支> --from <单> --tmux --check` 预检;不过 ⇒ 把第 2 步建的撤掉,原退出码。
+#   4 写权继承:父线在 `_beacons/controller.md` 的 claims 块里有一行 ⇒ 在它下面抄一行给分支(当时的快照,尾注 `# 岔自 <父> <日期>`);
+#     父线不在块里 / 没有块 = 父线不设写权闸 ⇒ 分支同样不设,不写。守卫(guard-claim,冻结件)一个字不改:它本来就按「根下第一级目录 = 角色」读这个块,
+#     分支线另外隐含可写自己的 <分支>/ 与 _beacons/<分支>/。⚠️ 父线自己的角色目录不在继承之内(那是守卫的隐含项,不在 claims 里)。
+#   5 父线信标(controller ⇒ controller.md;员工 ⇒ <父>/beacon.md 或平铺 <父>.md)的 `## branches` 节追一行:
+#       - <日期> · 岔出 <分支> · 父线停在：<一句>
+#     写完超预算(beacon-size 的口径)⇒ 照写 + WARN(一行 ≤ 300 B;岔线不该被搬家拦住),--json 里 over_budget 点名。
+#   6 真跑 `dispatch <分支> --from <单> --tmux`(开线、降优先级、trust、撞名、模型全走它,本脚本不重写);--no-open ⇒ 只装单不开线。
+#     dispatch 这一步失败 ⇒ 前 5 步留着(单已装),退出码照传,按它的提示重试 `dispatch <分支> --tmux`。
+#   7 流水一行。
+# 收线:分支线照常 `line-close <分支>`;line-close 关完自动调 `--mark-closed`,把父线那一行补成
+#       - <日期> · 岔出 <分支> · 父线停在：<一句> · 已收 <日期> · 结论：<分支工单「结论」格,或 --result,或指针 _beacons/<分支>/>
+#     并删掉第 4 步抄的那行 claims(只删带 `# 岔自` 尾注的)。可重入:已标过 ⇒ 退出 0 不重写。
+# 只许一层(v4.97 B269;v4.96 及以前「深度不限」):附属线下面不许再开附属线;以前开出的更深的线不动,路径照旧由每条分支信标里的「岔自」一级级往上读。同题竞争的一次性参赛进程不算线、不走本脚本(PROTOCOL §1.5「分支线是什么」,v4.110)。
+# 退出码:0 成 / --dry-run · 2 父角色不存在 / 分支角色不存在 · 3 同名分支活着 / tmux 撞名 · 4 用法 / 撞名 / JSON 信标 / 父线本身是附属线(只许一层)/ --model 不合 · 5 自检失败 · 6 调用者不是总控(零落盘,打印转给总控的消息)· 其余 = dispatch 的退出码原样传。
+import datetime, json, os, re, shlex, shutil, subprocess, sys, tempfile
+
+ME = os.path.dirname(os.path.realpath(__file__))
+SKILL = ME.split("/releases/")[0] if "/releases/" in ME else re.sub(r"/reference/bin$", "", ME)
+SEC = "## branches"
+SEC_HEAD = "## branches(岔出的分支线;`branch-line` 写、看板读,别手改格式;一行一条)"
+LIM = {"controller": int(os.environ.get("LIM_CONTROLLER", 9216)), "role": int(os.environ.get("LIM_ROLE", 10240))}
+OUT = {"ok": False, "rc": 0}
+JSON = False
+
+
+def say(*a):
+    print(*a, file=sys.stderr if JSON else sys.stdout)
+
+
+def done(rc, reason="", **kw):
+    OUT.update(kw)
+    OUT.update(ok=(rc == 0), rc=rc)
+    if reason:
+        OUT["reason"] = reason
+        print(("branch-line: " if rc in (0, 6) else "branch-line: 拒绝 —— ") + reason, file=sys.stderr if (rc or JSON) else sys.stdout)
+    if JSON:
+        print(json.dumps(OUT, ensure_ascii=False))
+    sys.exit(rc)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+
+
+def atomic(fn, text):
+    tmp = fn + ".branch-line.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, fn)
+
+
+LINES_OLD = "lines"   # B222:容器目录名的 python 一份,规矩与 _lines.sh 的 cs_lines_name 逐字相同(改一处要改两处)
+def lines_name(tsv):
+    """<roles.tsv> 里 `# lines-dir: <名>` ⇒ <名>;没有这行 / 表读不了 ⇒ lines;名字不合(只收 [A-Za-z0-9_][A-Za-z0-9._-]*、不收 _beacons)⇒ lines 并说一句"""
+    try:
+        with open(tsv, encoding="utf-8", errors="replace") as fh:
+            for l in fh:
+                m = re.match(r"#\s*lines-dir:\s*(\S*)\s*$", l)
+                if m and m.group(1):
+                    v = m.group(1)
+                    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", v) and v != "_beacons": return v
+                    print(f"branch-line: {tsv} 的「# lines-dir: {v}」不合 ⇒ 按 {LINES_OLD}", file=sys.stderr); return LINES_OLD
+    except OSError: pass
+    return LINES_OLD
+
+
+def read(fn):
+    with open(fn, encoding="utf-8") as f:
+        return f.read()
+
+
+def one_line(s, n=120):
+    s = re.sub(r"\s+", " ", s or "").strip().replace(" · 已收 ", " ·已收 ")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def locate(shargs):
+    r = run([os.path.join(ME, "sessions-here")] + shargs + ["--selfcheck"])
+    m = re.search(r"root=(\S+) beacons=(\S+) mode=(\S+) roles=(.*?) reg=", r.stdout)
+    if r.returncode != 0 or not m:
+        done(5, "sessions-here --selfcheck 没过(找不到工作区 / 信标目录):" + (r.stderr.strip().splitlines() or [r.stdout.strip()])[-1])
+    return m.group(1), m.group(2), m.group(3), m.group(4).split()
+
+
+def beacon_of(B, role):
+    """父线的长命信标文件;没有 ⇒ None"""
+    if role == "controller":
+        f = os.path.join(B, "controller.md")
+        return f if os.path.isfile(f) else None
+    for f in (os.path.join(B, role, "beacon.md"), os.path.join(B, role + ".md")):
+        if os.path.isfile(f):
+            return f
+    return None
+
+
+ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,23}")   # 与 _lines.sh cs_role_ok 同一规矩(改一处要改两处)
+ROLE_RESERVED = {"controller", "archive", "bin", "story", "lines"}
+
+
+def role_bad(r):
+    """→ None 合规;否则一句为什么(--role 给的名)"""
+    if not ROLE_RE.fullmatch(r):
+        return f"--role「{r}」不合规:小写字母开头,只许 a-z 0-9 -,≤24 字(与 lines-layout --add / promote 同一规矩)"
+    if r in ROLE_RESERVED:
+        return f"--role「{r}」是保留字"
+    return None
+
+
+def parent_beacon(B, parent):
+    """→ (信标路径, 要补建?, 拒的原因 | None)。v4.96 B267:员工线只有工单、没有信标 ⇒ 补建 <父>/beacon.md,不再拒。"""
+    f = beacon_of(B, parent)
+    if f:
+        return f, False, None
+    if parent == "controller":
+        j = os.path.join(B, "controller.json")
+        return None, False, ("总控信标是 JSON(controller.json),没有 branches 节可写" if os.path.isfile(j) else "总控信标 controller.md 不在") + " ⇒ branch-line 记不了「停在哪」"
+    for j in (os.path.join(B, parent, "beacon.json"), os.path.join(B, parent + ".json")):
+        if os.path.isfile(j):
+            return None, False, f"父线 {parent} 的信标是 JSON({os.path.relpath(j, B)}),没有 branches 节可写 ⇒ branch-line 记不了「停在哪」;这个区要岔线先把该线信标换成 md"
+    return os.path.join(B, parent, "beacon.md"), True, None
+
+
+def make_beacon(fn, role):
+    """按 _role-template 建一份员工线信标(不覆盖已有)"""
+    tpl = os.path.join(SKILL, "reference", "templates", "_beacons", "_role-template", "beacon.md")
+    bt = read(tpl) if os.path.isfile(tpl) else "# <角色> / beacon.md\n\n## 身份\n\n- role: `<角色>`\n\n## pending_rulings\n\n## completed\n"
+    os.makedirs(os.path.dirname(fn), exist_ok=True)
+    with open(fn, "x", encoding="utf-8") as f:
+        f.write(bt.replace("<角色>", role))
+
+
+def taken(root, B, roles, r):
+    return r in roles or any(os.path.lexists(x) for x in (
+        os.path.join(B, r), os.path.join(B, r + ".md"), os.path.join(root, r), os.path.join(root, lines_name(os.path.join(B, "roles.tsv")), r)))
+
+
+def suggest_role(root, B, roles, parent, topic):
+    """缺省分支角色名超 24 字时给一个可用的短名:<父的首字母>-<短名> → <短名> → 截到 24 字 → 加 -2…-9"""
+    pre = "ctl" if parent == "controller" else parent
+    ini = "".join(w[0] for w in re.split(r"[-_.]+", pre.lower()) if w)
+    cands = [f"{ini}-{topic}", topic, f"{pre.lower()}-{topic}"[:24].rstrip("-"), f"{ini}-{topic}"[:24].rstrip("-")]
+    for c in cands:
+        if not role_bad(c) and not taken(root, B, roles, c):
+            return c
+    base = (cands[-1] if not role_bad(cands[-1]) else "b-" + topic)[:21].rstrip("-")
+    for n in range(2, 10):
+        c = f"{base}-{n}"
+        if not role_bad(c) and not taken(root, B, roles, c):
+            return c
+    return None
+
+
+def build_cmd(o, B, parent, topic, stopped, role=None):
+    """照抄即可的整条 branch-line 命令(转给总控 / 报错建议里用)"""
+    exe = os.path.join(B, "bin", "branch-line")
+    if not os.path.exists(exe):
+        exe = os.path.join(ME, "branch-line")
+    frm = o["frm"] and (os.path.abspath(o["frm"]) if os.path.isfile(o["frm"]) else one_line(o["frm"], 300))
+    cmd = [exe, parent, topic, "--stopped", stopped] + (["--role", role] if role else []) + (["--from", frm] if frm else []) \
+        + (["--title", one_line(o["title"], 80)] if o["title"] else []) + (["--cap", o["cap"]] if o.get("cap") else []) + (["--model", o["model"]] if o.get("model") else []) \
+        + (["--no-open"] if o["noopen"] else []) + o["shargs"]
+    return " ".join(shlex.quote(x) for x in cmd)
+
+
+def parent_of(B, role):
+    """分支线的父角色:信标身份节 `- 岔自: <父>` 优先,其次工单 `岔自`"""
+    for f in (os.path.join(B, role, "beacon.md"), os.path.join(B, role, "assignment.md")):
+        if os.path.isfile(f):
+            m = re.search(r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?岔自(?:\*\*)?[ \t]*[:：][ \t]*`?([A-Za-z0-9_.-]+)", read(f), re.M)
+            if m:
+                return m.group(1)
+    return None
+
+
+ENTRY = re.compile(r"^- (\d{4}-\d{2}-\d{2}) · 岔出 (\S+) · 父线停在[:：](.*?)(?: · 已收 (\d{4}-\d{2}-\d{2}) · 结论[:：](.*))?$")
+
+
+def entries(fn):
+    out, on = [], False
+    for ln in read(fn).splitlines():
+        if ln.startswith("## "):
+            on = ln.startswith(SEC)
+            continue
+        m = on and ENTRY.match(ln)
+        if m:
+            out.append(dict(date=m.group(1), branch=m.group(2), stopped=m.group(3), closed=m.group(4), result=m.group(5)))
+    return out
+
+
+def add_entry(text, line):
+    L = text.split("\n")
+    idx = next((i for i, l in enumerate(L) if l.startswith(SEC)), None)
+    if idx is None:
+        return text.rstrip("\n") + "\n\n" + SEC_HEAD + "\n\n" + line + "\n"
+    j = idx + 1
+    last = idx
+    while j < len(L) and not L[j].startswith("## "):
+        if L[j].strip():
+            last = j
+        j += 1
+    if last == idx:
+        L[idx + 1:idx + 1] = ["", line]
+    else:
+        L.insert(last + 1, line)
+    return "\n".join(L)
+
+
+CLAIMS = re.compile(r"(^```claims[ \t]*\n)(.*?)(^```)", re.S | re.M)
+
+
+def claims_inherit(text, parent, role, date):
+    """→ (新文本 | None, 说明)。只抄父线那一行冒号后的原文(去 # 注释)。"""
+    m = CLAIMS.search(text)
+    if not m:
+        return None, "无 claims 块 ⇒ 写权闸对谁都不设,分支同"
+    lines = m.group(2).split("\n")
+    for i, ln in enumerate(lines):
+        body = ln.split("#", 1)[0]
+        if ":" in body and body.split(":", 1)[0].strip() == role:
+            return None, f"claims 块里已有 {role} 一行,不重写"
+    for i, ln in enumerate(lines):
+        body = ln.split("#", 1)[0]
+        if ":" in body and body.split(":", 1)[0].strip() == parent:
+            pats = body.split(":", 1)[1].strip()
+            lines.insert(i + 1, f"{role}: {pats}  # 岔自 {parent} {date}(branch-line 抄父线当时的写权;收线时删)")
+            return text[:m.start(2)] + "\n".join(lines) + text[m.end(2):], f"继承 {parent} 的写权:{pats}"
+    return None, f"{parent} 不在 claims 块里 = 不设写权闸 ⇒ 分支同样不设"
+
+
+def claims_drop(text, role):
+    m = CLAIMS.search(text)
+    if not m:
+        return None
+    lines = m.group(2).split("\n")
+    keep = [l for l in lines if not (re.match(rf"\s*{re.escape(role)}\s*:", l) and "# 岔自" in l)]
+    if len(keep) == len(lines):
+        return None
+    return text[:m.start(2)] + "\n".join(keep) + text[m.end(2):]
+
+
+def over(fn, kind):
+    n = os.path.getsize(fn)
+    return n > LIM[kind], n, LIM[kind]
+
+
+def log(B, msg):
+    f = os.path.join(B, "log-%s.md" % datetime.date.today().isoformat())
+    try:
+        new = not os.path.exists(f)
+        with open(f, "a", encoding="utf-8") as h:
+            if new:
+                h.write("# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n" % datetime.date.today().isoformat())
+            h.write("- %s · %s\n" % (datetime.datetime.now().strftime("%H:%M"), msg))
+    except OSError as e:
+        say(f"branch-line: warn 流水没写上({e})")
+
+
+def tsv_insert(text, role, d):
+    """B233(2026-11-24):roles.tsv 按行序前缀匹配(sessions-here role_of 取第一个命中),表头规矩「最具体的放前面,controller(根)最后」。
+    ⇒ 新行插在第一个「目录 = d 或是 d 的前缀」的行之前(controller 行、父线行都算);没有这样的行 ⇒ 照旧追加。匹配规则本身不动。"""
+    def norm(p):
+        p = os.path.expanduser(p.strip())
+        return {p.rstrip("/") or "/", os.path.realpath(p)}
+    mine = norm(d)
+    lines = text.splitlines(keepends=True)
+    row = f"{role}\t{d}\n"
+    for i, ln in enumerate(lines):
+        s = ln.rstrip("\n")
+        if not s.strip() or s.lstrip().startswith("#") or "\t" not in s:
+            continue
+        for p in norm(s.split("\t", 1)[1]):
+            if any(m == p or m.startswith(p.rstrip("/") + "/") for m in mine):
+                return "".join(lines[:i]) + row + "".join(lines[i:])
+    return text + ("" if not text or text.endswith("\n") else "\n") + row
+
+
+def caller(shargs):
+    """→ (角色 | None, 说明)。只有 'controller' 能真岔线。"""
+    h = os.environ.get("BRANCH_LINE_AS")
+    if h and os.path.basename(os.environ.get("CS_TMUX_SOCKET") or "default") == "default":
+        say("branch-line: BRANCH_LINE_AS 只在沙箱(CS_TMUX_SOCKET 指到独立 tmux 服务器)里认 ⇒ 不理它,按真实调用者判")
+        h = None
+    if h:
+        return h, "测试钩子 BRANCH_LINE_AS"
+    r = run([os.path.join(ME, "sessions-here")] + shargs + ["--whoami"])
+    w = r.stdout.strip().split()
+    if r.returncode == 0 and w:
+        return w[0], ""
+    return None, (r.stderr.strip().splitlines() or ["sessions-here --whoami 没认出调用者"])[-1]
+
+
+def relay(o, B, who, why, parent, topic, role, name, stopped, bg, sh, pf_new=False):
+    """调用者不是总控 ⇒ 零落盘,给出照抄即可发给总控的消息,退出 6。"""
+    cmdline = build_cmd(o, B, parent, topic, stopped, o.get("role"))
+    who_s = f"{who} 线" if who else "一个没认出角色的会话"
+    msg = "\n".join([
+        f"请岔一条分支线:用户在 {who_s}直聊中提出新话题,要岔出去谈(branch-line 只许总控跑)",
+        f"- 父角色:{parent}",
+        f"- 短名:{topic}(分支角色 {role},会话名 {name})",
+        f"- 停在哪:{stopped}",
+        f"- 背景:{bg.removeprefix('背景见 ')}",
+        *([f"- 模型:{o['model']}(开线时指定;effort 照派工默认)"] if o.get("model") else []),
+        *([f"- 注意:父线 {parent} 还没有 beacon.md,这条命令会先按模板补建一份再记「停在哪」(B267)"] if pf_new else []),
+        "你跑这一条(照抄):",
+        cmdline,
+        f"开好后回我一句「已岔出 {name}」,我转告用户去那条线谈。"])
+    r = run(sh + ["--addr", "controller"])
+    addr = r.stdout.strip() if r.returncode == 0 else ""
+    say(f"branch-line: 你不是总控(调用者 = {who or '认不出'}{';' + why if why else ''})⇒ 没建任何东西。")
+    say(f"把下面两条横线之间的消息原样发给总控(SendMessage 的 to = {addr or '`' + ' '.join(sh) + ' --addr controller` 的输出'}),等它回「已岔出 {name}」再转告用户:")
+    say("-" * 8)
+    say(msg)
+    say("-" * 8)
+    done(6, "这一步归总控跑(员工线的正常路径,不是出错;退出码 6 = 还没岔):把上面那段消息发给总控即可,磁盘零改动", stage="relay", caller=who, relay_message=msg, controller_command=cmdline, controller_addr=addr)
+
+
+USAGE = """branch-line <父角色> <话题短名> --stopped "<父线停在哪,一句,≤120 字>" [--from "<背景一句>"|<文件>] [--role <名>] [--model <名>] [--cap chrome] [--dry-run]
+  员工线照样跑:不会建东西,只打印一段消息,照抄发给总控即可(退出 6 是正常路径)。
+  另有 --list · --mark-closed · --register;全部说明:branch-line --help-long"""
+
+
+def usage(rc=4, long=False):
+    if not long:
+        print(USAGE, file=sys.stderr if rc else sys.stdout)
+        sys.exit(rc)
+    src = read(os.path.realpath(__file__)).split("\nimport ", 1)[0].splitlines()[1:]
+    print("\n".join(l[2:] if l.startswith("# ") else l.lstrip("#") for l in src), file=sys.stderr if rc else sys.stdout)
+    sys.exit(rc)
+
+
+def parse(argv):
+    o = dict(pos=[], role=None, model=None, parent=None, stopped=None, frm=None, title=None, result=None, dry=False, json=False, noopen=False, mode="branch", shargs=[])
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+
+        def val():
+            nonlocal i
+            i += 1
+            if i >= len(argv):
+                usage()
+            return argv[i]
+        if a in ("-h", "--help"):
+            usage(0)
+        if a == "--help-long":
+            usage(0, long=True)
+        elif a == "--stopped":
+            o["stopped"] = val()
+        elif a == "--from":
+            o["frm"] = val()
+        elif a == "--title":
+            o["title"] = val()
+        elif a == "--cap":
+            o["cap"] = val()
+        elif a == "--role":
+            o["role"] = val()
+        elif a == "--model":
+            o["model"] = val()
+        elif a == "--parent":
+            o["parent"] = val()
+        elif a == "--register":
+            o["mode"] = "register"
+        elif a == "--result":
+            o["result"] = val()
+        elif a == "--dry-run":
+            o["dry"] = True
+        elif a == "--json":
+            o["json"] = True
+        elif a == "--no-open":
+            o["noopen"] = True
+        elif a == "--mark-closed":
+            o["mode"] = "close"
+        elif a == "--list":
+            o["mode"] = "list"
+        elif a in ("--root", "--beacons"):
+            o["shargs"] += [a, val()]
+        elif a.startswith("-"):
+            usage()
+        else:
+            o["pos"].append(a)
+        i += 1
+    return o
+
+
+def cmd_list(o, B, roles):
+    rows = []
+    for r in ["controller"] + [x for x in roles if x != "controller"]:
+        if o["pos"] and r != o["pos"][0]:
+            continue
+        f = beacon_of(B, r)
+        if f and f.endswith(".md"):
+            for e in entries(f):
+                rows.append(dict(parent=r, **e))
+    OUT["branches"] = rows
+    for e in rows:
+        say(f"{e['parent']} → {e['branch']} · {e['date']} · {'已收 ' + e['closed'] + ' · 结论：' + (e['result'] or '') if e['closed'] else '开着'} · 父线停在：{e['stopped']}")
+    if not rows:
+        say("(没有分支线记录)")
+    done(0)
+
+
+def cmd_close(o, root, B):
+    if len(o["pos"]) != 1:
+        usage()
+    role = o["pos"][0]
+    OUT.update(mode="mark-closed", branch=role)
+    parent = parent_of(B, role)
+    if not parent:
+        done(2, f"{role} 不是分支线(_beacons/{role}/ 的信标与工单里都没有「岔自」)")
+    pf = beacon_of(B, parent)
+    if not pf:
+        done(2, f"{role} 岔自 {parent},但父线的信标找不到")
+    OUT.update(parent=parent, parent_beacon=pf)
+    res = o["result"]
+    if not res:
+        af = os.path.join(B, role, "assignment.md")
+        if os.path.isfile(af):
+            m = re.search(r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?结论(?:\*\*)?[ \t]*[:：][ \t]*(.+)$", read(af), re.M)
+            res = m.group(1).strip() if m else None
+    res = one_line(res or f"没写,见 _beacons/{role}/", 160)
+    today = datetime.date.today().isoformat()
+    L, hit, already = read(pf).split("\n"), False, False
+    for i, ln in enumerate(L):
+        m = ENTRY.match(ln)
+        if m and m.group(2) == role:
+            if m.group(4):
+                already = True
+            else:
+                L[i] = f"{ln.rstrip()} · 已收 {today} · 结论：{res}"
+                hit = True
+    if o["dry"]:
+        done(0, f"--dry-run:{'会' if not already or hit else '不用'}把 {pf} 里 {role} 那一行标已收(结论：{res})", stage="dry-run")
+    if hit:
+        atomic(pf, "\n".join(L))
+    cf = os.path.join(B, "controller.md")
+    dropped = False
+    if os.path.isfile(cf):
+        t = claims_drop(read(cf), role)
+        if t is not None:
+            atomic(cf, t)
+            dropped = True
+    if hit:
+        log(B, f"分支收线 · {role}(岔自 {parent})· 结论：{res}")
+    if not hit and not already:
+        done(2, f"父线信标 {pf} 的 branches 节里没有 {role} 那一行(被手改过?)⇒ 没标;claims 行{'已删' if dropped else '无'}", claims_dropped=dropped)
+    done(0, f"{parent} 信标里 {role} 那一行{'已标「已收」' if hit else '早已标过,不重写'};结论：{res}" + (";抄的那行 claims 已删" if dropped else ""),
+         result=res, marked=hit, claims_dropped=dropped)
+
+
+def cmd_register(o, root, B, roles):
+    """v4.96 B267:手工开的线(工单带「岔自」)补登记到父线 branches 节;dispatch 装单后调。"""
+    if len(o["pos"]) != 1:
+        usage()
+    role = o["pos"][0]
+    OUT.update(mode="register", branch=role, registered=False)
+    parent = o.get("parent") or parent_of(B, role)
+    if not parent:
+        done(2, f"{role} 的信标与工单里都没有「岔自」⇒ 不是附属线,没登记")
+    OUT["parent"] = parent
+    if parent == role:
+        done(4, f"{role} 岔自它自己?工单「岔自」写错了 ⇒ 没登记")
+    if parent != "controller" and parent not in roles:
+        done(2, f"{role} 岔自 {parent},但本区没有 {parent} 这个角色(本区:{' '.join(roles)})⇒ 没登记;看是不是「岔自」写错了")
+    pf, pf_new, pf_why = parent_beacon(B, parent)
+    if pf_why:
+        done(4, pf_why + " ⇒ 没登记")
+    OUT.update(parent_beacon=pf, parent_beacon_created=pf_new)
+    if not pf_new and any(e["branch"] == role for e in entries(pf)):
+        done(0, f"{parent} 信标里已有 {role} 那一行,不重写", stage="already")
+    st = o["stopped"]
+    if not st:
+        af = os.path.join(B, role, "assignment.md")
+        m = os.path.isfile(af) and re.search(r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?父线停在(?:\*\*)?[ \t]*[:：][ \t]*(.+)$", read(af), re.M)
+        st = m.group(1) if m else "(手工开线,dispatch 补登;没写)"
+    entry = f"- {datetime.date.today().isoformat()} · 岔出 {role} · 父线停在：{one_line(st)}"
+    OUT["entry"] = entry
+    if o["dry"]:
+        done(0, f"--dry-run:会登记为 {parent} 的附属线({'先按模板补建 ' + pf + ',再' if pf_new else ''}在 {pf} 追一行:{entry})", stage="dry-run")
+    if pf_new:
+        make_beacon(pf, parent)
+    atomic(pf, add_entry(read(pf), entry))
+    bb = os.path.join(B, role, "beacon.md")   # 分支信标身份节补「岔自」(工单会被整文件替换,信标那行长命)
+    if os.path.isfile(bb) and not re.search(r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?岔自(?:\*\*)?[ \t]*[:：]", read(bb), re.M):
+        ident = f"- 岔自: `{parent}` · {datetime.date.today().isoformat()}(手工开线,dispatch 补登;谈完 `line-close {role}`)"
+        bt = read(bb)
+        bt = re.sub(r"(^## 身份[^\n]*\n\n?)", lambda m: m.group(1) + ident + "\n", bt, count=1, flags=re.M) if re.search(r"^## 身份", bt, re.M) else bt.rstrip("\n") + "\n\n## 身份\n\n" + ident + "\n"
+        atomic(bb, bt)
+    log(B, f"补登记附属线 · {parent} → {role}(手工开线,工单带岔自)" + ("(父线信标按模板补建)" if pf_new else ""))
+    done(0, f"已登记为 {parent} 的附属线({os.path.relpath(pf, B)} 的 branches 节追了一行{';父线信标是按模板补建的' if pf_new else ''};branch-line --list 读得出)",
+         stage="registered", registered=True)
+
+
+def cmd_branch(o, root, B, mode, roles):
+    if len(o["pos"]) != 2:
+        usage()
+    parent, topic = o["pos"]
+    today = datetime.date.today().isoformat()
+    OUT.update(mode="branch", parent=parent, topic=topic)
+    if not o["stopped"] or not o["stopped"].strip():
+        done(4, "缺 --stopped \"<父线停在哪,一句>\"(岔出去之前先把当前话题停在哪写下来;例:--stopped \"B190 样机第 2 版等你看截图\")")
+    n_st = len(re.sub(r"\s+", " ", o["stopped"]).strip())   # B194-a:超长以前静默截成「…」,截断版还进了照抄命令 ⇒ 改成拒
+    if n_st > 120:
+        done(4, f"--stopped 有 {n_st} 字,上限 120(它是父线信标里的一行)⇒ 压成一句;细节写进文件用 --from 给")
+    if o["frm"] and not os.path.isfile(o["frm"]) and len(re.sub(r"\s+", " ", o["frm"]).strip()) > 300:
+        done(4, "--from 的文字超过 300 字 ⇒ 写进一个文件,--from 给文件路径")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,30}", topic) or topic.startswith("line"):
+        done(4, f"话题短名「{topic}」不合:小写字母 / 数字 / 短横,2–31 字,不以 line 开头(它要当目录名与会话名)")
+    if parent != "controller" and parent not in roles:
+        done(2, f"父角色 {parent} 不存在(本区角色:{' '.join(roles)})")
+    gp = parent_of(B, parent) if parent != "controller" else None   # v4.97 B269:只许一层
+    if gp:
+        OUT["grandparent"] = gp
+        g_role = o.get("role")
+        if not g_role and len(("ctl" if gp == "controller" else gp) + "-" + topic) > 24:
+            g_role = suggest_role(root, B, roles, gp, topic)
+        cmd = build_cmd(o, B, gp, topic, one_line(o["stopped"]), g_role)
+        done(4, f"{parent} 本身是附属线(岔自 {gp});附属线下面不许再开附属线(只许一层,用户 12-09 裁)⇒ 改挂上一层父线 {gp},新线与 {parent} 并列。照抄:\n{cmd}",
+             suggested_parent=gp, suggested_command=cmd)
+    if o.get("model"):   # v4.97 B269:只收模型名
+        mv = o["model"].strip()
+        if not re.fullmatch(r"(?i)(claude-)?(fable|opus|sonnet|haiku)([- ]?\d+([.-]\d+)?)?", mv):
+            done(4, f"--model「{mv}」不合:只给模型名(例 opus · fable · sonnet · claude-fable-5-2),不带 effort(effort 一律用派工默认)")
+        o["model"] = mv
+    pf, pf_new, pf_why = parent_beacon(B, parent)   # v4.96 B267:缺 md 信标 ⇒ 补建(第 5 步前),JSON ⇒ 拒
+    if pf_why:
+        done(4, pf_why)
+    OUT["parent_beacon_created"] = pf_new
+    if o.get("role"):   # v4.96 B267:调用者给短名
+        bad = role_bad(o["role"])
+        if bad:
+            done(4, bad)
+        role = o["role"]
+    else:
+        role = ("ctl" if parent == "controller" else parent) + "-" + topic
+        if len(role) > 24:
+            sug = suggest_role(root, B, roles, parent, topic)
+            cmd = build_cmd(o, B, parent, topic, one_line(o["stopped"]), sug) if sug else ""
+            done(4, f"分支角色名「{role}」{len(role)} 字,超 24 字上限(角色名 = 目录名 = 地址,与 lines-layout --add / promote 同一规矩)⇒ 加 --role <短名>。"
+                    + (f"建议 --role {sug},照抄:\n{cmd}" if sug else "没算出可用的建议名,自己给一个"),
+                 suggested_role=sug, suggested_command=cmd)
+    name = f"{topic}-from-{parent}"
+    sh = [os.path.join(ME, "sessions-here")] + o["shargs"]
+    # B214 第二步(2026-11-20):工位落在哪由 sessions-here --new-dir 定(区开了 lines 布局 ⇒ <根>/lines/<分支>,否则 <根>/<分支>);问不出来 ⇒ 老位置
+    nd = run(sh + ["--new-dir", role])
+    d = nd.stdout.strip() if nd.returncode == 0 and nd.stdout.strip().startswith("/") else os.path.join(root, role)
+    rb = os.path.join(B, role)
+    OUT.update(branch=role, name=name, dir=d, beacons_dir=rb, parent_beacon=pf)
+    if role in roles or os.path.exists(d) or os.path.exists(rb) or os.path.exists(rb + ".md"):
+        r = run(sh + ["--pid", role])
+        if r.returncode == 0 and r.stdout.strip():
+            done(3, f"同名分支 {role} 已经活着(pid {r.stdout.strip()})⇒ 直接去那条线接着谈;要另开就换个短名")
+        if r.returncode == 3:
+            done(3, f"角色 {role} 有两个活会话 ⇒ 停,报用户")
+        done(4, f"撞名:{role} 已存在({'目录 ' + d if os.path.exists(d) else '信标 ' + rb})⇒ 换个短名;旧分支谈完了就留着它当记录")
+    sock = os.environ.get("CS_TMUX_SOCKET") or os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid(), "default")
+    if not o["noopen"] and shutil.which("tmux") and run(["tmux", "-S", sock, "has-session", "-t", "=" + name]).returncode == 0:
+        done(3, f"tmux 会话名 {name} 已被占(全机一个命名空间)⇒ 换个短名")
+    stopped = one_line(o["stopped"])
+    bg = o["frm"] or ""
+    if bg and os.path.isfile(bg):
+        bg = "背景见 " + os.path.abspath(bg)
+    bg = one_line(bg, 300) or "(没给背景;等用户在本窗格开口)"
+    title = one_line(o["title"] or topic, 80)
+    ctext = read(os.path.join(B, "controller.md")) if os.path.isfile(os.path.join(B, "controller.md")) else ""
+    new_c, cnote = claims_inherit(ctext, parent, role, today)
+    entry = f"- {today} · 岔出 {role} · 父线停在：{stopped}"
+    cap_line = f"- **能力**: {one_line(o['cap'], 60)}\n" if o.get("cap") else ""
+    iq = f"{o['model']}(开线时指定 · branch-line --model,B269;只指定模型,其余照派工默认)" if o.get("model") else "默认"
+    shx = os.path.join(B, "bin", "sessions-here") if os.path.exists(os.path.join(B, "bin", "sessions-here")) else os.path.join(ME, "sessions-here")
+    if parent == "controller":
+        route = (f"父线就是总控:中途提问、交付都 SendMessage 发总控(地址 `{shx} --addr controller` 现算)。交付:一句结论写进下面「结论」格、state 改 delivered、"
+                 f"`_beacons/log-<今天>.md` 追一行「附属线交付 · {role} → controller · <一句>」,再发总控")
+    else:
+        route = (f"发父线 {parent}(B269:附属线的上级是父线):中途提问、交付都 SendMessage 发父线,地址现算 `{shx} --addr {parent}`;它退出非 0 = 父线已关 / 睡着 ⇒ 改发总控 "
+                 f"`--addr controller`。交付:一句结论写进下面「结论」格、state 改 delivered、`_beacons/log-<今天>.md` 追一行「附属线交付 · {role} → {parent} · <一句>」,再发父线;"
+                 f"不另给总控发消息(总控看流水与看板)。验收归父线或用户")
+    order = f"""- **state**: assigned {today} {datetime.datetime.now().strftime('%H:%M')}
+- **title**: {title}
+- **name**: {name}
+- **岔自**: {parent}
+{cap_line}- **dispatched_by / 日期**: branch-line(直聊中岔出的新话题)· {today}
+- **主要矛盾**: 不适用:这是从 {parent} 线岔出来的新话题,另开干净会话是为了不把父线撑大、父线停在哪有据可查
+- **目的**: {bg}
+- **交付物**: 这个话题谈出的结论;要落盘就落本线目录 `{os.path.relpath(d, root)}/` 或写权范围内的正本
+- **完成判据**:
+  - C1 用户说这个话题谈完了 · 人审
+  - C2 下面「结论」格写了一句 · 验:`grep -qE '^- [*][*]结论[*][*]: *[^ ]' {os.path.relpath(os.path.join(rb, 'assignment.md'), root)}`
+- **禁区**: 不接手 {parent} 线停下的活(那条线停在:{stopped});写权 = 本线目录 + 岔出时父线的写权(`_beacons/controller.md` 的 claims 块)
+- **档位**: 一次过档
+- **智力档位**: {iq}
+- **硬预算**: 用户直聊,不设;又出现无关的新话题 ⇒ 记进本线 inbox,或请{'总控' if parent == 'controller' else f'父线 {parent}'}另岔一条与本线并列的(附属线下面不许再开附属线,只许一层)
+- **回报路由**: {route}。关线由{'总控' if parent == 'controller' else '父线'}或用户说一声、总控执行(`line-close {role}`),父线信标那一行自动标「已收」并带上「结论」格这句
+- **结论**:
+- **不同意之处**: 回报必写。
+- **开工序**: 1. 派工消息要回执就回一句 2. 读 `_beacons/staff-common.md` 的铁则 3. 等用户在本窗格开口,不自己找活
+"""
+    plan = [f"建目录 {d}/ 与 {rb}/beacon.md(身份带「岔自: {parent}」)", f"写权:{cnote}"] + ([f"父线 {parent} 没有 beacon.md ⇒ 按模板补建 {pf}"] if pf_new else []) + [f"{pf} 追一行:{entry}",
+            ("装工单(--no-open,不开线)" if o["noopen"] else f"dispatch {role} --tmux(会话名 {name})")]
+    OUT.update(claims=cnote, entry=entry, plan=plan)
+    who, why = caller(o["shargs"])
+    OUT.update(caller=who)
+    if o["dry"]:
+        for p in plan:
+            say("  会做:" + p)
+        if who != "controller":
+            say(f"  注意:调用者 = {who or '认不出'},不是总控 ⇒ 真跑会被拒(退出 6)并打印一段转给总控的消息")
+        done(0, "--dry-run,到此为止(磁盘零改动)", stage="dry-run")
+
+    # 1b 只许总控岔线(B194 续):参数都核过了,消息里的命令总控照抄即可
+    if who != "controller":
+        relay(o, B, who, why, parent, topic, role, name, stopped, bg, sh, pf_new)
+
+    # 2 建目录与信标
+    made = []
+    par = os.path.dirname(d)   # B218 续:容器目录可能还不在(第一次开线才建);本次建出来的,撤回时空了也撤
+    par_made = par if os.path.basename(par) == lines_name(os.path.join(B, "roles.tsv")) and not os.path.lexists(par) else None   # B222:容器名问 lines_name
+    def unpar():
+        if par_made:
+            try: os.rmdir(par_made)
+            except OSError: pass
+    try:
+        os.makedirs(d)
+        made.append(d)
+        os.makedirs(rb)
+        made.append(rb)
+        tpl = os.path.join(SKILL, "reference", "templates", "_beacons", "_role-template", "beacon.md")
+        bt = read(tpl) if os.path.isfile(tpl) else "# <角色> / beacon.md\n\n## 身份\n\n- role: `<角色>`\n\n## pending_rulings\n\n## completed\n"
+        bt = bt.replace("<角色>", role)
+        ident = f"- 岔自: `{parent}` · {today} · 话题:{title}(分支线:谈完即收,`line-close {role}`;父线信标的 branches 节有对应一行)"
+        bt = re.sub(r"(^## 身份[^\n]*\n\n?)", lambda m: m.group(1) + ident + "\n", bt, count=1, flags=re.M) if re.search(r"^## 身份", bt, re.M) else bt + "\n## 身份\n\n" + ident + "\n"
+        with open(os.path.join(rb, "beacon.md"), "w", encoding="utf-8") as f:
+            f.write(bt)
+        rt = os.path.join(B, "roles.tsv")
+        rt_old = read(rt) if os.path.isfile(rt) else None
+        if rt_old is not None:
+            atomic(rt, tsv_insert(rt_old, role, d))   # B233:插在抢先命中它的行(controller / 父线)之前,不再追加到末尾
+    except OSError as e:
+        for x in reversed(made):
+            shutil.rmtree(x, ignore_errors=True)
+        unpar()
+        done(4, f"建分支目录失败:{e}(已撤)")
+
+    def rollback():
+        for x in reversed(made):
+            shutil.rmtree(x, ignore_errors=True)
+        unpar()
+        if rt_old is not None:
+            atomic(rt, rt_old)
+
+    # 3 工单 + 预检
+    of = os.path.join(tempfile.mkdtemp(prefix="branch-line."), "order.md")
+    with open(of, "w", encoding="utf-8") as f:
+        f.write(order)
+    disp = [os.path.join(ME, "dispatch"), role, "--from", of] + o["shargs"]
+    if not o["noopen"]:
+        r = run(disp + ["--tmux", "--check"])
+        if r.returncode != 0:
+            rollback()
+            sys.stderr.write(r.stdout + r.stderr)
+            done(r.returncode, f"dispatch 预检没过(rc={r.returncode},原因见上)⇒ 已撤,磁盘零改动", stage="precheck")
+
+    # 4 写权继承
+    if new_c is not None:
+        atomic(os.path.join(B, "controller.md"), new_c)
+    # 5 父线记一行(v4.96 B267:父线没有 md 信标 ⇒ 先按模板补建)
+    if pf_new:
+        make_beacon(pf, parent)
+        say(f"branch-line: 父线 {parent} 原来没有 beacon.md ⇒ 已按 _role-template 补建 {pf}")
+    atomic(pf, add_entry(read(pf), entry))
+    ob = []
+    for fn, kind in ((pf, "controller" if parent == "controller" else "role"),) + (((os.path.join(B, "controller.md"), "controller"),) if new_c is not None and parent != "controller" else ()):
+        big, n, lim = over(fn, kind)
+        if big:
+            ob.append(fn)
+            say(f"branch-line: WARN {fn} 现在 {n} B > {lim} B(beacon-size 会报超标)⇒ 这一行照记了,有空把旧内容搬去 handoff / archive")
+    OUT["over_budget"] = ob
+    log(B, f"岔出 · {parent} → {role} · 父线停在：{stopped}" + (f"(父线信标按模板补建)" if pf_new else ""))
+
+    # 6 开线
+    if o["noopen"]:
+        shutil.copyfile(of, os.path.join(rb, "assignment.md"))
+        done(0, f"分支线 {role} 已建、单已装、没开线;开线:{os.path.join(ME, 'dispatch')} {role} --tmux", stage="installed")
+    r = run(disp + ["--tmux"])
+    (sys.stderr if JSON else sys.stdout).write(r.stdout)
+    sys.stderr.write(r.stderr)
+    OUT["dispatch_rc"] = r.returncode
+    if r.returncode != 0:
+        if not os.path.isfile(os.path.join(rb, "assignment.md")):
+            shutil.copyfile(of, os.path.join(rb, "assignment.md"))
+        done(r.returncode, f"分支线 {role} 已建、父线那一行已记,但 dispatch 开线没成(rc={r.returncode})⇒ 按上面的提示处理后 `dispatch {role} --tmux` 重试,不要再跑 branch-line", stage="spawn-failed")
+    done(0, f"已岔出 {name}(岔自 {parent})。父线停在：{stopped}。用户在看板侧栏点 `{name}` 接着谈新话题;谈完 `line-close {role}`", stage="opened")
+
+
+def main():
+    global JSON
+    o = parse(sys.argv[1:])
+    JSON = o["json"]
+    root, B, mode, roles = locate(o["shargs"])
+    OUT.update(root=root)
+    if o["mode"] == "list":
+        cmd_list(o, B, roles)
+    elif o["mode"] == "close":
+        cmd_close(o, root, B)
+    elif o["mode"] == "register":
+        cmd_register(o, root, B, roles)
+    else:
+        cmd_branch(o, root, B, mode, roles)
+
+
+if __name__ == "__main__":
+    main()

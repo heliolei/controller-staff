@@ -1,0 +1,32 @@
+#!/bin/bash
+# 用法:line-hold <claude 命令行…> | line-hold -h|--help —— 员工线窗格的拉起包装(v4.22 B66,用户 10-22 裁:tmux 里的 claude 线任何误按都不得挂起或关闭)。
+# dispatch --tmux 用它包 claude;窗格进程链:tmux → bash(本脚本)→ [systemd-run --scope →] claude。
+#   1. 挂起:ctrl+z 是 claude 写死的(不走 keybindings):关 raw mode → kill(self, SIGTSTP) → 等 SIGCONT 才重画。
+#      v4.75 B228(用户 11-21 裁:每秒轮询「太扯淡、极大消耗」)起从源头拦:tmux 根表绑 C-z,前台是 claude 的窗格吞掉这个键、别的窗格照发
+#      (那一行见 reference/tmux-ctrl-z.conf;判据 = pane_current_command 是 claude,或本窗格有用户选项 @cs_claude)。
+#      本脚本起 claude 前给本窗格设 @cs_claude、claude 退出后清掉 —— 经本脚本起的线前台进程组头是 bash,只看 pane_current_command 不命中。
+#      trap '' TSTP TTIN TTOU 保留(忽略可跨 exec 继承):绑定没加载时 ctrl+z 也不会让进程停,只是界面停在「has been suspended」,
+#      手动 `kill -CONT <claude pid>` 即回(不再有看守自动补,也不再有任何常驻子进程)。
+#   2. 关闭:claude 退出(/exit、ctrl+d×2、崩溃)后不留可 exit 的 shell,打印持位提示 + resume 命令,read 阻塞;
+#      resume 的会话号 = 退出后本工位对话分区(~/.claude/projects/<编码后的 pwd -P>/)里最新的 UUID 形记录(/clear 换号后新记录即最新)。
+#      ctrl+c / ctrl+d / ctrl+z 都无效(HUP 照常:窗格被关就退出)。窗格由总控处置(dispatch 残留壳自清 / 用户 TMUX_GUARD_ALLOW=1 tmux kill-session)。
+#      dispatch 再给窗格 set -p remain-on-exit on:万一本脚本也死了,窗格留着显示 dead,不连带关会话。
+case ${1:-} in -h|--help) sed -n '2,14p' "$(readlink -f "${BASH_SOURCE[0]}")" | sed 's/^# \{0,1\}//'; exit 0 ;; esac   # B161:--help 打文件头,不起 claude / 不持位
+# B173 第 1 期 b(2026-11-14):平台小层只剩 plat_tmux_bin 一处用到(B228 起);小层缺 ⇒ 只是不设 @cs_claude(tmux 不拦 ctrl+z),claude 照起。
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+. "$(cd "$(dirname "$_me")" && pwd -P)/_platform.sh" || echo "line-hold: 缺平台小层 _platform.sh ⇒ 不设 @cs_claude,tmux 不替本线拦 ctrl+z" >&2
+trap '' TSTP TTIN TTOU; trap : INT QUIT   # INT/QUIT 用空处理(不跨 exec 继承):ctrl+c 打不死本脚本
+# B228:窗格标记 —— 只在 tmux 里、且拿得到本服务器 socket 与本窗格 id 时设;失败不影响起 claude(只是 tmux 不拦 ctrl+z)
+_mark_on()  { [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] && type plat_tmux_bin >/dev/null 2>&1 && "$(plat_tmux_bin)" -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE" @cs_claude 1 2>/dev/null; return 0; }
+_mark_off() { [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] && type plat_tmux_bin >/dev/null 2>&1 && "$(plat_tmux_bin)" -S "${TMUX%%,*}" set-option -p -u -t "$TMUX_PANE" @cs_claude 2>/dev/null; return 0; }
+_mark_on
+"$@"; rc=$?
+_mark_off
+# B228:会话号不再靠看守每秒抄 sessions/<pid>.json(退出时已被删),改为退出后取本工位对话分区里最新的 UUID 形记录
+_part="$HOME/.claude/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+sid=$(ls -t "$_part" 2>/dev/null | grep -m1 -E '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl$'); sid=${sid%.jsonl}
+trap '' INT QUIT TSTP TTIN TTOU   # HUP 不忽略(v4.23 B67):窗格 / 会话被关 ⇒ 随之退出,不留孤儿壳
+printf '\n\e[1;33m[line-hold] claude 已退出(rc=%s,%s)。本窗格持位,等总控处置;不要在这里关窗格。\e[0m\n' "$rc" "$(date '+%F %T')"
+printf '  接回这条线:cd %q && claude --resume %s\n' "$PWD" "${sid:-<会话 id,见 claude --resume 列表>}"
+printf '  (ctrl+c / ctrl+d / ctrl+z 在此均无效)\n'
+while :; do read -r _ || { [[ -t 0 ]] || exit 0; sleep 2; }; done   # tty 已挂断 ⇒ 退出(HUP 漏了也不留壳)

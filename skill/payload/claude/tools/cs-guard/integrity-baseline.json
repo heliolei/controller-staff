@@ -1,0 +1,36 @@
+{
+ "ts": "2026-12-27T10:52:43+01:00",
+ "note": "written by `integrity --accept`; never auto-updated (B47)",
+ "scripts": {
+  "guard-blast": {
+   "sha256": "744af1e3b46b067f9768cf0602772194629152fd7eec9536db1bb5504257b499",
+   "mode": "0o775"
+  },
+  "guard-sendmessage": {
+   "sha256": "06eb1dcd3fa10558c39f0c3c1a8c704933890b3b466534eada8cf5083a631e9d",
+   "mode": "0o775"
+  },
+  "kill-guard": {
+   "sha256": "02f573f9a0949cbd17b11f314b0c9a76f7bb0d5090806d10e4516f75dc2d7a32",
+   "mode": "0o775"
+  },
+  "tmux-guard": {
+   "sha256": "6b6626c005cf6f70d19996fb12c2d9626f788e845227770dc5b5c0f3fb2faa27",
+   "mode": "0o775"
+  },
+  "unset-tmux-for-bash": {
+   "sha256": "8e40ffac4571d738cfaecfabe6b438aa96fbc0957d7076a32717b1a23b39d443",
+   "mode": "0o775"
+  }
+ },
+ "links": {
+  "bin/kill": "../kill-guard",
+  "bin/pkill": "../kill-guard",
+  "bin/tmux": "../tmux-guard"
+ },
+ "hooks": [
+  "PreToolUse[Bash]:cs-guard/guard-blast",
+  "PreToolUse[SendMessage]:cs-guard/guard-sendmessage",
+  "SessionStart[*]:cs-guard/unset-tmux-for-bash"
+ ]
+}

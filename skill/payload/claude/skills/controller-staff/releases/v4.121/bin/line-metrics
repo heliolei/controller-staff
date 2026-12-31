@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""line-metrics —— 派工三数(+回执)从 ~/.claude/projects/**/*.jsonl 现查。只读。(N16;原型 monitor 10-02 dispatch-metrics)
+
+用法: line-metrics [--since '2026-09-30 15:37'|14:30|7d|24h] [--until ...] [--project 子串] [--all] [--csv out.csv]
+  缺省窗口 = 近 7 天;--project 只看 transcript 目录名含该子串的发方(如 controller-staff、appsim)。
+
+定义(每一单 = 总控 transcript 里一次 SendMessage,消息含「工单已就位」;--all 则所有 SendMessage 都计):
+  calls   用户最后一句真话 → 本次 SendMessage 之间,总控发出的工具调用数(不含这次 SendMessage)
+  say→send  该用户话时间戳 → SendMessage tool_use 时间戳(秒)
+  deliver   SendMessage 时间戳 → 收方 transcript 首次出现该消息(queue-operation enqueue 或 user 记录,取早者)
+  say→ack   用户话 → 回执到总控(= 用户体感的「派完了」,对照 09-10 的 64–73 s)
+  ack       SendMessage 时间戳 → 收方回给总控的第一条 SendMessage 出现在总控 transcript(秒)
+时间均为本地时区(--since/--until 按本地解析);接受 Nd / Nh / 'YYYY-MM-DD HH:MM' / 裸 HH:MM(= 今天)。
+「疑」:找不到收方 / 回执 / 用户话,或用户话距发出 >30 min(多半中间隔了别的事)。
+"""
+import argparse, glob, json, os, re, statistics, sys
+from datetime import datetime, timedelta
+
+ROOT = os.path.expanduser('~/.claude/projects')
+SOCK_RE = re.compile(r'<cross-session-message from="([^"]+)"')
+
+
+def ts(s):
+    return datetime.fromisoformat(s.replace('Z', '+00:00'))
+
+
+def local(s):
+    return datetime.fromisoformat(s).astimezone()
+
+
+HOME_KEY = re.sub(r'[^A-Za-z0-9]', '-', os.path.expanduser('~')) + '-'
+
+
+def short_proj(d):
+    d = os.path.basename(d)
+    if d.startswith(HOME_KEY):
+        d = d[len(HOME_KEY):]
+    for p in ('projects-code-', 'notes-ai-'):
+        if d.startswith(p):
+            return d[len(p):]
+    return d
+
+
+def parse_when(s):
+    m = re.fullmatch(r'(\d+)([dh])', s.strip())
+    if m:
+        n = int(m.group(1))
+        return datetime.now().astimezone() - (timedelta(days=n) if m.group(2) == 'd' else timedelta(hours=n))
+    if re.fullmatch(r'\d{1,2}:\d{2}(:\d{2})?', s.strip()):  # 裸 HH:MM[:SS] ⇒ 今天
+        s = f'{datetime.now():%Y-%m-%d} {s.strip():0>5}'
+    return local(s)
+
+
+def is_real_user(d):
+    if d.get('type') != 'user' or d.get('isMeta') or d.get('isSidechain'):
+        return False
+    c = d.get('message', {}).get('content')
+    if isinstance(c, str):
+        txt = c
+    elif isinstance(c, list):
+        if any(x.get('type') == 'tool_result' for x in c):
+            return False
+        txt = ' '.join(x.get('text', '') for x in c if x.get('type') == 'text')
+    else:
+        return False
+    if not txt.strip() or txt.lstrip().startswith(('<command-', '<local-command', '<system-reminder', '<task-notification', 'Another Claude session', '[Cross-session')):
+        # 斜杠命令本身算用户动作
+        return txt.lstrip().startswith('<command-name>')
+    return True
+
+
+def user_text(d):
+    c = d['message']['content']
+    if isinstance(c, str):
+        return c
+    return ' '.join(x.get('text', '') for x in c if x.get('type') == 'text')
+
+
+def load(since, until):
+    files = [f for f in glob.glob(f'{ROOT}/**/*.jsonl', recursive=True)
+             if os.path.getmtime(f) >= since.timestamp() and '/subagents/' not in f]
+    sends, recvs = [], []  # recvs: (file, ts, from_sock, body, msg_id)
+    events = {}  # file -> list of (ts, kind, payload)
+    for f in files:
+        ev = []
+        try:
+            lines = open(f, encoding='utf-8', errors='replace').readlines()
+        except OSError:
+            continue
+        tool_ids = {}
+        for l in lines:
+            try:
+                d = json.loads(l)
+            except ValueError:
+                continue
+            t = d.get('timestamp')
+            if not t:
+                continue
+            T = ts(t)
+            if d.get('type') == 'queue-operation' and 'cross-session-message' in str(d.get('content', '')):
+                c = d['content']; m = SOCK_RE.search(c)
+                body = c.split('>', 1)[1].strip()[:120] if '>' in c else ''
+                recvs.append((f, T, m.group(1) if m else None, body, None))
+                continue
+            if d.get('type') == 'user':
+                o = d.get('origin') or {}
+                if o.get('kind') == 'peer':
+                    recvs.append((f, T, o.get('from'), (o.get('body') or '').strip()[:120], o.get('msg_id')))
+                elif is_real_user(d):
+                    ev.append((T, 'user', user_text(d)[:80]))
+                c = d.get('message', {}).get('content')
+                if isinstance(c, list):
+                    for x in c:
+                        if x.get('type') == 'tool_result' and x.get('tool_use_id') in tool_ids:
+                            s = tool_ids[x['tool_use_id']]
+                            m = re.search(r'"msg_id":"([0-9a-f-]+)"', str(x.get('content')))
+                            if m:
+                                s['msg_id'] = m.group(1)
+                            if '"success":false' in str(x.get('content')).replace('\\"', '"'):
+                                s['fail'] = True
+                continue
+            if d.get('type') == 'assistant' and not d.get('isSidechain'):
+                for x in d.get('message', {}).get('content') or []:
+                    if x.get('type') != 'tool_use':
+                        continue
+                    if x.get('name') == 'SendMessage':
+                        inp = x.get('input', {})
+                        s = dict(file=f, ts=T, to=inp.get('to', ''), msg=inp.get('message', ''), msg_id=None, fail=False,
+                                 sess=d.get('sessionId'))
+                        tool_ids[x['id']] = s
+                        sends.append(s)
+                        ev.append((T, 'send', s))
+                    else:
+                        ev.append((T, 'tool', x.get('name')))
+        ev.sort(key=lambda e: e[0])
+        events[f] = ev
+    return sends, recvs, events
+
+
+def match(recvs, s, exclude=None):
+    """收方记录:有 msg_id 就只认 msg_id(防同文重发被误配);再补同文件、同正文、更早的 enqueue 记录。"""
+    body = s['msg'].strip()[:60]
+    if s['msg_id']:
+        hit = [r for r in recvs if r[4] == s['msg_id'] and r[0] != exclude]
+    if s['msg_id'] and hit:
+        files = {r[0] for r in hit}
+        hit += [r for r in recvs if r[4] is None and r[0] in files and r[3][:60] == body
+                and s['ts'] - timedelta(seconds=5) <= r[1] <= max(h[1] for h in hit if h[0] == r[0])]
+    if not s['msg_id'] or not hit:  # 收方忙时只记 queue-operation(无 msg_id),按正文认
+        hit = [r for r in recvs if r[0] != exclude and r[3][:60] == body and r[1] >= s['ts'] - timedelta(seconds=5)]
+    return sorted(hit, key=lambda r: r[1])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--since', default='7d')
+    ap.add_argument('--project', help='只看发方 transcript 目录名含此子串的')
+    ap.add_argument('--until')
+    ap.add_argument('--all', action='store_true', help='所有 SendMessage(不只工单)')
+    ap.add_argument('--csv')
+    a = ap.parse_args()
+    if a.project:  # B24(2026-10-12):目录名把 / _ . 都写成 -(Claude Code 规则),参数同规则规范化,docs-b 不再静默 0 单
+        a.project = re.sub(r'[/_.]', '-', a.project)
+    since = parse_when(a.since)
+    until = parse_when(a.until) if a.until else datetime.now().astimezone()
+    sends, recvs, events = load(since, until)
+
+    # 每个 transcript 自己的 socket:它被别人回信时 from=它?不,收信方看到的 from 是发方 socket。
+    # 用「发方 transcript 发往 X 的消息,被 X 的 transcript 收到」反推 X 的 socket ↔ 文件映射。
+    rows = []
+    for s in sends:
+        if not (since <= s['ts'] <= until):
+            continue
+        if not a.all and '工单已就位' not in s['msg']:
+            continue
+        if a.project and a.project not in os.path.basename(os.path.dirname(s['file'])):
+            continue
+        body = s['msg'].strip()[:120]
+        hits = match(recvs, s, exclude=s['file'])
+        rf = hits[0][0] if hits else None
+        deliver = (hits[0][1] - s['ts']).total_seconds() if hits else None
+        from_sock = hits[0][2] if hits else None  # 总控自己的 socket
+        # 回执:收方文件里,收信之后第一条发往 from_sock 的 SendMessage;在总控文件里出现的时刻
+        ack = None
+        if rf and from_sock:
+            back = [x for x in sends if x['file'] == rf and x['ts'] >= hits[0][1] and x['to'] in (from_sock,) ]
+            if not back:  # 按名回信
+                back = [x for x in sends if x['file'] == rf and x['ts'] >= hits[0][1] and not x['to'].startswith('uds:')]
+            back.sort(key=lambda x: x['ts'])
+            if back:
+                b = back[0]
+                arr = [r for r in match(recvs, b) if r[0] == s['file']]
+                ack = ((arr[0][1] if arr else b['ts']) - s['ts']).total_seconds()
+        # 用户话与调用数
+        ev = events[s['file']]
+        i = next(k for k, e in enumerate(ev) if e[1] == 'send' and e[2] is s)
+        j = i - 1
+        while j >= 0 and ev[j][1] != 'user':
+            j -= 1
+        calls = sum(1 for e in ev[j + 1:i] if e[1] in ('tool', 'send'))
+        say = (s['ts'] - ev[j][0]).total_seconds() if j >= 0 else None
+        utext = ev[j][2] if j >= 0 else ''
+        flags = ['发送失败'] if s['fail'] else []
+        if rf is None: flags.append('无收方')
+        if ack is None: flags.append('无回执')
+        if say is None or say > 1800: flags.append('用户话远')
+        rows.append(dict(inst=short_proj(os.path.dirname(s['file'])), sess=s['sess'][:8], at=s['ts'].astimezone().strftime('%m-%d %H:%M:%S'),
+                         to=short_proj(os.path.dirname(rf)) if rf else s['to'][-22:], calls=calls, say=say, deliver=deliver, ack=ack, say_ack=(say + ack) if (say is not None and ack is not None) else None,
+                         flag='疑:' + '/'.join(flags) if flags else '', user=utext.replace('\n', ' ')[:40]))
+
+    f = lambda v: '—' if v is None else (f'{v:.1f}' if abs(v) < 10 else f'{v:.0f}')
+    by = {}
+    for r in rows:
+        by.setdefault(r['inst'], []).append(r)
+    print(f'# 窗口 {since:%Y-%m-%d %H:%M} → {until:%Y-%m-%d %H:%M} · 样本 {len(rows)} 单\n')
+    print('| 实例 | 发出 | 收方 | 调用 | 说→发 s | 投递 s | 回执 s | 说→回执 s | 标 | 用户话 |')
+    print('|---|---|---|---|---|---|---|---|---|---|')
+    for inst, rs in sorted(by.items()):
+        for r in sorted(rs, key=lambda r: r['at']):
+            print(f"| {inst} | {r['at']} | {r['to']} | {r['calls']} | {f(r['say'])} | {f(r['deliver'])} | {f(r['ack'])} | {f(r['say_ack'])} | {r['flag']} | {r['user']} |")
+    print('\n## 中位数(不含「疑」行;括号 = 最大)\n')
+    print('| 实例 | n | 调用 | 说→发 s | 投递 s | 回执 s | 说→回执 s |')
+    print('|---|---|---|---|---|---|---|')
+    def med(rs, k):
+        v = [r[k] for r in rs if r[k] is not None]
+        return f'{f(statistics.median(v))} ({f(max(v))})' if v else '—'
+    for inst, rs in sorted(by.items()) + [('**全部**', rows)]:
+        ok = [r for r in rs if not r['flag']]
+        print(f"| {inst} | {len(ok)}/{len(rs)} | {med(ok,'calls')} | {med(ok,'say')} | {med(ok,'deliver')} | {med(ok,'ack')} | {med(ok,'say_ack')} |")
+    if a.csv and rows:
+        import csv
+        with open(a.csv, 'w', newline='') as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+
+
+if __name__ == '__main__':
+    main()

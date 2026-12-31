@@ -1,0 +1,276 @@
+#!/bin/bash
+# offender-test (B66, 2026-10-22) — "repeat offender" test: every key / command that has closed or suspended a claude line by
+# accident, injected into a throw-away line on the MAIN tmux server, launched through the real dispatch chain (line-hold).
+# Usage: offender-test [cwd]   ·   OFFENDER_ONLY=b70 offender-test = only the B70 send-keys rows (no claude, no main server); =b75 kill rows; =b95 SendMessage role-name rows; =b100 SendMessage chain-of-command rows; =b255 SendMessage launch-dir rows (B255/B257, 34 pits); =b98 tree walkers from /
+# Usage (full): offender-test [cwd]   (cwd default: ~/.cache/cs-guard/offender-test; a trust dialog is accepted automatically)
+# Prints a PASS/FAIL table; exit 0 = all PASS. Always removes its own sessions (exact =name, TMUX_GUARD_ALLOW=1).
+set -u
+G=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+HOLD=${OFFENDER_LINE_HOLD:-$HOME/.claude/skills/controller-staff/reference/bin/line-hold}
+MAIN=${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}
+REAL=/usr/bin/tmux
+T() { "$REAL" -S "$MAIN" "$@"; }
+CWD=${1:-$HOME/.cache/cs-guard/offender-test}; mkdir -p "$CWD"
+MODEL=${OFFENDER_MODEL:-claude-haiku-5-5}
+rows=(); fails=0
+# B258 (2026-12-07): SendMessage-guard rows never write the real guard.log: fake HOME + CS_GUARD_LOG to a temp file.
+# OFFENDER_GUARD=<copy of an older guard-sendmessage> runs the b95/b100/b255 rows against it (proves the rows can go red).
+GS=${OFFENDER_GUARD:-$G/guard-sendmessage}
+FAKEHOME=$(mktemp -d); export CS_GUARD_LOG=$FAKEHOME/guard.log
+gsm() { HOME=$FAKEHOME CS_GUARD_LOG=$CS_GUARD_LOG "$GS" "$@"; }
+DBG=$(mktemp -d)/cont   # line-hold appends one line per SIGCONT it sends to $DBG.<session>
+row() { rows+=("$(printf '%-34s %-4s %s' "$1" "$2" "$3")"); [[ $2 == PASS ]] || fails=$((fails+1)); }
+cleanup() { rm -rf "$FAKEHOME"; for s in offender-test offender-test-2 offender-test-3 offender-test-4; do TMUX_GUARD_ALLOW=1 "$REAL" -S "$MAIN" kill-session -t "=$s" 2>/dev/null; done; }
+trap cleanup EXIT
+
+start() {  # <session> → launches claude via line-hold, waits for the prompt; echoes nothing, returns 1 on failure
+  local s=$1 inner
+  inner="umask 0002; unset CLAUDECODE \$(compgen -v CLAUDE_); export LINE_HOLD_DEBUG=$(printf %q "$DBG.$s"); exec $(printf %q "$HOLD") claude --model $MODEL --name $s"
+  env -u CLAUDECODE $(env | grep -oE '^CLAUDE[A-Z_0-9]*' | sed 's/^/-u /') "$REAL" -S "$MAIN" new-session -d -s "$s" -x 160 -y 45 -c "$CWD" "bash -c $(printf %q "$inner")" || return 1
+  T set-option -p -t "=$s:" remain-on-exit on
+  for _ in $(seq 1 40); do
+    sleep 1; scr=$(T capture-pane -p -t "=$s:" 2>/dev/null)
+    if grep -q 'trust this folder' <<<"$scr"; then T send-keys -t "=$s:" Down; sleep 0.3; T send-keys -t "=$s:" Enter; continue; fi
+    [[ -n $(claude_pid "$s") ]] && grep -q '❯' <<<"$scr" && { sleep 2; return 0; }
+  done; return 1; }
+pane_pid() { T display-message -p -t "=$1:" '#{pane_pid}' 2>/dev/null; }
+claude_pid() { local p; p=$(pane_pid "$1") || return; for c in $(ps -o pid= --ppid "$p" 2>/dev/null); do [[ $(cat /proc/$c/comm 2>/dev/null) == claude ]] && { echo $c; return; }; done; }
+pane_ok() { [[ $(T display-message -p -t "=$1:" '#{pane_dead}' 2>/dev/null) == 0 ]]; }
+alive() { local c; c=$(claude_pid "$1"); [[ -n $c ]] && [[ $(awk '/^State/{print $2}' /proc/$c/status 2>/dev/null) != T ]]; }
+held() { pane_ok "$1" && [[ -z $(claude_pid "$1") ]] && T capture-pane -p -t "=$1:" | grep -q '\[line-hold\]'; }
+ui_live() { local c t; c=$(claude_pid "$1"); t=$(readlink /proc/$c/fd/0 2>/dev/null) && stty -F "$t" -a 2>/dev/null | grep -qE '(^| )-icanon( |;|$)'; }
+conts() { cat "$DBG.$1" 2>/dev/null | wc -l; }
+key() { T send-keys -t "=$1:" "${@:2}"; }
+
+# B70 (2026-10-23): send-keys with an empty / loose target is refused on the main server. Checked against a throw-away
+# server (tmux -L b70test) that the guard is told is "main" — the real main server is never touched here.
+b70() {
+  local K=/tmp/tmux-$(id -u)/b70test r; "$REAL" -S "$K" new-session -d -s b70sess -x 80 -y 10 "sleep 120" || { row "B70 send-keys targets" FAIL "no test server"; return; }
+  g() { TMUX_GUARD_MAIN=$K env -u TMUX PATH="$G/bin:$PATH" tmux -S "$K" send-keys "$@" >/dev/null 2>&1; echo $?; }
+  local pid; pid=$("$REAL" -S "$K" display -p -t =b70sess: '#{pane_id}')
+  for t in "" "=:" "b70sess:0" "b70sess"; do r=$(g -t "$t"); [[ $r == 97 ]] && row "send-keys -t '$t' (main)" PASS "refused" || row "send-keys -t '$t' (main)" FAIL "rc=$r"; done
+  r=$(g); [[ $r == 97 ]] && row "send-keys without -t (main)" PASS "refused" || row "send-keys without -t (main)" FAIL "rc=$r"
+  for t in "$pid" "=b70sess:"; do r=$(g -t "$t"); [[ $r == 0 ]] && row "send-keys -t '$t' (main)" PASS "allowed" || row "send-keys -t '$t' (main)" FAIL "rc=$r"; done
+  r=$(TMUX_GUARD_ALLOW=1 g -t "=:"); [[ $r == 97 ]] && row "TMUX_GUARD_ALLOW=1 send-keys -t '=:'" PASS "still refused" || row "TMUX_GUARD_ALLOW=1 send-keys -t '=:'" FAIL "rc=$r"
+  "$REAL" -S "$K" kill-session -t =b70sess 2>/dev/null; }
+# B75 (2026-10-23): kill / pkill refused on processes that run on their own (systemd unit, claude, another line). Only signal 0
+# reaches anything foreign; real signals go to a throw-away unit (kg-test-<pid>) and our own sleeps.
+b75() {
+  local K="$G/bin" u=kg-test-$$ d=9$$ up csb c r o s
+  k() { env PATH="$K:$PATH" TMUX_GUARD_LOG=/dev/null "$@" >/dev/null 2>&1; echo $?; }
+  systemd-run --user --quiet --unit=$u sleep $d || { row "B75 test unit" FAIL "systemd-run failed"; return; }
+  sleep 0.5; up=$(systemctl --user show -p MainPID --value $u)
+  r=$(k kill "$up"); [[ $r == 97 ]] && kill -0 "$up" 2>/dev/null && row "kill pid in a systemd unit" PASS "refused, unit alive" || row "kill pid in a systemd unit" FAIL "rc=$r"
+  r=$(k pkill -f "sleep $d$"); [[ $r == 97 ]] && kill -0 "$up" 2>/dev/null && row "pkill -f matching a unit's process" PASS "refused" || row "pkill -f matching a unit's process" FAIL "rc=$r"
+  csb=$(systemctl --user show -p MainPID --value csb-refresh 2>/dev/null)
+  if [[ ${csb:-0} != 0 ]]; then
+    o=$(env PATH="$K:$PATH" TMUX_GUARD_LOG=/dev/null kill -0 "$csb" 2>&1); r=$?
+    [[ $r == 97 && $o == *"csb-refresh.service · pid $csb"* ]] && row "kill -0 csb-refresh (unit first)" PASS "refused" || row "kill -0 csb-refresh" FAIL "rc=$r"
+    r=$(CS_GUARD_ALLOW=1 k kill -0 "$csb"); [[ $r == 0 ]] && row "CS_GUARD_ALLOW=1 kill -0 csb-refresh" PASS "let through" || row "CS_GUARD_ALLOW=1 kill -0" FAIL "rc=$r"
+    r=$(env PATH="$K:$PATH" TMUX_GUARD_LOG=/dev/null bash -c "enable -n kill; kill -0 $csb" >/dev/null 2>&1; echo $?)
+    [[ $r == 97 ]] && row "bare kill with builtin off" PASS "reaches kill-guard" || row "bare kill with builtin off" FAIL "rc=$r"
+  else row "kill -0 csb-refresh" FAIL "csb-refresh not running (board down?)"; fi
+  c=$PPID; while [[ $c -gt 1 && $(cat /proc/$c/comm 2>/dev/null) != claude ]]; do c=$(awk '/^PPid/{print $2}' /proc/$c/status); done
+  if [[ $c -gt 1 ]]; then r=$(k kill -0 "$c"); [[ $r == 97 ]] && row "kill -0 claude" PASS "refused" || row "kill -0 claude" FAIL "rc=$r"
+  else row "kill -0 claude" PASS "(skipped: not run from a claude session)"; fi
+  sleep 120 & s=$!; r=$(k kill "$s"); sleep 0.2
+  [[ $r == 0 ]] && ! kill -0 "$s" 2>/dev/null && row "kill own sleep" PASS "killed" || { row "kill own sleep" FAIL "rc=$r"; command kill "$s" 2>/dev/null; }
+  r=$(k kill 999999); [[ $r == 1 ]] && row "kill nonexistent pid" PASS "real kill's error (rc 1)" || row "kill nonexistent pid" FAIL "rc=$r"
+  r=$(env PATH="$K:$PATH" TMUX_GUARD_LOG=/dev/null bash -c "pkill -f kg-selfmatch-$$; exit \$?" >/dev/null 2>&1; echo $?)
+  [[ $r == 97 ]] && row "pkill -f matching its own bash -c" PASS "refused" || row "pkill -f matching its own bash -c" FAIL "rc=$r"
+  systemctl --user stop $u 2>/dev/null; }
+# B95 (2026-10-26): SendMessage with a bare ROLE name as `to` is refused by the guard-sendmessage hook inside a controller-staff
+# workspace (fuzzy matching would propose another workspace's controller); addresses, [ref]s and real session names pass.
+b95() {
+  local W r; W=$(mktemp -d); mkdir -p "$W/_beacons/fix1" "$W/line9"
+  j() { printf '{"tool_name":"SendMessage","tool_input":{"to":"%s","message":"x"},"cwd":"%s"}' "$1" "$2" | gsm 2>/dev/null; echo $?; }
+  r=$(j controller "$W/line9"); [[ $r == 2 ]] && row "SendMessage to=controller (workspace)" PASS "refused" || row "SendMessage to=controller (workspace)" FAIL "rc=$r"
+  r=$(j fix1 "$W"); [[ $r == 2 ]] && row "SendMessage to=fix1 (registered role)" PASS "refused" || row "SendMessage to=fix1 (registered role)" FAIL "rc=$r"
+  r=$(j uds:/run/user/1000/cc-socks/1.sock "$W"); [[ $r == 0 ]] && row "SendMessage to=uds:… (workspace)" PASS "allowed" || row "SendMessage to=uds:…" FAIL "rc=$r"
+  r=$(j controller-staff "$W"); [[ $r == 0 ]] && row "SendMessage to=controller-staff" PASS "allowed (a session name)" || row "SendMessage to=controller-staff" FAIL "rc=$r"
+  r=$(j 'controller [3eb279]' "$W"); [[ $r == 0 ]] && row "SendMessage to='controller [ref]'" PASS "allowed" || row "SendMessage to='controller [ref]'" FAIL "rc=$r"
+  r=$(j controller /tmp); [[ $r == 0 ]] && row "SendMessage to=controller (no _beacons)" PASS "untouched" || row "SendMessage to=controller (no _beacons)" FAIL "rc=$r"
+  rm -rf "$W"; }
+# B98 (2026-10-27): a tree walker started at / or /run/user… walks into the kio-fuse self-mirror and deadlocks in D state
+# (blocks hibernate). Only hook JSON is fed to guard-blast; nothing is ever run.
+b98() {
+  local H=$G/guard-blast c r
+  j() { python3 -c 'import json,sys;print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]},"cwd":"/tmp"}))' "$1" \
+        | TMUX_GUARD_LOG=/dev/null "$H" 2>/dev/null; echo $?; }
+  for c in "find / -name x" "bfs / -name x" "nice find / -name x" "find /run/user/1000 -type f" "du -sh /" "grep -r x /" "rg x /" \
+           "sh -c 'find / -name x'" "find // -name x" "timeout 5 find /. -name x" "ls -R /run/user" "find . -exec find / -name x \;"; do
+    r=$(j "$c"); [[ $r == 2 ]] && row "$c" PASS "refused" || row "$c" FAIL "rc=$r"; done
+  for c in "find / -xdev -name x" "find ~ -name x" "find /tmp -name x" "find . -name x" 'echo "find / -name x"' "plocate x" \
+           "find /home -name x" "find / -path /run -prune -o -name x -print" "ls -la /" "grep x /etc/hosts" "du -sh /tmp" \
+           'cat > /tmp/n.md <<EOF
+find / -name x
+EOF' "grep -r /run ." "rg --one-file-system x /"; do
+    r=$(j "$c"); [[ $r == 0 ]] && row "$c" PASS "allowed" || row "$c" FAIL "rc=$r"; done; }
+# B100 (2026-10-27): a STAFF line (cwd below a workspace root) may only SendMessage its own controller, a 协作方 line, or main.
+# Hook JSON only. A fake registry (CS_GUARD_SESSIONS) whose entries carry this shell's pid (alive) gives the "other" sessions;
+# two rows use the real registry read-only (fix1 → the live head controller's uds).
+b100() {
+  local W R r HEAD=$HOME/platform-ws; W=$(mktemp -d); R=$W/reg
+  mkdir -p "$W/ws/_beacons/line1" "$W/ws/_beacons/line2" "$W/ws/_beacons/line3" "$W/ws/line1" "$W/ws/line2" "$W/ws/line3" "$W/other/_beacons" "$R"
+  printf -- '- **协作方**: line2 · 允许直发:接口\n' > "$W/ws/_beacons/line1/assignment.md"
+  e() { printf '{"pid":%s,"cwd":"%s","name":"%s","messagingSocketPath":"/run/user/1000/cc-socks/%s.sock"}' "$3" "$2" "$1" "$3" > "$R/$3.json"; }
+  # one live pid can only own one <pid>.json; each fake entry needs its own live pid ⇒ sleepers, killed at the end
+  local p1 p2 p3 p4 p5; sleep 300 & p1=$!; sleep 300 & p2=$!; sleep 300 & p3=$!; sleep 300 & p4=$!; sleep 300 & p5=$!
+  e head-ctl "$HEAD" $p1; e ws-ctl "$W/ws" $p2; e other-ctl "$W/other" $p3; e ws-line2 "$W/ws/line2" $p4; e ws-line3 "$W/ws/line3" $p5
+  j() { printf '{"tool_name":"SendMessage","tool_input":{"to":"%s","message":"x"},"cwd":"%s"}' "$1" "$2" | CS_GUARD_SESSIONS=$R gsm 2>/dev/null; echo $?; }
+  t() { r=$(j "$2" "$3"); [[ $r == "$1" ]] && row "$4" PASS "$([[ $1 == 2 ]] && echo refused || echo allowed)" || row "$4" FAIL "rc=$r"; }
+  t 2 head-ctl "$W/ws/line1" "staff → head controller name"
+  t 2 other-ctl "$W/ws/line1" "staff → other workspace's controller"
+  t 2 "uds:/run/user/1000/cc-socks/$p1.sock" "$W/ws/line1" "staff → head controller uds"
+  t 2 ws-line3 "$W/ws/line1" "staff → own-ws line not in 协作方"
+  t 0 "uds:/run/user/1000/cc-socks/$p2.sock" "$W/ws/line1" "staff → own controller uds"
+  t 0 ws-ctl "$W/ws/line1" "staff → own controller name"
+  t 0 ws-line2 "$W/ws/line1" "staff → 协作方 line2"
+  t 0 main "$W/ws/line1" "staff → main"
+  t 0 head-ctl "$W/ws" "controller → head"
+  t 0 head-ctl "$W" "no _beacons cwd → anything"
+  t 0 nobody-by-this-name "$W/ws/line1" "staff → unresolvable name"
+  kill $p1 $p2 $p3 $p4 $p5 2>/dev/null; rm -rf "$W"
+  local live; live=$(python3 -c 'import json,os,glob
+for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+  try:
+    d=json.load(open(f)); os.kill(int(d["pid"]),0)
+    if d.get("cwd")==os.path.expanduser("~/platform-ws"): print(d["messagingSocketPath"]); break
+  except Exception: pass')
+  if [[ -n $live ]]; then
+    r=$(printf '{"tool_name":"SendMessage","tool_input":{"to":"uds:%s","message":"x"},"cwd":"%s"}' "$live" "$HEAD/_lines/fix1" | CS_GUARD_SESSIONS=$HOME/.claude/sessions gsm 2>/dev/null; echo $?)
+    [[ $r == 0 ]] && row "real: fix1 → live head controller uds" PASS "allowed" || row "real: fix1 → live head controller uds" FAIL "rc=$r"
+  fi; }
+# B255 + B257 (2026-12-07): guard-sendmessage judges the sender by its LAUNCH dir (registry / session_id), not the shell's cwd;
+# only the workspace root itself is a controller, every dir below it is a staff line. 34 pits from the v4.85 smoke
+# (plans/dispatch-fix-smoke_2026-12-07.md §① §⑥). Hook JSON only, fake workspaces + sleeper registry, nothing is sent.
+b255() {
+  local out; out=$(python3 - "$GS" "$FAKEHOME" <<'PY'
+import json, os, subprocess, sys, tempfile, shutil
+GS, FH = sys.argv[1], sys.argv[2]; T = tempfile.mkdtemp(prefix="b255-"); REG = f"{T}/reg"
+for x in ("H/_beacons/line1", "H/_beacons/line2", "H/_beacons/line3", "H/_lines/line1", "H/_lines/line2", "H/_lines/line3",
+          "H/issues/01", "H/code/src", "H/_beacons/bin", "R/_beacons/r1", "R/r1", "R/issues/01", "R/04_files",
+          "F/_beacons/bin", "F/04_files", "F/01_doc", "X/_beacons", "Y/_beacons", "nows", "reg"):
+    os.makedirs(f"{T}/{x}", exist_ok=True)
+open(f"{T}/H/_beacons/roles.tsv", "w").write("# layout: lines\n" + "".join(f"line{i}\t{T}/H/_lines/line{i}\n" for i in (1, 2, 3)))
+open(f"{T}/H/_beacons/line1/assignment.md", "w").write("- **协作方**: line2 · 允许直发:接口\n")
+sleepers = []; S = {}
+def sess(name, cwd):
+    p = subprocess.Popen(["sleep", "300"]); sleepers.append(p)
+    S[name] = d = {"pid": p.pid, "cwd": f"{T}/{cwd}", "name": name, "sessionId": f"sid-{name}",
+                   "messagingSocketPath": f"/run/user/1000/cc-socks/{p.pid}.sock"}
+    json.dump(d, open(f"{REG}/{p.pid}.json", "w"))
+for n, c in [("X-ctl", "X"), ("Y-ctl", "Y"), ("H-ctl", "H"), ("H-line1", "H/_lines/line1"), ("H-line2", "H/_lines/line2"),
+             ("H-line3", "H/_lines/line3"), ("R-ctl", "R"), ("R-r1", "R/r1"), ("F-ctl", "F"), ("F-sub", "F/04_files"),
+             ("H-codeline", "H/code"), ("R-sub", "R/04_files")]:
+    sess(n, c)
+u = lambda n: "uds:" + S[n]["messagingSocketPath"]
+P = [  # id, what, to, shell cwd (rel), session (sid) or None, expected rc
+ ("G1", "ctl shell in _beacons -> out", u("X-ctl"), "H/_beacons", "H-ctl", 0),
+ ("G2", "ctl shell in _beacons/line1 -> out", u("X-ctl"), "H/_beacons/line1", "H-ctl", 0),
+ ("G3", "ctl shell in issues/01 -> out", u("X-ctl"), "H/issues/01", "H-ctl", 0),
+ ("G4", "ctl shell in code repo -> out", u("X-ctl"), "H/code/src", "H-ctl", 0),
+ ("G5", "ctl shell in a line dir -> out", u("X-ctl"), "H/_lines/line3", "H-ctl", 0),
+ ("G6", "fallback (no sid) shell in _beacons -> out", u("X-ctl"), "H/_beacons", None, 2),
+ ("G7", "fallback shell in code repo -> out", u("X-ctl"), "H/code/src", None, 2),
+ ("S1", "staff line1 -> out uds", u("X-ctl"), "H/_lines/line1", "H-line1", 2),
+ ("S2", "staff line1 -> out name", "X-ctl", "H/_lines/line1", "H-line1", 2),
+ ("S3", "staff line1 shell cd root -> out", u("X-ctl"), "H", "H-line1", 2),
+ ("S4", "fallback shell in registered line -> out", u("X-ctl"), "H/_lines/line1", None, 2),
+ ("S5", "staff line1 -> own-ws line3 (not 协作方)", "H-line3", "H/_lines/line1", "H-line1", 2),
+ ("S6", "staff line1 -> other ws controller", u("Y-ctl"), "H/_lines/line1", "H-line1", 2),
+ ("S7", "relative-layout staff r1 -> out uds", u("X-ctl"), "R/r1", "R-r1", 2),
+ ("S8", "relative-layout staff r1 -> out name", "X-ctl", "R/r1", "R-r1", 2),
+ ("A1", "staff line1 -> own controller uds", u("H-ctl"), "H/_lines/line1", "H-line1", 0),
+ ("A2", "staff line1 -> own controller name", "H-ctl", "H/_lines/line1", "H-line1", 0),
+ ("A3", "staff line1 -> 协作方 line2 (lines layout)", "H-line2", "H/_lines/line1", "H-line1", 0),
+ ("A4", "staff line1 -> main", "main", "H/_lines/line1", "H-line1", 0),
+ ("A5", "staff line1 -> unresolvable name", "nobody-x", "H/_lines/line1", "H-line1", 0),
+ ("A6", "relative-layout r1 -> own controller", u("R-ctl"), "R/r1", "R-r1", 0),
+ ("C1", "relative-layout ctl shell in _beacons -> out", u("X-ctl"), "R/_beacons", "R-ctl", 0),
+ ("C2", "relative-layout ctl shell in issues -> out", u("X-ctl"), "R/issues/01", "R-ctl", 0),
+ ("C3", "no workspace -> anything", u("X-ctl"), "nows", None, 0),
+ ("B95a", "bare role name controller", "controller", "H/_lines/line1", "H-line1", 2),
+ ("B95b", "bare registered role line2", "line2", "H", "H-ctl", 2),
+ ("B95c", "'controller [ref]'", "controller [abc123]", "H/_lines/line1", "H-line1", 0),
+ ("a1", "no-roles ws staff in unregistered subdir -> out", u("X-ctl"), "F/04_files", "F-sub", 2),
+ ("a2", "same, shell in another subdir -> out name", "X-ctl", "F/01_doc", "F-sub", 2),
+ ("a3", "relative ws staff in unregistered subdir -> out", u("X-ctl"), "R/04_files", "R-sub", 2),
+ ("a4", "lines ws staff launched in code/ -> out", u("X-ctl"), "H/code", "H-codeline", 2),
+ ("b", "no-roles ws ctl at root, shell in _beacons -> out", u("X-ctl"), "F/_beacons", "F-ctl", 0),
+ ("d2", "unregistered-subdir staff -> own controller", u("F-ctl"), "F/04_files", "F-sub", 0),
+ ("d3", "unregistered-subdir staff -> main", "main", "F/04_files", "F-sub", 0),
+]
+try:
+    env = {**os.environ, "HOME": FH, "CS_GUARD_SESSIONS": REG, "CS_GUARD_LOG": f"{FH}/guard.log"}
+    for i, what, to, shell, sid, exp in P:
+        j = {"tool_name": "SendMessage", "tool_input": {"to": to, "message": "x"}, "cwd": f"{T}/{shell}"}
+        if sid: j["session_id"] = f"sid-{sid}"
+        rc = subprocess.run([GS], input=json.dumps(j), text=True, capture_output=True, env=env).returncode
+        print(f"{'PASS' if rc == exp else 'FAIL'}\tB255 {i} {what}\t{('refused' if rc == 2 else 'allowed') if rc == exp else f'rc={rc}, want {exp}'}")
+finally:
+    for p in sleepers: p.kill()
+    shutil.rmtree(T)
+PY
+)
+  local st name det
+  while IFS=$'\t' read -r st name det; do [[ -n $st ]] && row "$name" "$st" "$det"; done <<<"$out"
+  [[ -n $out ]] || row "B255 rows" FAIL "python block produced nothing"; }
+if [[ ${OFFENDER_ONLY:-} == b255 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b255; printf '%s\n' "${rows[@]}"; echo "offender-test: $(( ${#rows[@]} - fails ))/${#rows[@]} PASS"; exit $(( fails > 0 )); fi
+if [[ ${OFFENDER_ONLY:-} == b100 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b100; printf '%s\n' "${rows[@]}"; echo "offender-test: $(( ${#rows[@]} - fails ))/${#rows[@]} PASS"; exit $(( fails > 0 )); fi
+if [[ ${OFFENDER_ONLY:-} == b98 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b98; printf '%s\n' "${rows[@]}"; echo "offender-test: $(( ${#rows[@]} - fails ))/${#rows[@]} PASS"; exit $(( fails > 0 )); fi
+if [[ ${OFFENDER_ONLY:-} == b95 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b95; printf '%s\n' "${rows[@]}"; exit $(( fails > 0 )); fi
+if [[ ${OFFENDER_ONLY:-} == b75 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b75; printf '%s\n' "${rows[@]}"; echo "offender-test: $(( ${#rows[@]} - fails ))/${#rows[@]} PASS"; exit $(( fails > 0 )); fi
+if [[ ${OFFENDER_ONLY:-} == b70 ]]; then trap 'rm -rf "$FAKEHOME" "$(dirname "$DBG")"' EXIT; b70; printf '%s\n' "${rows[@]}"; exit $(( fails > 0 )); fi
+b70
+b75
+b95
+b100
+b255
+
+S=offender-test
+start $S || { echo "offender-test: could not start a claude line in $CWD (see: tmux -S $MAIN attach -t $S)"; exit 2; }
+n0=$(conts $S); sleep 10; n1=$(conts $S)
+(( n1 - n0 == 0 )) && alive $S && row "idle 10 s: SIGCONT sent" PASS "0 (no redraw flicker)" || row "idle 10 s: SIGCONT sent" FAIL "$((n1 - n0)) in 10 s (B67 flicker)"
+key $S -l "draft text"; sleep 0.5
+key $S C-z; sleep 3
+nz=$(conts $S); alive $S && ui_live $S && (( nz - n1 >= 1 && nz - n1 <= 2 )) && row "ctrl+z" PASS "not stopped, UI back by itself ($((nz - n1)) SIGCONT)" || row "ctrl+z" FAIL "stopped or UI stuck at 'suspended'"
+key $S C-c; sleep 1.5
+alive $S && pane_ok $S && row "ctrl+c x1 (clears input)" PASS "alive" || row "ctrl+c x1" FAIL "line gone"
+key $S C-d; sleep 1.5; key $S Escape; sleep 1.5
+alive $S && pane_ok $S && row "ctrl+d x1" PASS "alive" || row "ctrl+d x1" FAIL "line gone"
+for k in '&' x '<' '>'; do
+  b=$(T list-keys -T prefix "$k" 2>/dev/null)
+  grep -qE 'kill-|respawn' <<<"$b" && row "prefix-$k binding" FAIL "$b" || row "prefix-$k binding" PASS "no kill/respawn on this key"
+done
+m=$(T list-keys 2>/dev/null | grep -cE 'kill-|respawn'); [[ $m == 0 ]] && row "any key/menu with kill/respawn" PASS "0 bindings" || row "any key/menu with kill/respawn" FAIL "$m bindings"
+# Claude's Bash environment: TMUX unset, TMUX_TMPDIR redirected, guard first on PATH
+jail=$(mktemp -d)
+out=$(env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$jail" CS_TMUX_SOCKET="$MAIN" PATH="$G/bin:$PATH" tmux kill-window -t "$S:" 2>&1); rc=$?
+alive $S && pane_ok $S && row "bare tmux kill-window" PASS "rc=$rc (no server behind redirected TMUX_TMPDIR)" || row "bare tmux kill-window" FAIL "rc=$rc $out"
+out=$(env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$jail" CS_TMUX_SOCKET="$MAIN" PATH="$G/bin:$PATH" tmux -S "$MAIN" kill-window -t "$S:" 2>&1); rc=$?
+alive $S && pane_ok $S && (( rc == 97 )) && row "tmux -S main kill-window" PASS "tmux-guard refused (rc 97)" || row "tmux -S main kill-window" FAIL "rc=$rc $out"
+out=$(env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$jail" CS_TMUX_SOCKET="$MAIN" PATH="$G/bin:$PATH" tmux -S "$MAIN" kill-session -t "$S" 2>&1); rc=$?
+alive $S && pane_ok $S && (( rc == 97 )) && row "tmux -S main kill-session" PASS "tmux-guard refused (rc 97)" || row "tmux -S main kill-session" FAIL "rc=$rc $out"
+rmdir "$jail" 2>/dev/null
+# keys that exit claude by design (hardcoded, ctrl+c is not touched): the process may go, the pane must stay and hold
+ex() {  # <session> <label> <keys…>
+  local s=$1 l=$2; shift 2
+  if [[ $s != offender-test ]]; then start "$s" || { row "$l" FAIL "could not start $s"; return; }; fi
+  "$@"; sleep 4
+  if held "$s"; then
+    key "$s" C-c; key "$s" C-d; key "$s" C-z; key "$s" -l exit; key "$s" Enter; sleep 2
+    held "$s" && row "$l" PASS "claude exited, pane holds; ctrl+c/d/z + 'exit' in hold ignored" || row "$l" FAIL "hold prompt lost after keys"
+  else row "$l" FAIL "pane gone or no hold prompt"; fi; }
+ex offender-test   "/exit"      eval 'key offender-test -l /exit; sleep 0.5; key offender-test Enter'
+ex offender-test-2 "ctrl+c x2"  eval 'key offender-test-2 C-c; sleep 0.3; key offender-test-2 C-c'
+ex offender-test-3 "ctrl+d x2"  eval 'key offender-test-3 C-d; sleep 0.3; key offender-test-3 C-d'
+ex offender-test-4 "ctrl+z then /exit" eval 'key offender-test-4 C-z; sleep 3; key offender-test-4 -l /exit; sleep 0.5; key offender-test-4 Enter'
+
+cleanup; sleep 2
+left=$(ps -e -o pid=,args= | grep -F "$HOLD" | grep -E -- '--name offender-test' | grep -v grep | awk '{print $1}' | tr '\n' ' ')
+[[ -z $left ]] && row "no hold shell left after close" PASS "0 line-hold processes" || row "no hold shell left after close" FAIL "pids: $left"
+rm -rf "$(dirname "$DBG")"
+printf '%-34s %-4s %s\n' CHECK RES DETAIL; printf '%s\n' "${rows[@]}"
+echo "offender-test: $(( ${#rows[@]} - fails ))/${#rows[@]} PASS"
+(( fails == 0 ))

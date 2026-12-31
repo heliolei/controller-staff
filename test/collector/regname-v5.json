@@ -1,0 +1,9 @@
+{
+ "note": "#107: workspace roots -> board name via the skill's regname; paths relative to a stand-in ~/workspace",
+ "cases": [
+  {"root": "WS/dev-tools/web/web-app", "expected": "dev-tools-web-app"},
+  {"root": "WS/web-app", "expected": "web-app"},
+  {"root": "/Users/demo/work/controller-staff", "expected": "controller-staff"},
+  {"root": "/mnt/data/sync/projects/data-pipeline", "expected": "data-pipeline"}
+ ]
+}

@@ -1,0 +1,8 @@
+board.json
+__pycache__/
+*.pyc
+notes/attachments/
+web/dist.new/
+/electron.log
+/electron.log.1
+node_modules/

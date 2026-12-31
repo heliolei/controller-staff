@@ -1,0 +1,7 @@
+# controller-staff B46 (2026-10-18): one cs-restore manifest (read-only; ~40 ms). Run by cs-manifest.timer.
+[Unit]
+Description=Snapshot the Claude lines for cs-restore
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.claude/tools/cs-guard/cs-restore snapshot

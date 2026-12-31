@@ -1,0 +1,12 @@
+#!/bin/sh
+# cs-outage-alert <old server pid> <socket> — the main tmux server stopped (controller-staff B46, 2026-10-18).
+# Two channels (user ruling C): the board's red bar reads outage.pending (via /api/health); a critical desktop
+# notification is the fallback for when the board died too. A planned shutdown is not an outage: no marker, no alert.
+case "$(systemctl --user is-system-running 2>/dev/null)" in stopping) exit 0;; esac
+d="${CS_STATE_DIR:-$HOME/.local/state/cs}"; mkdir -p "$d"; ts=$(date +%Y%m%d-%H%M%S)
+echo "$ts pid=$1 socket=$2 boot=$(cat /proc/sys/kernel/random/boot_id)" > "$d/outage.pending"
+echo "$ts main tmux server stopped: pid=$1 socket=$2" >> "$d/outages.log"
+tail -5 "$HOME/.local/state/tmux-guard.log" 2>/dev/null | sed 's/^/  guard: /' >> "$d/outages.log"   # last refusals, for the post-mortem
+notify-send -u critical -a tmux "Main tmux server stopped ($ts)" \
+  "Every Claude line in tmux is gone. Restore by hand in a terminal: cs-restore plan, then cs-restore run" 2>/dev/null
+exit 0

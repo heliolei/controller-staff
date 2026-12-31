@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# regname —— 工作区根 → 登记名(v4.27,v5 规则 6;唯一实现,boot-report / dispatch / line-clear / release / ws-sweep / 看板都调它)
+#
+# 用法:regname <根>            打印登记名(新规则)
+#       regname --old <根>      打印旧名(= 根目录名;v4.27 起兼容一个版本,v4.28 删)
+#       regname --both <根>     打印「新名<TAB>旧名」(匹配时两种都认,输出用新名)
+#
+# 规则:根在 ~/workspace/<项目>/<活动>/…/<壳>(项目 ∈ acme|tools;至少到活动下一级)
+#       ⇒ <项目>-<壳根目录名>;其它位置(含 head ~/platform-ws)⇒ 根目录名。
+#       v4.29(B87):数据盘上整体搬过去的旧工作目录可列为显式例外 ⇒ 取根目录名。
+#       判定用规范路径(pwd -P)与原样路径两者,任一落在 ~/workspace/<项目>/ 下即按新规则(旧路径是指向新位置的兼容软链 ⇒ 规范路径给新名)。
+# 退出码:0 · 4 用法
+set -uo pipefail
+PROJECTS=${REGNAME_PROJECTS:-"acme tools"}
+WS=${REGNAME_WORKSPACE:-$HOME/workspace}; WSP=$( [[ -d $WS ]] && cd "$WS" && pwd -P || echo "$WS")
+
+mode=new
+case ${1-} in --old) mode=old; shift ;; --both) mode=both; shift ;; -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | cut -c3-; exit 0 ;; esac
+[[ $# -eq 1 && -n $1 ]] || { echo "regname: 用法 regname [--old|--both] <根>" >&2; exit 4; }
+
+r=${1%/}; r=${r/#\~/$HOME}
+old=${r##*/}
+new_of() {  # <路径> → 新名或空
+  local p=$1 rel proj rest
+  local w; for w in "$WS" "$WSP"; do [[ $p == "$w"/* ]] && break; w=; done; [[ -n $w ]] || return 1
+  rel=${p#"$w"/}; proj=${rel%%/*}; rest=${rel#*/}
+  [[ " $PROJECTS " == *" $proj "* && $rel == */* && $rest == */* ]] || return 1   # 至少 <项目>/<活动>/<壳>
+  echo "$proj-${p##*/}"; }
+new=$( [[ -d $r ]] && new_of "$(cd "$r" && pwd -P)" ) || new=
+[[ -n $new ]] || new=$(new_of "$r") || new=$old
+case $mode in old) echo "$old" ;; both) printf '%s\t%s\n' "$new" "$old" ;; *) echo "$new" ;; esac

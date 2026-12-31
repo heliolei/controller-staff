@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""metrics —— 读 reference/metrics.txt,量自改指标 + 守恒量(B140 F-0,2026-11-07;本脚本在冻结清单里)
+
+用法:
+  metrics [--root <根>] [--only G,M1] [--save <f.json>]     量一遍:每个指标一行 + 守恒量
+  metrics [--root <根>] [--only …] --against <f.json>      再量并与改前比:守恒破 ⇒ 退出 1;指标未达阈值 ⇒ 「不算改善」(退出 0)
+  metrics --list                                            只列指标块(不跑)
+环境:$REPRO = 复现命令(M6 用)。每条命令 120 s 超时,超时记 n/a。
+退出码:0 ok · 1 守恒破 / 量法跑不出数 · 2 用法
+"""
+import json, os, re, subprocess, sys
+
+ME = os.path.realpath(__file__)
+SKILL = os.path.dirname(ME)
+for cut in ('/releases/', '/reference/bin'):
+    if cut in SKILL: SKILL = SKILL.split(cut)[0]; break
+SKILL = os.environ.get('CS_SKILL_ROOT', SKILL)
+SPEC = os.path.join(SKILL, 'reference', 'metrics.txt')
+
+def parse():
+    blocks, cur = [], None
+    for l in open(SPEC, encoding='utf-8'):
+        l = l.rstrip('\n')
+        if l.startswith('#') or not l.strip(): continue
+        m = re.match(r'^\[(\w+)\]\s*(.*)', l)
+        if m: cur = {'id': m[1], 'name': m[2], 'cons': [], 'human': []}; blocks.append(cur); continue
+        k, _, v = l.partition(':'); v = v.strip()
+        if cur is None: continue
+        if k == '量法': cur['cmd'] = v
+        elif k == '方向': cur['dir'] = v
+        elif k == '阈值': cur['thr'] = v
+        elif k == '人审': cur['human'].append(v)
+        elif k == '守恒':
+            rule, name, cmd = [x.strip() for x in v.split(' · ', 2)]
+            cur['cons'].append({'rule': rule, 'name': name, 'cmd': cmd})
+    return blocks
+
+def run(cmd, root):
+    env = dict(os.environ, BIN=os.path.join(SKILL, 'reference', 'bin'), REL=os.path.join(SKILL, 'releases'), ROOT=root, SKILL=SKILL)
+    try:
+        r = subprocess.run(['bash', '-c', cmd], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        out = [x.strip() for x in r.stdout.strip().splitlines() if x.strip()]
+        v = out[-1] if out else 'n/a'
+    except subprocess.TimeoutExpired:
+        v = 'n/a'
+    try: return float(v) if '.' in v else int(v)
+    except ValueError: return v
+
+def cons_ok(rule, before, now):
+    if not isinstance(now, (int, float)): return False
+    if rule.startswith('=='): return now == float(rule[2:])
+    if not isinstance(before, (int, float)): return rule not in ('>=', '<=', '<')  # 没有改前数 ⇒ 比不了,算破
+    return {'>=': now >= before, '<=': now <= before, '<': now < before}.get(rule, False)
+
+def improved(b, before, now):
+    if not all(isinstance(x, (int, float)) for x in (before, now)): return False, '比不了'
+    thr, up = b.get('thr', ''), b.get('dir', '').startswith('升')
+    if '0→1' in thr: return before == 0 and now == 1, f'{before}→{now}'
+    m = re.search(r'(\d+(?:\.\d+)?)%', thr)
+    if m:
+        need = float(m[1]) / 100 * abs(before)
+        d = (now - before) if up else (before - now)
+        return d >= need and d > 0, f'{before}→{now}(需 ≥{m[1]}%)'
+    m = re.search(r'(\d+)\s*(条|个)', thr)
+    need = int(m[1]) if m else 1
+    d = (now - before) if up else (before - now)
+    return d >= need, f'{before}→{now}(需 ≥{need})'
+
+def main(a):
+    root, only, save, against = os.getcwd(), None, None, None
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x in ('-h', '--help'): print(__doc__); return 0
+        if x == '--list':
+            for b in parse(): print(f"[{b['id']}] {b['name']} · 守恒 {len(b['cons'])} · 阈值 {b.get('thr')}")
+            return 0
+        if x in ('--root', '--only', '--save', '--against') and i + 1 < len(a):
+            v = a[i + 1]; i += 2
+            if x == '--root': root = os.path.realpath(os.path.expanduser(v))
+            elif x == '--only': only = set(v.split(','))
+            elif x == '--save': save = v
+            else: against = json.load(open(v))
+            continue
+        print(f'metrics: 未知参数 {x}', file=sys.stderr); return 2
+    res, bad = {}, 0
+    for b in parse():
+        if only and b['id'] not in only: continue
+        v = run(b['cmd'], root)
+        cs = {c['name']: run(c['cmd'], root) for c in b['cons']}
+        res[b['id']] = {'value': v, 'cons': cs}
+        line = f"{b['id']:3} {b['name'][:28]:28} = {v}"
+        if not isinstance(v, (int, float)) and v != 'n/a': bad = 1; line += '  ⚠️ 量法没跑出数'
+        cline = ' · '.join(f"{c['name']} {c['rule']} {cs[c['name']]}" for c in b['cons'])
+        if against is not None and b['id'] in against:
+            pb = against[b['id']]
+            ok, why = improved(b, pb['value'], v)
+            broke = [f"{c['name']} {pb['cons'].get(c['name'])}→{cs[c['name']]}(规则 {c['rule']})"
+                     for c in b['cons'] if not (c['rule'] == '<' and not ok)   # 「<」= 配对:指标宣称改善时才要求跟着降
+                     and not cons_ok(c['rule'], pb['cons'].get(c['name']), cs[c['name']])]
+            if broke: bad = 1; line += f"  ✗ 守恒破:{'; '.join(broke)}"
+            elif v == 'n/a': line += '  · n/a'
+            else: line += f"  {'✓ 改善成立' if ok else '· 不算改善'} {why}"
+        print(line)
+        if cline: print(f"      守恒 {cline}")
+    if save:
+        json.dump(res, open(save, 'w'), ensure_ascii=False, indent=1); print(f'metrics: 存 {save}')
+    return bad
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

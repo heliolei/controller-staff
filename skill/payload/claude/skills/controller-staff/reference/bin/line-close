@@ -1,0 +1,272 @@
+#!/bin/bash
+# line-close <角色|会话名|claude pid> [--force] [--for-move] [--sleep] [--dry-run] [--keep-dir] [--root <dir>] [--beacons <dir>] —— 关一条做完的 tmux 员工线(v4.39 B111,2026-11-03)。
+# 来源:appsim-release 11-03 初稿(_beacons/drafts/line-close),head 审后以 line-clear 为骨重写;保留初稿的 --dry-run、分步退出码、-S socket 注。
+# 为什么:实例总控关一条做完的线绕了 5 个来回;head 手做的三步(核归属与输入框空 → 窗格 /exit → ALLOW + =精确名 kill-session 清 line-hold 持位壳)收成一条命令。
+# 每步不成立即拒绝(退出码见末尾),不猜、不 kill claude、不替你删草稿:
+#   1 定位 claude pid:纯数字 = pid;否则 sessions-here --pid <角色>(当前工作区,--root/--beacons 透传),再按注册表 name 全机精确匹配;0 / >1 ⇒ 拒绝并列候选
+#   2 定位 pane(B34):主服务器 list-panes -a,对每个 pane_pid 的 pstree -p 精确匹配 (<pid>);排除 view-*(看板网页终端的组会话,共享 pane);≠1 ⇒ 拒绝
+#     持位会话 = 该 pane 所在会话:只能有这一个 pane(否则 kill-session 会带走别的窗口);会话组里除 view-* 外不许有别的会话(否则窗口关不掉)
+#   3 闸:注册表 status 必须 idle;<beacons>/<角色>/assignment.md 的 state(markdown `state:` 或 JSON `"state": "…"`,B221)∈ delivered / paused / archived / closed / cancelled(有工单却无 state 也算未结;
+#     无工单 / 空单放行),否则打印 title 与 state 拒绝,--force 放行;head 区常驻线(fix1/fix2/monitor-standby 且 cwd 在 head 根下,见 in_head)一律要 --force;
+#     输入框判空沿用 line-clear(B83):先剔 \e[2m / \e[90m 暗色段(占位提示 / 补全幽灵字)再判,剩字 = 草稿 ⇒ 原文打印、拒绝
+#   4 发送:send-keys -t %<id> -l /exit,核输入框正好是 /exit 才回车;--dry-run 打印每步结论后止步(磁盘零改动)
+#   5 等 claude 退出 ≤ LINE_CLOSE_WAIT(15)s;不退 ⇒ 退出 11,不 kill(现场留给人看)
+#   6 持位壳:会话进程树只剩 shell / line-hold ⇒ `TMUX_GUARD_ALLOW=1 tmux -S <sock> kill-session -t =<精确名>`(走 PATH 上的 tmux,即 cs-guard,不绕守卫),
+#     组里的 view-* 一并按 =精确名 kill(不然窗口被它们留着);核:会话无、pane 无、pid 无
+#     B216:非 shell 进程按 pid 隔 0.5 s 重查,连续 LINE_CLOSE_RECHECK(4)次都在的才算(line-hold 的看守每秒起 ps / pgrep / jq,claude 刚退那一瞬会被快照到);
+#     真有常驻进程 ⇒ 拒,现场不动(claude 已退、窗格持位),并打印两条接着做的路:原地接回(respawn-pane)或核过后 kill 持位会话再按接回命令开;
+#     ⛔ 不要在持位会话还在时跑 reopen.sh / 接回命令(会报 duplicate session)
+#   7 流水:<beacons>/log-<今天>.md 追一行(找不到信标目录则只打印)
+#   7b 分支线:工单带「岔自」⇒ branch-line --mark-closed 把父线信标那一行标「已收」。--for-move(B216):关线只是为了换工位 / 换容器名、马上按原 sid 接回 ⇒ 跳过这一步,流水那行标「临时关(--for-move)」
+#   8 空工位(B214,2026-11-20):关完后该线工位(= cwd,须是工作区根下第一级目录且有 <beacons>/<同名>/)是空的 ⇒ 删掉,根目录不再只增不减。
+#     「空」= 除 .claude/ 外一项没有,且 .claude/ 里只有 settings.json / settings.local.json(Claude Code 与协议自己放的);别的任何东西(CLAUDE.md、笔记、子目录、符号链接)= 非空 ⇒ 不删,只列出里面有什么。
+#     不删的其它情形:--keep-dir · head 区常驻线 · 工位是符号链接 · 有活会话的 cwd 在里面(注册表逐个核,B57)· 调用者自己站在里面。只用 rm 那两个点名文件 + rmdir,不递归;删不掉只 warn,退出码不变。
+#     B214 第二步:roles.tsv 形态的区,工位 = 表里登记的那个目录(可以是 <根>/lines/<角色>/);删的只是它,表里那一行留着;容器 lines/ 因此空了才一并删(B218 续),还有别的线的工位就留着。找工单同样按表(最长前缀)。
+#     信标 <beacons>/<角色>/ 不动(记录留着)。相对式的区,工位没了 = 该角色暂不在花名册;再用这条线先 `mkdir <工位>`。--dry-run 会预告删不删。
+#   --sleep(v4.90 B264):line-sleep 调用 ⇒ 等于 --keep-dir,且跳过 7 / 7b(流水由 line-sleep 记「睡」,分支线不标「已收」:睡不是收线);注册表 status=shell(闲着挂后台 shell)也放行。
+#   --stop-bg(v4.90):/exit 弹出「Background work is running」框时选「1. Exit and stop tasks」(核对光标后回车);不带 ⇒ Esc 收回框、退出 14。见第 5 步。
+# 接回:被关的线可 `cd <cwd> && claude --resume <sid>` 接回(sid 本命令打印;工位被第 8 步删了就先 mkdir -p,本命令打印的接回命令已带上)。
+# socket:主服务器 = $CS_TMUX_SOCKET > /tmp/tmux-$UID/default,所有 tmux 命令显式带 -S(初稿注:会话里 TMUX_TMPDIR 被改到空目录,⛔ 不读它)。
+# 测试:CS_TMUX_SOCKET 指到独立服务器(-L 测试服);LINE_CLOSE_REG=<目录> 顶替注册表;LINE_CLOSE_ASSIGN=<文件> 顶替工单。
+# 下一行(v4.113 B324):本脚本不调 line-rename;各区 bin 都有 line-close ⇒ 借依赖闭包让 upgrade 把改名命令一并铺过去。deps 行只许写名字,别加说明
+# deps: line-rename
+set -u
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P)   # B173 第 1 期 d(2026-11-14):解链后 source 平台小层;/proc、pstree、tmux 路径走小层,本文件不用 bash 4 写法(macOS 只有 bash 3.2)
+. "$B/_platform.sh" || { echo "line-close: 缺平台小层 _platform.sh(应与本脚本同目录)" >&2; exit 5; }
+. "$B/_lines.sh" || { echo "line-close: 缺 _lines.sh(容器目录名;应与本脚本同目录)" >&2; exit 5; }   # B222
+TMUX_BIN=$(plat_tmux_bin)
+SOCK=${CS_TMUX_SOCKET:-/tmp/tmux-$(id -u)/default}
+T() { "$TMUX_BIN" -S "$SOCK" "$@"; }            # 只读 / send-keys(%id)用真 tmux,同 line-clear
+TK() { if type -P tmux >/dev/null; then TMUX_GUARD_ALLOW=1 tmux -S "$SOCK" "$@"; else TMUX_GUARD_ALLOW=1 "$TMUX_BIN" -S "$SOCK" "$@"; fi; } # kill 一律走 PATH 上的 tmux(cs-guard):ALLOW + =精确名;PATH 上没有 tmux(Mac 经 ssh)才用真 tmux
+REG=${LINE_CLOSE_REG:-$HOME/.claude/sessions}
+WAIT=${LINE_CLOSE_WAIT:-15}
+STANDBY="fix1-standby fix2-standby monitor-standby"
+# head 区常驻线判据(v4.84,12-01 head 改名 platform-ws 后旧写法 */controller-staff/* 永不成立):cwd 解链后落在 head 根下才算;
+# 根 = $CS_HEAD_ROOT(测试 / 再改名时顶替)> ~/platform-ws;旧名 ~/controller-staff/ 是软链,解链即同根,字面也认(软链拆后的老注册表)。
+HEAD_ROOT=${CS_HEAD_ROOT:-$HOME/platform-ws}
+in_head() { local c=$1 h r; [[ -n $c ]] || return 1; h=$(cd "$HEAD_ROOT" 2>/dev/null && pwd -P) || h=$HEAD_ROOT; r=$(cd "$c" 2>/dev/null && pwd -P) || r=$c
+  [[ $r == "$h"/* || $c == "$HEAD_ROOT"/* || $c == "$HOME/controller-staff/"* ]]; }
+die() { local c=$1; shift; echo "line-close: 拒绝 —— $*" >&2; exit "$c"; }
+ok() { echo "line-close: ✓ $*"; }
+FORCE=0; FORMOVE=0; SLEEPM=0; STOPBG=0; DRY=0; KEEP=0; ARG=""; SHARGS=(); ROOT=""; BEA=""
+while (( $# )); do case $1 in
+  --force) FORCE=1;; --for-move) FORMOVE=1;; --sleep) SLEEPM=1; KEEP=1;; --stop-bg) STOPBG=1;; --dry-run) DRY=1;; --keep-dir) KEEP=1;; -h|--help) sed -n 2,30p "$0"; exit 0;;
+  --root) ROOT=${2:?}; SHARGS+=(--root "$2"); shift;; --beacons) BEA=${2:?}; SHARGS+=(--beacons "$2"); shift;;
+  -*) die 4 "未知选项 $1";; *) [[ -z $ARG ]] && ARG=$1 || die 4 "只收一个目标";; esac; shift; done
+[[ -n $ARG ]] || die 4 "用法:line-close <角色|会话名|claude pid> [--force] [--for-move] [--sleep] [--dry-run] [--keep-dir] [--root <dir>] [--beacons <dir>]"
+reg() { jq -r ".$2 // empty" "$REG/$1.json" 2>/dev/null; }
+live() { [[ -f $REG/$1.json ]] && plat_is_claude "$1"; }
+alive() { plat_is_claude "$1"; }
+
+# B214 第二步(2026-11-20):cwd → 角色。有 <信标>/roles.tsv 先按表取最长前缀(工位可以在 <根>/lines/<角色>/),查不到再走「根下第一段」。
+# 旧写法只看第一段:lines 布局下会去找 _beacons/lines/assignment.md ⇒ 当成「无工单」把没结的单放行。ROLE_DIR = 表里登记的目录(第一段那条路为空)。
+role_of_cwd() {  # <cwd> <工作区根> <信标目录> → 打印角色;不在根下 ⇒ 返回 1
+  local c=$1 root=$2 bd=$3 r d x best="" bl=0; ROLE_DIR=""
+  if [[ -f $bd/roles.tsv ]]; then
+    while IFS=$'\t' read -r r d; do [[ -z $r || $r == \#* || -z $d ]] && continue; d=${d/#\~/$HOME}
+      for x in "$d" "$([[ -d $d ]] && cd "$d" 2>/dev/null && pwd -P)"; do [[ -n $x ]] || continue
+        if [[ ( $c == "$x" || $c == "$x"/* ) && ${#x} -gt $bl ]]; then best=$r; bl=${#x}; ROLE_DIR=$x; fi; done
+    done < "$bd/roles.tsv"
+    [[ -n $best ]] && { echo "$best"; return 0; }
+  fi
+  [[ $c != "$root" && $c == "$root"/* ]] || return 1
+  r=${c#"$root"/}; echo "${r%%/*}"; }
+
+# 1 pid
+if [[ $ARG =~ ^[0-9]+$ ]]; then PID=$ARG; live "$PID" || die 2 "pid $PID 不是活的 claude(或无注册表)"
+else
+  PID=$("$B/sessions-here" ${SHARGS[@]+"${SHARGS[@]}"} --pid "$ARG" 2>/dev/null); rc=$?
+  (( rc == 3 )) && die 3 "角色 $ARG 有多个活会话:$("$B/sessions-here" ${SHARGS[@]+"${SHARGS[@]}"} 2>/dev/null | grep -E "^$ARG \|")"
+  if (( rc != 0 )) || [[ ! $PID =~ ^[0-9]+$ ]]; then
+    PID=""; cands=()
+    for f in "$REG"/*.json; do p=$(basename "$f" .json); [[ $p =~ ^[0-9]+$ ]] && live "$p" && [[ $(reg "$p" name) == "$ARG" ]] && cands+=("$p"); done
+    (( ${#cands[@]} == 1 )) && PID=${cands[0]}
+    (( ${#cands[@]} == 0 )) && die 2 "找不到角色或会话名 = $ARG 的活会话"
+    (( ${#cands[@]} > 1 )) && die 3 "会话名 $ARG 对应多个活会话:$(for p in "${cands[@]}"; do printf '%s(%s) ' "$p" "$(reg "$p" cwd)"; done)"
+  fi
+fi
+NAME=$(reg "$PID" name); CWD=$(reg "$PID" cwd); SID=$(reg "$PID" sessionId)
+ok "1 定位 pid=$PID name=$NAME cwd=${CWD/#$HOME/\~}"
+
+# 2 pane + 持位会话
+T list-sessions >/dev/null 2>&1 || die 5 "主服务器 $SOCK 连不上"
+# v4.91:「pid 在 pane 进程子树里」= pane_pid 是 pid 的祖先;一次 ps 取祖先链再对 pane,不再每个 pane 跑一次 pstree
+# (主服务器 60+ pane 时那一圈 8–9 s,看板点一次 Sleep 要跑两遍)。判定与旧写法逐一相同;ps 取不到 ⇒ 退回逐 pane 查。
+ANC=$(ps -e -o pid=,ppid= 2>/dev/null | awk -v p="$PID" '{up[$1]=$2} END { n=0; while (p > 1 && n++ < 64) { print p; p=up[p]; if (p == "") break } }')
+panes=$(T list-panes -a -F '#{pane_id} #{pane_pid} #{session_name}' 2>/dev/null | while read -r id pp sn; do
+  [[ $sn == view-* ]] && continue
+  if [[ -n $ANC ]]; then grep -qxF "$pp" <<<"$ANC" && echo "$id $sn"; else plat_in_subtree "$pp" "$PID" && echo "$id $sn"; fi; done | sort -u)
+n=$(grep -c . <<<"$panes" || true)
+(( n == 1 )) || die 6 "pid $PID 落在 $n 个非 view pane 上,不唯一:${panes:-无}(不在 tmux 里的线不归本命令,用 /exit 手关)"
+PANE=${panes%% *}; SESS=${panes#* }
+rp=$(reg "$PID" tmux); rp=${rp##*.}
+[[ -z $rp || $rp == "$PANE" ]] || die 6 "pstree 反查得 $PANE,注册表 tmux 字段是 $rp,两者不符"
+ok "2 pane=$PANE 会话=$SESS"
+
+# 3 闸
+ST=$(reg "$PID" status); [[ $ST == idle || ( $SLEEPM == 1 && $ST == shell ) ]] || die 7 "线 $NAME(pid $PID)状态 ${ST:-?},不是 idle"   # v4.90:shell = 闲着但挂后台 shell(Claude 注册表);只 --sleep 放行,由 line-sleep 守卫 c 判
+if [[ -n $ROOT ]]; then bdir=$(cd "$ROOT" && pwd); BD=${BEA:-$bdir/_beacons}
+else bdir=$CWD; while [[ $bdir != / && ! -d $bdir/_beacons ]]; do bdir=$(dirname "$bdir"); done; BD=${BEA:-$bdir/_beacons}; fi
+AS=${LINE_CLOSE_ASSIGN:-}
+LROLE=""; LDIR=""
+if [[ -d $BD ]]; then LROLE=$(role_of_cwd "$CWD" "$bdir" "$BD") || LROLE=""; LDIR=$(role_of_cwd "$CWD" "$bdir" "$BD" >/dev/null; echo "$ROLE_DIR"); fi   # LDIR 非空 = 工位是表里登记的目录
+[[ -z $AS && -n $LROLE ]] && AS=$BD/$LROLE/assignment.md
+ainfo="无工单"
+if [[ -n $AS && -s $AS ]]; then
+  sl=$(grep -m1 -E '^(- )?(\*\*)?state(\*\*)?:' "$AS"); sw=$(sed -E 's/^(- )?(\*\*)?state(\*\*)?:[[:space:]]*//' <<<"$sl" | grep -oE '^[A-Za-z_-]+' | tr A-Z a-z)
+  tl=$(grep -m1 -E '^(- )?(\*\*)?title(\*\*)?:' "$AS" | sed -E 's/^(- )?(\*\*)?title(\*\*)?:[[:space:]]*//')
+  # B221:JSON 写法的工单(`"state": "closed 2026-10-25(…)"`),markdown 那行没有时再认
+  [[ -n $sl ]] || sw=$(grep -m1 -E '^[[:space:]]*"state"[[:space:]]*:' "$AS" | sed -E 's/^[[:space:]]*"state"[[:space:]]*:[[:space:]]*"?//' | grep -oE '^[A-Za-z_-]+' | tr A-Z a-z)
+  [[ -n $tl ]] || tl=$(grep -m1 -E '^[[:space:]]*"title"[[:space:]]*:' "$AS" | sed -E 's/^[[:space:]]*"title"[[:space:]]*:[[:space:]]*"?//; s/",?[[:space:]]*$//')
+  ainfo="${AS/#$HOME/\~} · state=${sw:-无} · title=${tl:-无}"
+  case $sw in delivered|paused|archived|closed|cancelled) ;;
+    *) (( FORCE )) || die 8 "工单未结:$ainfo —— 交付了就先把 state 改 delivered;核过这条线真不用了再加 --force"
+       echo "line-close: --force:工单未结 $ainfo";;
+  esac
+fi
+standby=0; [[ " $STANDBY " == *" $NAME "* ]] && in_head "$CWD" && standby=1
+(( standby && !FORCE )) && die 8 "$NAME 是 head 区常驻线(长开,/save 不关);真要关加 --force"
+input_line() { T capture-pane -p -e -t "$PANE" 2>/dev/null | grep -a $'^\(\e\[[0-9;]*m\)*❯' | tail -1; }
+input_text() {  # = line-clear B83:剔暗色段后剩下的才算草稿;NBSP 当空白
+  local l; l=$(input_line) || true; [[ -n $l ]] || { echo "<none>"; return; }
+  l=${l#*❯}
+  perl -CSD -pe 's/\e\[(?:2|90)m.*?(?=\e\[[0-9;]*m|$)//g; s/\e\[[0-9;]*m//g; s/\x{a0}/ /g; s/^\s+|\s+$//g' <<<"$l"; }
+d=$(input_text)
+[[ $d == "<none>" ]] && die 9 "pane $PANE 里找不到 ❯ 输入行(线可能在对话框 / 全屏视图里)"
+[[ -z $d ]] || die 9 "输入框有未发草稿,不关(也不替你删):❯ $d"
+ok "3 闸:idle · $ainfo · 输入框空"
+np=$(T list-panes -s -t "=$SESS" -F '#{pane_id}' 2>/dev/null | grep -c .)
+(( np == 1 )) || die 6 "会话 $SESS 有 $np 个 pane,kill-session 会带走别的窗口 —— 本命令只关一会话一窗格的线"
+GRP=$(T display-message -p -t "$PANE" '#{session_group}' 2>/dev/null)
+VIEWS=(); if [[ -n $GRP ]]; then
+  while IFS='|' read -r sn sg; do [[ $sg == "$GRP" && $sn != "$SESS" ]] || continue
+    [[ $sn =~ ^view-[0-9]+$ ]] && VIEWS+=("$sn") || die 6 "会话组 $GRP 里还有非 view 会话 $sn(共享窗口,关不掉)"
+  done < <(T list-sessions -F '#{session_name}|#{session_group}')   # v4.120:会话名可带空格,用 | 分
+fi
+ok "3b 持位会话 $SESS 单 pane · 组内 view:${VIEWS[*]:-无}"
+
+# 8 的判定(B214):工位空不空、能不能删;只读。→ 0 可删(WS_FILES = 要先 rm 的点名文件)· 1 不删(WS_WHY 说为什么;WS_SHOW=1 表示该提示用户)
+ws_check() {
+  WS_WHY=""; WS_FILES=(); WS_SHOW=0; local r e f p c wr inner
+  (( KEEP )) && { WS_WHY="--keep-dir"; return 1; }
+  [[ -d $BD && $CWD == "$bdir"/* ]] || { WS_WHY="cwd 不在工作区根下"; return 1; }
+  r=${CWD#"$bdir"/}
+  if [[ -n $LDIR ]]; then [[ $CWD == "$LDIR" ]] || { WS_WHY="cwd 不是该线登记的工位本身(是它的子目录)"; return 1; }; r=$LROLE   # B214 第二步:表里登记的工位(如 lines/<角色>)也算;只删这一个目录,容器 lines/ 不动
+  else [[ -n $r && $r != */* ]] || { WS_WHY="cwd 不是根下第一级目录"; return 1; }; fi
+  [[ -d $BD/$r ]] || { WS_WHY="没有 ${BD##*/}/$r/,不是线的工位"; return 1; }
+  [[ -d $CWD && ! -L $CWD ]] || { WS_WHY="工位不是真目录(符号链接 / 已不在)"; return 1; }
+  (( standby )) && { WS_WHY="head 区常驻线"; return 1; }
+  e=$(ls -A "$CWD" 2>/dev/null | grep -vx '\.claude' || true)
+  inner=""; if [[ -e $CWD/.claude || -L $CWD/.claude ]]; then
+    if [[ -L $CWD/.claude || ! -d $CWD/.claude ]]; then e=".claude(不是真目录)${e:+ $e}"
+    else while IFS= read -r f; do [[ -n $f ]] || continue
+        if [[ ( $f == settings.json || $f == settings.local.json ) && -f $CWD/.claude/$f && ! -L $CWD/.claude/$f ]]; then WS_FILES+=("$CWD/.claude/$f"); else inner="$inner .claude/$f"; fi
+      done < <(ls -A "$CWD/.claude" 2>/dev/null); fi; fi
+  e="$e$inner"
+  if [[ -n ${e//[[:space:]]/} ]]; then WS_SHOW=1; WS_WHY="非空($(wc -w <<<"$e" | tr -d ' ') 项:$(tr '\n' ' ' <<<"$e" | sed -E 's/ +/ /g; s/^ | $//g' | cut -c1-200))"; return 1; fi
+  wr=$(cd "$CWD" && pwd -P)
+  for f in "$REG"/*.json; do [[ -e $f ]] || continue; p=$(basename "$f" .json); [[ $p =~ ^[0-9]+$ && $p != "$PID" ]] || continue; live "$p" || continue
+    c=$(reg "$p" cwd); [[ $c == "$CWD" || $c == "$CWD"/* || $c == "$wr" || $c == "$wr"/* ]] && { WS_SHOW=1; WS_WHY="有活会话的 cwd 在里面(pid $p · $(reg "$p" name))"; return 1; }; done
+  c=$(pwd -P); [[ $c == "$wr" || $c == "$wr"/* ]] && { WS_SHOW=1; WS_WHY="你现在就站在这个目录里(换到工作区根再关)"; return 1; }
+  return 0; }
+
+# 4 发送
+echo "target=$PANE session=$SESS pid=$PID name=$NAME sid=$SID"
+echo "  接回:cd $(printf %q "$CWD") && claude --resume $SID"
+if (( DRY )); then
+  if ws_check; then echo "  空工位:关完会删 ${CWD/#$HOME/\~}/(空;连同 ${#WS_FILES[@]} 个 .claude 设置文件)"; else echo "  空工位:不删 —— $WS_WHY"; fi
+  echo "line-close: --dry-run,到此为止(没发 /exit,磁盘零改动)"; exit 0; fi
+# v4.91:闸(第 3 步)到这里隔着几步 tmux 查询,人可能正好在这条线里打字 ⇒ 打字前紧挨着再核一次:不空就一个字不打,退出 15
+# 测试钩(冒烟 B264 t 用,平时不设):LINE_CLOSE_TEST_INJECT=before:<字> 在再核之前、race:<字> 在再核之后打字进窗格(= 另一个 tmux 客户端)
+inj=${LINE_CLOSE_TEST_INJECT:-}; [[ $inj == before:* ]] && { T send-keys -t "$PANE" -l "${inj#before:}"; sleep 0.3; }
+d=$(input_text)
+[[ -z $d ]] || { echo "line-close: 拒绝 —— 发 /exit 前一刻输入框里有字(❯ $d;有人在这条线里打字)⇒ 一个字没打、没关" >&2; exit 15; }
+[[ $inj == race:* ]] && T send-keys -t "$PANE" -l "${inj#race:}"
+T send-keys -t "$PANE" -l /exit
+for (( i = 0; i < 10; i++ )); do sleep 0.1; d=$(input_text); [[ $d == /exit ]] && break; done   # v4.91:原固定 sleep 0.8,改为见到就走(最长 1 s)
+if [[ $d != /exit ]]; then
+  # 核与打之间还是撞上了:输入框末尾正好是本命令打的「/exit」⇒ 退格 5 下删回去(只删自己打的;中间夹了别人的字就不动,原样报)
+  if [[ $d == *"/exit" ]]; then T send-keys -t "$PANE" BSpace BSpace BSpace BSpace BSpace; sleep 0.3; d2=$(input_text)
+    echo "line-close: 输入框不是 /exit(是「${d}」;有人同时在打)⇒ 不回车,已把本命令打的「/exit」退格删掉,现在是「${d2}」" >&2
+  else echo "line-close: 输入框不是 /exit(是「${d}」;有人同时在打?)⇒ 不回车,字夹在一起没法只删自己的,现场请人工看 $PANE" >&2; fi
+  exit 10; fi
+T send-keys -t "$PANE" Enter
+
+# 5 等退出
+# v4.90 B264:线挂着后台任务时 /exit 会弹「Background work is running · 1. Exit and stop tasks / 2. Move to background and exit / 3. Stay」。
+#   --stop-bg(line-sleep 在用户确认过「后台任务跟着结束」后才带):核对光标正停在「1. Exit and stop tasks」那一行才回车(只按一次);
+#   不带:按一次 Esc 取消(框是本命令的 /exit 弹的,原样收回),线照旧醒着,退出 14。不选 2(那是把会话交给后台服务,不是退出)。
+bgbox() { T capture-pane -p -t "$PANE" 2>/dev/null | grep -q 'Background work is running'; }
+bgsel() { T capture-pane -p -t "$PANE" 2>/dev/null | grep -qE '^[[:space:]]*❯[[:space:]]*1\.[[:space:]]*Exit and stop tasks'; }
+BGSENT=0
+for (( i = 0; i < WAIT * 2; i++ )); do alive "$PID" || break
+  if (( i >= 2 && !BGSENT )) && bgbox; then
+    if (( STOPBG )) && bgsel; then T send-keys -t "$PANE" Enter; BGSENT=1; ok "5 后台任务框:光标在「1. Exit and stop tasks」⇒ 回车(--stop-bg)"
+    else T send-keys -t "$PANE" Escape; sleep 0.8
+      echo "line-close: 拒绝 —— claude 问「后台任务还在跑,怎么办」$( (( STOPBG )) && echo '(光标不在「1. Exit and stop tasks」上)' );没带 --stop-bg ⇒ 按 Esc 收回了这个框,线照旧醒着(没退出、没 kill)" >&2
+      T capture-pane -p -t "$PANE" | grep -v '^\s*$' | tail -4 >&2; exit 14; fi
+  fi
+  sleep 0.5; done
+alive "$PID" && bgbox && { T send-keys -t "$PANE" Escape; echo "line-close: 后台任务框还开着 ⇒ 按 Esc 收回" >&2; }
+alive "$PID" && { echo "line-close: claude $PID ${WAIT}s 内没退出 ⇒ 停(不 kill)。现场:" >&2; T capture-pane -p -t "$PANE" | grep -v '^\s*$' | tail -6 >&2; exit 11; }
+ok "5 claude $PID 已退出"
+
+# 6 持位壳
+pp=$(T display-message -p -t "$PANE" '#{pane_pid}' 2>/dev/null)
+if [[ -n $pp ]]; then
+  nonshell() { plat_ps_tree | awk -v r="$pp" '{p[NR]=$1;q[NR]=$2;c[NR]=$3} END{k[r]=1;ch=1;while(ch){ch=0;for(i=1;i<=NR;i++)if(!(p[i] in k)&&(q[i] in k)){k[p[i]]=1;ch=1}}
+    for(i=1;i<=NR;i++)if((p[i] in k)&&c[i]!~/^-?(bash|zsh|sh|dash|fish|line-hold|sleep)$/)printf "%s(%s) ",c[i],p[i]}'; }
+  # B216:一次快照会抓到 line-hold 看守刚起的 ps / pgrep / jq(瞬时)⇒ 按「命令(pid)」逐次取交集,连续几次都在的才算常驻
+  bad=$(nonshell); nre=${LINE_CLOSE_RECHECK:-4}
+  for (( i = 1; i < nre && ${#bad} > 0; i++ )); do sleep 0.5; now=$(nonshell); keep=""
+    for x in $bad; do [[ " $now " == *" $x "* ]] && keep+="$x "; done; bad=$keep; done
+  if [[ -n $bad ]]; then
+    echo "line-close: 拒绝 —— claude 已退,但窗格 $PANE 里还有非 shell 进程(隔 0.5 s 查了 $nre 次都在):${bad}⇒ 不 kill-session;现场没动:窗格持位(line-hold),会话 $SESS 还在" >&2
+    echo "  先看清是什么:ps -o pid,ppid,etime,args -p $(sed -E 's/[^ ]*\(([0-9]+)\)/\1/g; s/ +$//; s/ /,/g' <<<"$bad")" >&2
+    echo "  接着做(二选一;⛔ 会话还在时别跑 reopen.sh / 接回命令,会报 duplicate session):" >&2
+    echo "    原地接回这条线:tmux -S $(printf %q "$SOCK") respawn-pane -k -t $PANE -c $(printf %q "$(cs_tmux_fmt "$CWD")") 'claude --resume $SID'   (-k 会连带结束上面那几个进程)" >&2
+    echo "    核过那几个进程可以丢:TMUX_GUARD_ALLOW=1 tmux -S $(printf %q "$SOCK") kill-session -t =$SESS$(for v in ${VIEWS[@]+"${VIEWS[@]}"}; do printf ' ; TMUX_GUARD_ALLOW=1 tmux -S %q kill-session -t =%s' "$SOCK" "$v"; done) ,之后照常接回:cd $(printf %q "$CWD") && claude --resume $SID" >&2
+    exit 12; fi
+  out=$(TK kill-session -t "=$SESS" 2>&1) || die 13 "kill-session =$SESS 失败:$out"
+  for v in ${VIEWS[@]+"${VIEWS[@]}"}; do T has-session -t "=$v" 2>/dev/null && { out=$(TK kill-session -t "=$v" 2>&1) || die 13 "kill-session =$v 失败:$out"; }; done
+fi
+sleep 0.3; bad=()
+T has-session -t "=$SESS" 2>/dev/null && bad+=("会话 $SESS 还在")
+T list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qx "$PANE" && bad+=("pane $PANE 还在")
+alive "$PID" && bad+=("claude $PID 还在")
+(( ${#bad[@]} )) && die 13 "核验失败:${bad[*]}"
+ok "6 会话 $SESS / pane $PANE / pid $PID 都已不在"
+
+# 7 流水(--sleep:line-sleep 自己记「睡」那一行)
+if (( SLEEPM )); then ok "7 --sleep:流水由 line-sleep 记;分支线不标「已收」"
+elif [[ -d $BD ]]; then
+  printf -- '- %s · line-close · %s · %s(%s)· pid %s · sid %s · %s%s\n' "$(date +%H:%M)" "$NAME" "$SESS" "$PANE" "$PID" "${SID:0:8}" "${ainfo#*· }" "$( (( FORMOVE )) && echo ' · 临时关(--for-move,换工位后按原 sid 接回)')" >> "$BD/log-$(date +%F).md"
+  ok "7 流水 → ${BD/#$HOME/\~}/log-$(date +%F).md"
+fi
+# 7b 分支线(B194):工单带「岔自」⇒ 父线信标 branches 节那一行标「已收」+ 结论指针(branch-line --mark-closed);标不上只 warn,不改退出码
+if (( SLEEPM )); then :
+elif (( FORMOVE )) && [[ -n $AS && -s $AS ]] && grep -qE '^[[:space:]]*(- )?(\*\*)?岔自(\*\*)?[[:space:]]*(:|：)' "$AS"; then
+  ok "7b --for-move:分支线不标「已收」(只是换工位,马上接回;真收线时再 line-close 不带 --for-move)"
+elif [[ -n $AS && -s $AS && -d $BD && -x $B/branch-line ]] && grep -qE '^[[:space:]]*(- )?(\*\*)?岔自(\*\*)?[[:space:]]*(:|：)' "$AS"; then
+  "$B/branch-line" --mark-closed "$(basename "$(dirname "$AS")")" --root "$bdir" --beacons "$BD" || echo "line-close: warn 父线那一行没标上(手动:branch-line --mark-closed <分支角色>)" >&2
+fi
+# 8 空工位(B214):空 ⇒ 删;非空 / 有活会话 ⇒ 不删并说明;任何失败只 warn
+MK=""
+if ws_check; then
+  for f in ${WS_FILES[@]+"${WS_FILES[@]}"}; do rm -f -- "$f" || true; done
+  [[ ! -d $CWD/.claude ]] || rmdir -- "$CWD/.claude" 2>/dev/null || true
+  if rmdir -- "$CWD" 2>/dev/null; then MK="mkdir -p $(printf %q "$CWD") && "
+    ok "8 空工位已删 ${CWD/#$HOME/\~}/(信标 ${BD/#$HOME/\~}/${LROLE:-${CWD##*/}}/ 留着;再用这条线先 mkdir)"
+    printf -- '- %s · line-close · 删空工位 · %s\n' "$(date +%H:%M)" "${CWD/#$HOME/\~}/" >> "$BD/log-$(date +%F).md"
+    # B218 续:lines 布局的区,这是 lines/ 下最后一个工位 ⇒ 空的 lines/ 也删(rmdir:里面还有任何东西就留着);下次开线 / 接回时 mkdir -p 再建
+    _ld=$bdir/$(cs_lines_name "$BD/roles.tsv")   # B222:容器名问 _lines.sh
+    if [[ -n $LDIR && $CWD == "$_ld/"* && ! -L $_ld ]] && grep -qE '^#[[:space:]]*layout:[[:space:]]*lines[[:space:]]*$' "$BD/roles.tsv" 2>/dev/null && rmdir -- "$_ld" 2>/dev/null; then
+      ok "8 ${_ld##*/}/ 也空了,一并删掉(下次开线自动再建)"; fi
+  else echo "line-close: warn 工位 $CWD 判为空但 rmdir 没成(刚有东西写进去?)⇒ 留着:$(ls -A "$CWD" 2>/dev/null | tr '\n' ' ')" >&2; fi
+elif (( WS_SHOW )); then echo "line-close: 8 工位留着 ${CWD/#$HOME/\~}/ —— $WS_WHY"; fi
+echo "line-close: 已关 $NAME;接回 ${MK}cd $(printf %q "$CWD") && claude --resume $SID"
+exit 0
+# 退出码:0 成功 / dry-run · 2 找不到 · 3 多候选 · 4 用法 · 5 tmux 连不上 · 6 pane 不唯一 / 会话多 pane / 组里有非 view 会话 · 7 不 idle · 14 后台任务框(没带 --stop-bg,已 Esc 收回)
+#        · 15 发 /exit 前一刻输入框有字(v4.91;一个字没打)
+#        · 8 工单未结或常驻线(缺 --force)· 9 草稿 / 无输入行 · 10 打字核对失败(未回车;末尾是本命令的「/exit」就退格删回)· 11 claude 没退(未 kill)· 12 持位壳里有常驻的非 shell 进程(重查后仍在;现场不动)· 13 kill / 核验失败

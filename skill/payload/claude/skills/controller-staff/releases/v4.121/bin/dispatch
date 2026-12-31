@@ -1,0 +1,892 @@
+#!/usr/bin/env bash
+# dispatch — 派工事务(通用版;skill controller-staff(原名 creating-controller-workspaces),2026-09-10 v3 立)。
+# 一条命令做完派工那一刻非做不可的事;判闸不过 ⇒ 磁盘零改动。Claude Code 私有实现(注册表 / socket / transcript)不在本文件,全部经 sessions-here。
+# 用法:dispatch <角色> [--from <工单文件>] [--tmux | --bg] [--wake] [--same-arc "<理由>"] [--slug <词>] [--no-nice] [--check] [--draft-probe] [--web-group] [--root <dir>] [--beacons <dir>]
+#   --from <单>   新工单(PROTOCOL §5.1 模板)。省略 = 用已装好的 <角色>/assignment.md(例:类 A 退出 2 后用户 /clear 了,再投)。
+#                 `--from -` = 从 stdin 读(v4.6 B12:写单与派工合成一次调用 `dispatch <角色> --from - --tmux <<'EOF' … EOF`)。
+#   预检(v4.30 B91):--tmux 要 $ME/line-hold、$ME/origin-of 可执行(--bg 要 origin-of);缺 ⇒ 退出 4、磁盘不动,指路 `upgrade <实例>` 补依赖链。
+#                 开线后窗格先 remain-on-exit 再 exec;线没起来 ⇒ 报错带窗格最后 3 行非空输出(窗格死了不等满 45 s)。
+#   --tmux        类 T(2026-10-02 v4.3,员工线缺省):该角色目录无活会话 ⇒ 装单后开 detached tmux(会话名 = 工单 name,旧单无 name 兜底角色名;cwd = 角色目录)跑交互 claude;
+#                 有活会话,或 tmux 会话名已被占(全机共享命名空间:别处同名任务)⇒ 退出 3,磁盘不动,不改名不顶替;只剩 shell 的残留壳自清。
+#                 已开线的窗格一律按 claude pid → tmux pane 定位(v4.13 B34),tmux 名被手改过也找得到。
+#                 tmux 里的交互会话不归 daemon 管 ⇒ 不会被闲置 8 h 回收(#37 #41)。
+#                 v4.4:名被占但 pane 里只有 shell(残留壳)⇒ 自清 + log;工作区有 _beacons/staff-settings.json ⇒ 缺省 --settings 它(reanchor + guard-claim hook;DISPATCH_SETTINGS=<文件|none> 覆盖)。
+#   睡着的线(v4.90 B264):该角色无活会话且有书签 <信标>/<角色>/asleep.json(line-sleep 写的)⇒ 不带 --tmux / --bg 也自动按 --tmux 开线再投(不用人手敲 --tmux);
+#                 --same-arc 时不自动开(照旧要活会话)。开线成功即删书签(派了新单就是新开始,不再照书签接回)。--check 报 would-open。
+#   --wake        (v4.90 B264)不带工单的唤醒:只配 --tmux、不配 --from;行为与 `dispatch <角色> --tmux` 完全相同,只是流水那行记成「唤醒 · → <角色>」而不是「派工 · controller → <角色>」(看板 Wake 用)。
+#   --bg          类 B:同上但开 claude --bg(保留,N1 降级未测前不删);会被 daemon 回收。
+#   无 --bg       类 A:该角色恰一个活会话;读数干净 ⇒ 装单、给地址;脏 ⇒ 装单、退出 2(报用户 /clear);两活 ⇒ 退出 3。
+#                 无活会话但最近一条是被 daemon 回收的 bg 线(v3.8)⇒ 判闸(脏须 --same-arc)后 `claude attach` 按原 id 唤醒再投;WAKE=0 关。
+#   --same-arc    同弧延续豁免闸(类 A 脏也派);理由必填,写进 log,不许静默。
+#   --slug <词>   归档旧单的文件名词;省略 = 取旧单 title。
+#   --ultracode   (2026-10-13 v4.11 B32,用户裁方案 B)只在用户本轮原话含 ultracode 时用;只对 tmux 线(类 T 新开 / 类 A 已在 tmux 窗格里的线)。
+#                 开线(或判闲:注册表 idle + 输入框空)→ send-keys `/effort ultracode on`(字与回车分两次发)→ 抓屏确认 `Ultracode on`
+#                 → send-keys 开工句代替首条 SendMessage(peer 消息轮不挂确认,输入框提交的那轮才挂)→ transcript 二次确认 `ultra_effort_enter`。
+#                 --bg / 非 tmux 线 ⇒ 退出 4(提示用户网页上切);线忙 / 输入框有字 ⇒ 退出 3;开关没确认 ⇒ 退出 6(单已装、线已开、没派)。
+#   会话名(2026-10-14 v4.12 B33,用户定):工单必填 `name:` = 任务名,照分支名取 `issue<N>-<slug>`(去 `opt/`;无 issue 号用 `<对象>-<动作>`),
+#                 **不以 line 开头**,不带时刻 / 工作区尾巴。类 T / B 开线 ⇒ `--name <name>`;类 A(已开会话换题)⇒ 线闲且输入框空时 send-keys `/rename <name>`
+#                 (核对输入框再回车,同 --ultracode)。新单(--from)缺 name / 以 line 开头 / 含空白、/、·、@ ⇒ 退出 4;已装旧单缺 name ⇒ warn,沿用旧名式。
+#   输入框草稿闸(B185,2026-11-16):类 A(已开会话)派工前看该线 tmux 窗格的输入框;有未发草稿 ⇒ 不派、磁盘零改动、退出 9,打印草稿前 200 字
+#                 (输入框里可能留着草稿;曾有工单投进留着草稿的线,线直接开工)。没有越过开关:换一条线,或问用户这段草稿还要不要。
+#                 判不出来(线不在 tmux / 抓屏失败 / 画面里没有输入框)⇒ 照旧放行 + 一行 warn。类 T / B 新开线不看。--check 同样报。
+#   --draft-probe 只做 定位 → 看输入框,打印一行 `draft=empty|typed|unknown|no-line …`,磁盘零改动;有草稿退出 9,其余 0(auto-pick 挑线用)。
+#   --check       只做 定位 → 判闸 → 验单,打印结论,磁盘零改动(含分组 would-write)。
+#   算力(v4.17 B29):dispatch 开出 / 唤醒的线一律降优先级 —— tmux 线:claude 经 `systemd-run --user --scope -p CPUWeight=20`(DISPATCH_CPU_WEIGHT)
+#                 进自己的 cs-staff-<名>-<pid>.scope,再 nice 10(DISPATCH_NICE);systemd-run 不可用 ⇒ 只 nice。bg / 唤醒线(daemon 的 cgroup,几条线共用)只 renice 10。
+#                 为什么不只靠 nice:tmux 3.5 每窗格一个 tmux-spawn-*.scope,nice 只在同一 cgroup 里比,跨窗格无效(10-18 实测 nice 19 对 0 = 50/50;CPUWeight 20 对 100 = 17/83)。
+#                 --no-nice 关掉这一段(逃生口);降不成只 warn,不阻断派工。类 A(已在跑的线)不动。
+#   模型(v4.18 B50,用户 10-18 裁;v4.111 用户 12-23 裁换 5.6):类 T / B 开线一律 `--model claude-opus-5-6 --effort medium`(DISPATCH_MODEL / DISPATCH_EFFORT 覆盖),
+#                 不继承总控、不继承全局 ~/.claude/settings.json。工单「智力档位」两态:以 默认 / 继承 / 常规 开头,或认不出模型 / effort 字样 ⇒ 默认;
+#                 写了别的模型或 effort(fable、claude-fable-5-1 high、high…)⇒ 单照装、不开线、退出 7,打印用户可直接跑的命令(用户手动开后 `dispatch <角色>` 类 A 投递)。
+#                 类 A(已开的线)不改模型,只读回实际 model/effort,与工单不符 ⇒ warn。ultracode 不在此列(仍走 --ultracode,默认不开)。
+#   能力(v4.78 B236,用户 11-24 裁):工单「能力」格走白名单(现只有 chrome ⇒ 开线加 --chrome);白名单外的值 ⇒ 退出 4,单没装;
+#                 不写 / 写「无」⇒ 与以前一样。类 A 已开的线不补,只 warn 并给 `line-reopen <角色> --chrome`(同窗格、同会话号接回)。
+#   分组(v4.10 B30;v4.81 改显式):缺省不做(用户 12-01 裁「网页分组已不需要」)。带 --web-group 才在 --tmux / --bg 开线前按 Claude 读法比线与总控的 origin;
+#                 不同且线是 worktree ⇒ 写 worktrees/<名>/config(bin/origin-of);独立仓 ⇒ 只 warn。
+# 顺序:定位目录 → 判闸 / 前置(--tmux/--bg 含撞名、trust)→ 验单 → 归档旧单 → 装新单 →(--tmux/--bg 开线)→ 打印 to= + 首行模板 → log 一行。
+# 末尾打印「SendMessage 照抄」块(v4.6 B11/B12):to(此刻现算)· notify_when_idle · message;投递失败(ENOENT / stale)⇒ 块里那条 `sessions-here --addr` 取新地址重发。
+# 干净判据(类 A):无 transcript,或助手回合 ≤ GATE_MAX_TURNS(缺省 30:只做了自举算干净;做过一个交付物的远超此数);脏 ⇒ 退出 2。
+# 退出码:0 可投递 · 2 已就位未派(等 /clear)· 3 两活 / 已有活 / tmux 撞名 / --ultracode 线忙,停,报用户 · 4 用法 / 目录不存在 / 缺项 / 目录未 trust / --ultracode 非 tmux 线 · 5 自检失败(沿 sessions-here)· 6 --ultracode 开关未确认(单已装,线已开,未派)· 7 工单要非默认模型(单已装,没开线,等用户手动开)· 9 类 A 线输入框有未发草稿(B185;磁盘零改动,与 line-clear / line-close 的 9 同义)· 10 类 A 线上次清线后用户亲手打过字 / 判不出来源(B239 用户直聊闸;磁盘零改动;--same-arc 豁免,USER_CHAT_GATE=0 关)· 13 非角色目录(v4.27:代码仓 / issues / 名字带 /)。
+# v4.90 B264:dispatch 认 line-sleep 写的书签(睡着的线自动开线);下面这行让 upgrade 把 line-sleep 一并链进实例 bin(依赖闭包只认 $ME/<名> 与 deps 注释)
+# deps: line-sleep branch-line
+# 附属线(v4.96 B267):工单有 `- **岔自**: <父>` ⇒ 装单后调 `branch-line --register <角色> --parent <父>`,父线信标 branches 节没有这条线就补一行(与 branch-line 同格式,
+#                 看板据此把它缩进画在父线下面),输出「已登记为 <父> 的附属线」;已有 ⇒ 不出声。登记不成只 warn,不挡派工。--check 报 would-register。
+# 附属线(v4.97 B269):上级 = 父线 ⇒ 装单后工单「回报路由」是空的就补成「发父线 <父>」(写了的不动;--check 报 would-fill);工单「智力档位」是 branch-line --model
+#                 写的(带「开线时指定」)且有「岔自」⇒ 以该模型开线(effort 照默认),不走 B50 的退出 7。
+set -euo pipefail
+ME=$(cd "$(dirname "$0")" && pwd); SH=$ME/sessions-here
+# B173 第 1 期 b(2026-11-14):平台小层(同 sessions-here:实例 bin 是逐文件 symlink ⇒ 先解链再 source);本文件自此不用 bash 4 写法。
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+. "$(cd "$(dirname "$_me")" && pwd -P)/_platform.sh" || { echo "dispatch: 缺平台小层 _platform.sh(应与本脚本正本同目录)" >&2; exit 5; }
+. "$(cd "$(dirname "$_me")" && pwd -P)/_lines.sh" || { echo "dispatch: 缺 _lines.sh(容器目录名;应与本脚本正本同目录)" >&2; exit 5; }   # B222
+[[ -x $SH ]] || { echo "dispatch: 找不到 $SH(dispatch 必须与 sessions-here 同目录)" >&2; exit 4; }
+die() { echo "dispatch: $*" >&2; exit "${CODE:-4}"; }
+usage() { sed -n '2,/^set -euo/p' "$0" | grep '^#' | cut -c3- >&2; exit 4; }
+# v4.16 B46:本脚本每条 tmux 都走这个包装 = 显式 -S 主服务器 socket,不读 $TMUX(10-17 23:27 事故:继承的 TMUX 把测试的 kill-server 导到主服务器)。
+# 测试指到独立服务器:CS_TMUX_SOCKET=${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/t<N>。直接调二进制的地方(env … tmux)手写 -S。
+CS_TMUX_SOCK=${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}
+tmux() { command tmux -S "$CS_TMUX_SOCK" "$@"; }
+# v4.86(#2,用户 12-07 裁「按建议裁定」):三个「要用户动手」的开线失败出口(预检未信任 · 撞信任框 · 45 轮未进花名册)以前只写 stderr,
+# 总控没转就没人知道(demo_ws line1 挂约 6 分 37 秒)⇒ 出口处调 `notify.sh force` 叫用户一次。
+# 去重:同工作区 · 同角色 · 同原因 DISPATCH_NOTIFY_DEDUP_SECS(缺省 12 h)内只叫一次;该角色派工成功即清标记。
+# 不发:--check / --draft-probe;沙箱(CS_TMUX_SOCKET 指到独立 tmux 服务器,即 socket 名不是 default —— v4.87 改);DISPATCH_NOTIFY=none。DISPATCH_NOTIFY=<文件> 显式指定 ⇒ 沙箱里也用它(测试钩子)。
+# 通知只是附加动作:notify.sh 缺失 / 失败一律吞掉,dispatch 的退出码与 stderr 原文不变。
+# v4.87:再接两个出口 —— 窗格命令已退出(pane-dead)· --bg 开线 45 轮未进花名册(bg-timeout);去重与不发规则同上。
+notify_state() { printf '%s/cs-dispatch-notify' "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/cs-dispatch-$(id -u)}"; }
+notify_key() { printf '%s|%s' "${B:-?}" "$ROLE" | cksum | awk '{print $1}'; }
+notify_user() {  # <原因键> <一句话>;永远返回 0
+  (( CHECK || PROBE )) && return 0
+  local nf=${DISPATCH_NOTIFY:-} st f now t
+  # v4.87:沙箱 = CS_TMUX_SOCKET 指到名字不是 default 的服务器。cs-guard 的 SessionStart hook(unset-tmux-for-bash)给每个会话的 Bash
+  # 都 export 了主服务器 CS_TMUX_SOCKET=…/default ⇒ v4.86「设了就算沙箱」在真派工里恒成立,通知一次都不发。
+  if [[ -z $nf ]]; then [[ -z ${CS_TMUX_SOCKET:-} || ${CS_TMUX_SOCKET##*/} == default ]] || return 0; nf=$HOME/.claude/hooks/notify.sh; fi
+  [[ $nf != none && -x $nf ]] || return 0
+  st=$(notify_state); mkdir -p "$st" 2>/dev/null || return 0
+  f=$st/$(notify_key).$1; now=$(date +%s); t=$(cat "$f" 2>/dev/null || echo 0); [[ $t =~ ^[0-9]+$ ]] || t=0
+  if (( now - t < ${DISPATCH_NOTIFY_DEDUP_SECS:-43200} )); then echo "dispatch: 这条线同一原因 $(( (now - t) / 60 )) 分钟前已弹过桌面通知 ⇒ 不再弹(去重);总控转告用户时别再补弹" >&2; return 0; fi
+  echo "$now" > "$f" 2>/dev/null || true
+  local nrc=0; "$nf" force "$2" </dev/null >/dev/null 2>&1 || nrc=$?
+  if (( nrc )); then rm -f "$f" 2>/dev/null; echo "dispatch: 通知没发出去(notify.sh 退出 $nrc)⇒ 总控照常转告用户" >&2
+  else echo "dispatch: 已弹桌面通知叫用户(同一线同一原因 $(( ${DISPATCH_NOTIFY_DEDUP_SECS:-43200} / 60 )) 分钟内只叫一次)⇒ 总控转告用户时别再补弹" >&2; fi
+  return 0; }
+notify_clear() { rm -f "$(notify_state)/$(notify_key)".* 2>/dev/null || true; }
+
+ROLE=""; FROM=""; BG=0; TM=0; UC=0; WAKEF=0; ASLEEP_NOTE=""; SAME_ARC=""; SLUG=""; CHECK=0; NONICE=0; PROBE=0; SHARGS=()
+while [[ $# -gt 0 ]]; do case $1 in
+  --from) FROM=$2; shift 2 ;; --bg) BG=1; shift ;; --tmux) TM=1; shift ;; --wake) WAKEF=1; shift ;; --ultracode) UC=1; shift ;; --same-arc) SAME_ARC=$2; shift 2 ;; --slug) SLUG=$2; shift 2 ;;
+  --check) CHECK=1; shift ;; --web-group) WEBGRP=1; shift ;; --draft-probe) PROBE=1; shift ;; --no-nice) NONICE=1; shift ;; --root|--beacons) SHARGS+=("$1" "$2"); shift 2 ;;
+  -h|--help) sed -n '2,/^set -euo/p' "$0" | grep '^#' | cut -c3-; exit 0 ;;   # v4.40:--help 退 0(用法错仍退 4)
+  -*) usage ;; *) [[ -z $ROLE ]] || usage; ROLE=$1; shift ;; esac; done
+[[ -n $ROLE ]] || usage
+[[ $ROLE != controller ]] || die "不能给 controller 派工"
+if [[ $FROM == - ]]; then   # v4.6 B12:stdin 落到临时文件,后面一律当普通 --from 处理;退出时删
+  STDIN_ORDER=$(mktemp "${TMPDIR:-/tmp}/dispatch-order.XXXXXX"); trap 'rm -f "$STDIN_ORDER"' EXIT
+  cat > "$STDIN_ORDER"; [[ -s $STDIN_ORDER ]] || die "--from - 但 stdin 是空的(heredoc 没接上?)"; FROM=$STDIN_ORDER; fi
+[[ -z $FROM || -f $FROM ]] || die "工单文件不存在:$FROM"
+(( !(BG && TM) )) || die "--tmux 与 --bg 二选一"
+(( !WAKEF )) || { (( TM )) && [[ -z $FROM ]]; } || die "--wake 只配 --tmux、不配 --from(不带工单的唤醒;要派新单就别加 --wake)"
+(( SPAWNS = BG + TM )) || true
+# v4.30 B91 预检:开线要经 $ME 调兄弟脚本($ME = 本脚本所在目录,不解软链 ⇒ 实例 bin 里得有这几条链)。缺 ⇒ 磁盘零改动退出 4。
+# 10-25 dev:钉版 upgrade 只重链已有链接,v4.29 新依赖 line-hold 没铺到实例 ⇒ exec 失败、窗格即关,报「45 s 未进花名册(屏幕:空)」。
+if (( SPAWNS )); then
+  need=(origin-of); (( TM )) && need+=(line-hold); miss=()
+  for x in "${need[@]}"; do [[ -x $ME/$x ]] || miss+=("$x"); done
+  ((${#miss[@]} == 0)) || die "预检:$ME 缺依赖 ${miss[*]}(开线经 \$ME/ 调用)⇒ 没开线、磁盘没动。补链:~/.claude/skills/controller-staff/reference/bin/upgrade <实例>(钉版时按依赖闭包补齐;release-status 看「依赖缺」列)"
+fi
+[[ -z $SAME_ARC || $SPAWNS -eq 0 ]] || die "--same-arc 只用于类 A(无 --tmux / --bg)"
+(( !UC || !BG )) || die "--ultracode 不支持 --bg 线(没有窗格可打开关)⇒ 去掉 --ultracode 开线,再请用户在网页该线页面切 Ultracode;或改用 --tmux"
+
+# v4.7.2 B15:取值一个函数,四种写法都认 —— `- **键**: 值` · `- 键: 值` · `## 键`(值在下一非空行,或 `## 键: 值`)· JSON `"键": 值`;
+# 键名 ASCII 大小写不敏感,冒号半角 / 全角都行。找到 ⇒ 打印值(可空)并返回 0;找不到 ⇒ 返回 1。
+kv() {  # <file> <key>
+  awk -v K="$2" '
+    BEGIN { k = tolower(K); C = "[[:space:]]*(:|：)[[:space:]]*"
+      bold = "^[[:space:]]*([-*][[:space:]]*)?\\*\\*" k "(:|：)?\\*\\*[[:space:]]*(:|：)?[[:space:]]*"
+      plain = "^[[:space:]]*([-*][[:space:]]*)?" k C
+      head = "^#+[[:space:]]*" k "([[:space:]]*$|[[:space:]]*[(（]|" C ")"
+      json = "^[[:space:]]*\"" k "[^\"]*\"[[:space:]]*:[[:space:]]*" }
+    hd { if ($0 ~ /^[[:space:]]*$/) next; if ($0 ~ /^#/) { found = 1; exit }
+         v = $0; sub(/^[[:space:]]*[-*][[:space:]]*/, "", v); print v; found = 1; exit }
+    { l = tolower($0) }
+    match(l, bold) || match(l, plain) || match(l, json) { print substr($0, RSTART + RLENGTH); found = 1; exit }
+    match(l, head) { v = substr($0, RSTART + RLENGTH)
+      if (l ~ ("^#+[[:space:]]*" k C) && v ~ /[^[:space:]]/) { print v; found = 1; exit }
+      hd = 1 }
+    END { if (hd && !found) found = 1; exit !found }' "$1"
+}
+name_of() {  # <工单> → name 值(去引号 / 反引号 / opt/);没有 ⇒ 空
+  local v; v=$(kv "$1" name 2>/dev/null | sed -E 's/^[[:space:]"`]*//; s/["`]?[[:space:]]*,?[[:space:]]*$//' || true); echo "${v#opt/}"; }
+
+# ---- v4.11 B32:--ultracode 的窗格工具 ----
+pane_of() {  # <pid> → 该进程所在 tmux pane id(沿父进程链找 pane_pid);不在 tmux ⇒ 返回 1
+  local p=$1 map; map=$(tmux list-panes -a -F '#{pane_pid} #{pane_id}' 2>/dev/null) || return 1
+  while [[ -n $p && $p != 0 && $p != 1 ]]; do
+    awk -v p="$p" '$1==p{print $2; f=1; exit} END{exit !f}' <<<"$map" && return 0
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); done; return 1; }
+input_state() {  # <pane> → empty | typed:<字> | none(画面里没有输入框);B187:与派工前草稿闸同一把尺(input_state_draft),「半句草稿 + 暗色补全」不再当空
+  local t; t=$(input_state_draft "$1") || { echo none; return; }
+  if [[ -z $t ]]; then echo empty; else echo "typed:${t:0:40}"; fi; }
+input_state_draft() {  # B185:<pane> → 打印输入框草稿全文(空 = 输入框空);返回 1 = 判不出来(抓屏失败 / 画面里没有「横线 · ❯ 行 · 横线」)
+  # 判法:① 只认上一行是横线的 ❯ 行(历史里的 `❯ /clear`、权限对话框的 `❯ 1. Yes` 不算输入框)② 多行草稿拼全
+  # ③ 暗色(SGR 2)/ 灰色(90、256 色 240–250、8)逐个 SGR 记状态后剔掉 = 占位提示 / 补全幽灵字不算草稿,「半句草稿 + 暗色补全」仍算草稿(B83)。
+  local scr; scr=$(tmux capture-pane -p -e -t "$1" 2>/dev/null) || return 1
+  [[ -n $scr ]] || return 1
+  perl -e '
+    use strict; use warnings; binmode(STDIN, ":encoding(UTF-8)"); binmode(STDOUT, ":encoding(UTF-8)");
+    my @l = <STDIN>; chomp @l;
+    sub plain { my $s = shift; $s =~ s/\e\[[0-9;]*m//g; $s }
+    sub rule { plain($_[0]) =~ /^\x{2500}{10,}/ }
+    my $i = -1;
+    for my $k (1 .. $#l) { $i = $k if plain($l[$k]) =~ /^\x{276f}/ && rule($l[$k - 1]) }
+    exit 1 if $i < 0;
+    my (@body, $closed);
+    for my $k ($i .. $#l) { if ($k > $i && rule($l[$k])) { $closed = 1; last } push @body, $l[$k] }
+    exit 1 unless $closed;
+    my ($dim, $grey, @out) = (0, 0);
+    for my $ln (@body) {
+      my $keep = "";
+      for my $tok (split /(\e\[[0-9;]*m)/, $ln) {
+        if ($tok =~ /^\e\[([0-9;]*)m$/) {
+          my @p = length $1 ? split(/;/, $1) : (0);
+          while (@p) { my $c = shift @p; $c = 0 if $c eq "";
+            if ($c == 38 || $c == 48) { my $m = shift(@p) // 0;
+              if ($m == 5) { my $n = shift(@p) // 0; $grey = (($n >= 240 && $n <= 250) || $n == 8) ? 1 : 0 if $c == 38 }
+              elsif ($m == 2) { splice(@p, 0, 3); $grey = 0 if $c == 38 } }
+            elsif ($c == 0) { $dim = 0; $grey = 0 } elsif ($c == 2) { $dim = 1 } elsif ($c == 22) { $dim = 0 }
+            elsif ($c == 90) { $grey = 1 } elsif ($c == 39 || ($c >= 30 && $c <= 37) || ($c >= 91 && $c <= 97)) { $grey = 0 } }
+        } else { $keep .= $tok unless $dim || $grey }
+      }
+      $keep =~ s/\x{a0}/ /g; $keep =~ s/^\s*\x{276f}//; $keep =~ s/^\s+|\s+$//g;
+      push @out, $keep if length $keep;
+    }
+    print join(" ", @out); exit 0;' <<<"$scr"; }
+draft_gate() {  # B185:<pid> → 置 DRAFT(empty | typed | unknown:<原因>)与 DRAFT_TEXT;只读
+  local dp; DRAFT_TEXT=""
+  if ! dp=$(pane_of "$1"); then DRAFT="unknown:线不在 tmux 窗格"; return; fi
+  if ! DRAFT_TEXT=$(input_state_draft "$dp"); then DRAFT_TEXT=""; DRAFT="unknown:窗格 $dp 的画面里没读到输入框"; return; fi
+  [[ -z $DRAFT_TEXT ]] && DRAFT=empty || DRAFT=typed; }
+draft_die() {  # 有草稿 ⇒ 退出 9(调用处保证此前磁盘零改动)
+  echo "dispatch: 线 $ROLE(pid $PID)输入框里有未发的草稿 ⇒ 不派,磁盘零改动(单没装、旧单没归档、流水没记)。草稿前 200 字:" >&2
+  echo "  ❯ ${DRAFT_TEXT:0:200}" >&2
+  echo "  下一步:换一条线,或问用户这段草稿还要不要(没有越过开关;⛔ 别替用户清输入框)。" >&2; exit 9; }
+input_text() {  # <pane> → 输入框全文(❯ 行起到下一条 ─ 横线止,折行拼接,去掉全部空白);回车前核对用
+  tmux capture-pane -p -t "$1" 2>/dev/null | awk '/^❯/{buf=""; on=1} on && /^─/{on=0; last=buf} on{sub(/^❯/,""); buf=buf $0} END{print (on?buf:last)}' | sed 's/\xc2\xa0//g' | tr -d '[:space:]'; }   # ❯ 后是 NBSP,tr 删不掉
+type_checked() {  # <pane> <文字>:打字 → 核对输入框正好是这段 → 才回车;对不上(有人同时在打)⇒ 不回车,返回 1
+  tmux send-keys -t "$1" -l "$(cs_tmux_arg "$2")"; sleep 1
+  [[ $(input_text "$1") == "$(tr -d '[:space:]' <<<"$2")" ]] || return 1
+  tmux send-keys -t "$1" Enter; }
+role_state() { "$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" 2>/dev/null | jq -r '.state // "?"'; }
+# v4.17 B29:开出 / 唤醒的线降优先级。tmux 线在起线那一刻就进自己的 scope(见 6. 的 CPU_PRE),这里只读回 + 补 renice;
+# bg / 唤醒线在 daemon 的 cgroup 里(几条线共用)⇒ 不碰 cgroup,只把该进程每个线程 renice(nice 按线程算,已有线程不随主线程变)。
+# ⛔ 别事后 `systemctl set-property` 窗格的 tmux-spawn-*.scope:tmux 移 scope 与 bash fork 有竞态,claude 常留在 tmux 服务器
+#    所在的 cgroup —— 测试服务器是从本线窗格起的,那就是本线自己的 scope(10-18 实测误设过一次,已撤回)。
+CPU_W=${DISPATCH_CPU_WEIGHT:-20}; CPU_N=${DISPATCH_NICE:-10}
+# v4.18 B50:员工线模型钉死。两个都要传 —— 只给 --model 时 effort 取 settings 里该模型存的值(modelSettings,会被任一会话的 /effort 回车改写)。
+# 写完整 ID 不写别名(出新版时别名会漂)。实测 --model / --effort 盖过所有 settings 文件(notes/staff-model-inheritance_2026-10-18.md §1)。
+STAFF_MODEL=${DISPATCH_MODEL:-claude-opus-5-6}; STAFF_EFFORT=${DISPATCH_EFFORT:-medium}
+# v4.111:旧默认(空格分隔)。换默认前写的单常把当时的默认写成完整 ID(「claude-opus-5-5 medium」「Opus 5.5」);不认它 ⇒ 睡着的线唤醒 / 新开都退出 7。
+# 工单写旧默认 ⇒ 按现默认开线 + warn;真要旧模型 ⇒ 用户手动开(同 B50 非默认)。看板 csb/actions.py 按上一行的正则读默认模型,上一行格式别改。
+STAFF_MODEL_PREV=${DISPATCH_MODEL_PREV:-claude-opus-5-5}
+[[ $STAFF_EFFORT =~ ^(low|medium|high|xhigh|max)$ ]] || die "DISPATCH_EFFORT=$STAFF_EFFORT 不是 low / medium / high / xhigh / max"
+live_model() {  # <pid 所属角色> → 线最近一个助手回合的 model/effort(transcript 现读);读不到 ⇒ ?/?
+  local sid f; sid=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" 2>/dev/null | jq -r '.session_id // empty')
+  f=$([[ -n $sid ]] && find ~/.claude/projects -maxdepth 2 -name "$sid.jsonl" 2>/dev/null | head -1)
+  [[ -n $f ]] && grep '"type":"assistant"' "$f" | tail -1 | jq -r '"\(.message.model // "?")/\(.effort // "?")"' 2>/dev/null || echo "?/?"; }
+cpu_pre() {  # tmux 线 claude 前面加的前缀:systemd-run 能起带 CPUWeight 的 user scope ⇒ 用它包;不能(无 user 管理器 / cs-jail)⇒ 只 nice
+  (( NONICE )) && return
+  if systemd-run --user --scope -q -p CPUWeight="$CPU_W" true >/dev/null 2>&1; then
+    printf 'systemd-run --user --scope -q -p CPUWeight=%q --unit=%q nice -n %q ' "$CPU_W" "cs-staff-$(systemd-escape -- "$TNAME" 2>/dev/null || echo x)-$$" "$CPU_N"
+  else printf 'nice -n %q ' "$CPU_N"; fi; }
+deprio() {  # <pid> → 打印 cpu= 读数
+  local pid=$1 cg out=() t ni n=0
+  if [[ $PLAT == Darwin ]]; then   # B173 第 1 期 b:macOS 没有 cgroup / 线程级 nice ⇒ 只核(必要时补)进程 nice
+    ni=$(ps -o ni= -p "$pid" 2>/dev/null | tr -d ' '); [[ -n $ni ]] || { echo "失败:读不到 pid $pid"; return; }
+    (( ni >= CPU_N )) || renice "$CPU_N" -p "$pid" >/dev/null 2>&1 || true
+    echo "nice=$(ps -o ni= -p "$pid" | tr -d ' ')(macOS 无 CPUWeight)"; return; fi
+  cg=$(cut -d: -f3- "/proc/$pid/cgroup" 2>/dev/null) || { echo "失败:读不到 /proc/$pid"; return; }
+  if [[ $cg == */cs-staff-*.scope ]]; then out+=("CPUWeight=$(cat "/sys/fs/cgroup$cg/cpu.weight" 2>/dev/null)@${cg##*/}"); else out+=("cgroup ${cg##*/} 不碰"); fi
+  while read -r t ni; do (( ni >= CPU_N )) || { renice --priority "$CPU_N" -p "$t" >/dev/null 2>&1 && n=$((n+1)); }; done < <(ps -L -o tid=,ni= -p "$pid" 2>/dev/null)
+  out+=("nice=$(ps -o ni= -p "$pid" | tr -d ' ')$( ((n)) && echo "(renice $n 线程)" || true)")
+  local IFS=,; echo "${out[*]}"; }
+
+# ---- 1. 定位:自检(沿 sessions-here,失败退出 5)· 信标目录 · 角色目录 ----
+# v4.8(B16):退出 5 自己打印下一步,模板 dispatch_gate 不再逐条解释退出码
+fail() { local rc=$1; (( rc != 5 )) || echo "dispatch: 工具自检失败(退出 5)⇒ 别修工具,按正本 PROTOCOL.md §2.4 手动五步派工,事后报 fix 线" >&2; exit "$rc"; }
+sc=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --selfcheck) || fail $?
+B=${sc#*beacons=}; B=${B%% *}; [[ -d $B ]] || die "信标目录解析失败:$sc"
+# B214(2026-11-20):line-close 第 8 步会删掉空工位;信标目录还在、相对式、根下同名目录不在 ⇒ 这是被删空的旧线,建回来再继续。
+#   只认有 <信标>/<角色>/ 的旧角色(新线照旧「本工具不建」);--check 也建(后面的预检要用这个目录),退出时 rmdir 撤回 ⇒ 磁盘零改动。
+_r=${sc#*root=}; _r=${_r%% *}
+if [[ $sc == *" mode=relative "* && -n $ROLE && $ROLE != */* && $ROLE != controller && $ROLE != _* && $ROLE != archive && $ROLE != bin && $ROLE != story \
+      && -d $B/$ROLE && -d $_r && ! -e $_r/$ROLE && ! -L $_r/$ROLE ]]; then
+  mkdir "$_r/$ROLE" || die "工位 $_r/$ROLE 不在(关线时删空了),重建失败"
+  if (( CHECK )); then REBUILT=$_r/$ROLE; trap 'rm -f "${STDIN_ORDER:-}"; rmdir "$REBUILT" 2>/dev/null' EXIT
+    echo "dispatch: 工位 ${_r/#$HOME/\~}/$ROLE/ 不在(关线时删空了)⇒ 真跑会重建(--check 不留)"
+  else echo "dispatch: 工位已重建 ${_r/#$HOME/\~}/$ROLE/(关线时删空了;信标 ${B/#$HOME/\~}/$ROLE/ 一直在)"; fi
+fi
+DIR=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --dir "$ROLE") || fail $?
+# B218 续(2026-11-20):lines 布局的区同理 —— 表里登记在 <根>/lines/<角色>、信标目录还在、工位不在(关线删空了,lines/ 可能也一起删了)⇒ 建回来。--check 退出时撤回。
+_ld=$_r/$(cs_lines_name "$B/roles.tsv")   # B222:容器目录(老区 lines、新区 _lines);表按 --beacons 取
+if [[ $sc == *" mode=table "* && -n $ROLE && $DIR == "$_ld/$ROLE" && -d $B/$ROLE && ! -e $DIR && ! -L $DIR ]]; then
+  REBUILT_L=; [[ -e $_ld || -L $_ld ]] || REBUILT_L=$_ld
+  mkdir -p "$DIR" || die "工位 $DIR 不在(关线时删空了),重建失败"
+  if (( CHECK )); then REBUILT=$DIR; trap 'rm -f "${STDIN_ORDER:-}"; rmdir "$REBUILT" 2>/dev/null; [[ -z $REBUILT_L ]] || rmdir "$REBUILT_L" 2>/dev/null' EXIT
+    echo "dispatch: 工位 ${DIR/#$HOME/\~}/ 不在(关线时删空了)⇒ 真跑会重建(--check 不留)"
+  else echo "dispatch: 工位已重建 ${DIR/#$HOME/\~}/(关线时删空了;信标 ${B/#$HOME/\~}/$ROLE/ 一直在)"; fi
+fi
+[[ -d $DIR ]] || die "角色目录不存在:$DIR(先建工作目录;本工具不建)"
+# v4.27 PROTOCOL §1(v5):壳根下的代码仓 / issues/ 不是角色 ⇒ 拒当员工线。新线(目录在、信标子目录未建)照旧放行,只拦:名字带 / · issues · 未登记且是完整 git 仓(.git 为目录;worktree 的 .git 是文件,不拦)
+if [[ $ROLE == */* || $ROLE == issues || ( ! -d $B/$ROLE && -d $DIR/.git ) ]]; then
+  CODE=13 die "非角色目录:$DIR(代码仓 / issues / 其子目录不是线;PROTOCOL §1)⇒ 停,换一个角色目录"; fi
+RB=$B/$ROLE; ASSIGN=$RB/assignment.md
+# B253(2026-12-07,v4.85):按角色加锁。写集不相交的多条线可以同时跑 dispatch(实测并行 45.8 s vs 串行约 98 s,工单 / 归档 / 流水 / 改名都不撞),
+# 唯一会撞的是两个 dispatch 同时派**同一个角色**(同时 mv / cp 同一份 assignment.md)⇒ 第二个退出 3,磁盘零改动。
+# 锁 = mkdir 原子目录 <信标>/.dispatch-<角色>.lock(里面记 pid;持锁进程已死 ⇒ 接管)。--check / --draft-probe 只读,不取锁。DISPATCH_LOCK=0 关(逃生口)。
+LOCK=""
+if (( !CHECK && !PROBE )) && [[ ${DISPATCH_LOCK:-1} == 1 ]]; then
+  _lk=$B/.dispatch-$ROLE.lock
+  if ! mkdir "$_lk" 2>/dev/null; then
+    _op=$(cat "$_lk/pid" 2>/dev/null || true)
+    if [[ -n $_op ]] && kill -0 "$_op" 2>/dev/null; then CODE=3 die "角色 '$ROLE' 正在被另一个 dispatch(pid $_op)派工 ⇒ 同一条线不并发派;等它结束再派。不同的线可以并行(B253)"; fi
+    rm -rf "$_lk"; mkdir "$_lk" 2>/dev/null || CODE=3 die "角色 '$ROLE' 的派工锁 $_lk 刚被别的 dispatch 抢到 ⇒ 等它结束再派(B253)"
+  fi
+  echo $$ > "$_lk/pid"; LOCK=$_lk
+  trap 'rm -f "${STDIN_ORDER:-}"; rm -rf "${LOCK:-/nonexistent-dispatch-lock}"' EXIT
+fi
+# v4.13 B34:tmux 会话名 = 工单 name(tmux 名全机一个命名空间,按角色名 line1 / fix… 会跨工作区撞车);没写 name 的旧单兜底用角色名。
+# tmux 会把会话名里的 . : 换成 _ ⇒ 先换好,查撞名与开线用同一个名字。已开线的窗格一律按 pid 找(pane_of),不按 tmux 名。
+# v4.112 B320:没有工单 ⇒ 在这里就说原因退出(以前下一行在 set -e 下静默退 1);不能放到 §3 才拦 —— 中间的开线前置会清同名残留壳、写流水。--draft-probe 只看输入框,不需要工单。
+(( PROBE )) || [[ -f ${FROM:-$ASSIGN} ]] || die "没有工单可派:${FROM:-$ASSIGN} 不存在(给 --from)"
+TNAME=$( [[ ! -f ${FROM:-$ASSIGN} ]] || name_of "${FROM:-$ASSIGN}" ); TNAME=${TNAME:-$ROLE}; TNAME=${TNAME//[.:]/_}
+
+# ---- 2. 判闸 / 前置 ----
+set +e; PID=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --pid "$ROLE" 2>/tmp/dispatch.$$.err); rc=$?; set -e
+err=$(cat /tmp/dispatch.$$.err; rm -f /tmp/dispatch.$$.err)
+case $rc in 0|2) ;; 3) echo "$err" >&2; CODE=3 die "角色 '$ROLE' 两个活会话 ⇒ 停,不操作,报用户" ;; 5) echo "$err" >&2; fail 5 ;; *) echo "$err" >&2; exit $rc ;; esac
+VERDICT=""; READING="-"; WOKE="-"; SHELL_NOTE="-"; DRAFT="-"; DRAFT_TEXT=""
+if (( PROBE )); then   # B185:auto-pick 挑线用;只读
+  [[ $rc -eq 0 ]] || { echo "draft=no-line role=$ROLE(无活会话)"; exit 0; }
+  draft_gate "$PID"
+  case $DRAFT in typed) echo "draft=typed role=$ROLE pid=$PID text=${DRAFT_TEXT:0:200}"; exit 9 ;; *) echo "draft=$DRAFT role=$ROLE pid=$PID"; exit 0 ;; esac
+fi
+
+# ---- 2-asleep(v4.90 B264):线睡着(有 line-sleep 的书签)⇒ 自动按 --tmux 开线(类 T),不用人手敲 --tmux ----
+ASLEEP_BM=$B/$ROLE/asleep.json
+if (( !SPAWNS )) && [[ $rc -eq 2 && -f $ASLEEP_BM && -z $SAME_ARC ]]; then
+  [[ -x $ME/line-hold && -x $ME/origin-of ]] || die "线 $ROLE 睡着(书签 ${ASLEEP_BM/#$HOME/\~}),要自动开线,但 $ME 缺 line-hold / origin-of ⇒ 没开线、磁盘没动。补链:~/.claude/skills/controller-staff/reference/bin/upgrade <实例>"
+  TM=1; SPAWNS=1; ASLEEP_NOTE="线睡着(书签 $(jq -r '"\(.slept_at // "?") · \(.by // "?")"' "$ASLEEP_BM" 2>/dev/null)),自动开线"
+  echo "dispatch: 线 $ROLE 睡着(书签 ${ASLEEP_BM/#$HOME/\~})⇒ $( ((CHECK)) && echo '真跑会' )自动按 --tmux 开线再投" >&2
+fi
+
+# ---- 2a. 唤醒(2026-09-25 v3.8):类 A 无活 ⇒ 看这条线是不是被 daemon 回收的 bg 会话,是就按原 id 唤醒 ----
+# 背景:daemon 把闲置 ≥8 h 的 bg 会话回收(daemon.log `bg retire <id>: settled|idle-prompt`),机器休眠一夜醒来会批量回收。
+# `claude attach <short>` 能按原 id + 全部历史唤醒(实测 2.1.282);`claude --bg --resume` 不行(开新 id 空副本)。
+# attach 要 TTY ⇒ 借一个 detached tmux 跑,线进花名册后关掉 tmux(只断开查看端,worker 留在 daemon 里)。
+# 候选 = 该目录最新的一条 bg 会话(按 transcript mtime);daemon.log 无它的 `bg retire` 行(= 有人 claude stop 的,agents 里同样显示 done)/ 无 transcript ⇒ 不唤醒。
+# 唤醒前先按类 A 同一把尺子判脏:脏且无 --same-arc ⇒ 不唤醒(员工是临时的,开新线 --bg 读信标即可)。WAKE=0 关掉本段。
+retired_for() {  # <dir> → "short sid state transcript name";没有候选 ⇒ 空
+  # 2026-10-02 v4.2:bg 作业里 /clear 过 ⇒ 对话续在新 sid 的 transcript,agents 只记作业起头的 sid。
+  # 按 agentName(= --name,每次派工唯一)取该目录下 mtime 最新的那份,读数与判脏才看对文件(appsim line4 实测:新旧两份会话号不同)。
+  local slug; slug=${1//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}   # B270:与 _platform.sh cs_transcript_of 同规则
+  claude agents --json --all 2>/dev/null | jq -r --arg d "$1" \
+    '.[] | select(.kind=="background" and .cwd==$d and .pid==null) | "\(.id // .sessionId[0:8]) \(.sessionId) \(.state) \(.name // "-")"' |
+  while read -r s sid st nm; do f=$(cs_transcript_of "$1" "$sid")
+    if [[ $nm != - ]]; then g=$(grep -lF "\"agentName\":\"$nm\"" "$HOME/.claude/projects/$slug/"*.jsonl 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1 || true)
+      [[ -n $g ]] && f=$g; fi
+    [[ -f $f ]] && echo "$(plat_stat_mtime "$f") $s $sid $st $f $nm" || echo "0 $s $sid $st no-transcript $nm"; done |
+  sort -rn | head -1 | cut -d' ' -f2-
+}
+# --bg 也查一遍(只报不唤醒):有被回收的旧线却开新线,用户在网页上找旧页会以为「断了没恢复」(2026-10-02 line4 事故)。
+RETIRED_NOTE=""
+if (( SPAWNS && rc == 2 )); then
+  read -r W_SHORT W_SID W_STATE W_F W_NAME <<<"$(retired_for "$DIR")" || true
+  if [[ -n ${W_SHORT:-} ]] && grep -q "bg retire $W_SHORT:" "${DAEMON_LOG:-$HOME/.claude/daemon.log}" 2>/dev/null; then
+    wa=0; [[ $W_F != no-transcript ]] && wa=$(grep -c '"type":"assistant"' "$W_F" || true)
+    RETIRED_NOTE="旧线 $W_SHORT($W_NAME,$(basename "$W_F" .jsonl | cut -c1-8),a$wa)已被 daemon 回收,本次开新线、不唤醒它;网页上旧页不会再回应"
+  fi
+fi
+if (( !SPAWNS && rc == 2 )) && [[ ${WAKE:-1} == 1 ]] && type -P tmux >/dev/null; then
+  read -r W_SHORT W_SID W_STATE W_F W_NAME <<<"$(retired_for "$DIR")" || true
+  retired=0; grep -q "bg retire ${W_SHORT:-none}:" "${DAEMON_LOG:-$HOME/.claude/daemon.log}" 2>/dev/null && retired=1
+  if [[ -n ${W_SHORT:-} && $W_F != no-transcript ]] && (( retired || ${WAKE_ALLOW_STOPPED:-0} )); then   # WAKE_ALLOW_STOPPED=1 只供测试
+    wa=$(grep -c '"type":"assistant"' "$W_F" || true)
+    if (( wa > ${GATE_MAX_TURNS:-30} )) && [[ -z $SAME_ARC ]]; then
+      CODE=4 die "角色 '$ROLE' 无活会话;最近一条 $W_SHORT 是被回收的 bg 线,但背着上一交付物(a$wa > ${GATE_MAX_TURNS:-30}),不唤醒。开新线:\`dispatch $ROLE --bg\`(信标带状态);确是同弧延续:加 --same-arc \"<理由>\" 唤醒原线"
+    fi
+    if (( CHECK )); then WOKE="would-wake:$W_SHORT"
+    else
+      ts="dispatch-wake-$W_SHORT"; TMUX_GUARD_ALLOW=1 tmux kill-session -t "=$ts" 2>/dev/null || true
+      env -u CLAUDECODE $(env | grep -oE '^CLAUDE[A-Z_0-9]*' | sed 's/^/-u /') \
+        tmux -S "$CS_TMUX_SOCK" new-session -d -s "$ts" -c "$(cs_tmux_fmt "$DIR")" "claude attach $W_SHORT; sleep 5"
+      for _ in $(seq 1 45); do
+        set +e; PID=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --pid "$ROLE" 2>/dev/null); rc=$?; set -e
+        (( rc == 0 )) && break; sleep 1; done
+      scr=$(tmux capture-pane -p -t "$ts" 2>/dev/null | grep -v '^[[:space:]]*$' | head -3 | tr '\n' ' ' || true)
+      TMUX_GUARD_ALLOW=1 tmux kill-session -t "=$ts" 2>/dev/null || true
+      (( rc == 0 )) || CODE=4 die "唤醒 $W_SHORT 45 s 内未进花名册(屏幕:${scr:-空})。改开新线:\`dispatch $ROLE --bg\`"
+      WOKE=$W_SHORT; WOKE_PID=1
+    fi
+  fi
+fi
+
+# trust(2026-10-02 v4.3,B3 遗债 ①):从没交互开过 claude 的目录,`claude --bg` 直接退 1「Workspace not trusted」,交互 claude 卡在 trust 对话框。
+# 信任记录在 ~/.claude.json 的 projects.<路径>.hasTrustDialogAccepted,祖先目录信任了子目录就跟着生效(B3 实测:sbx 信任 ⇒ sbx/sbx1 可开)。
+# 读不到 / 格式变了 ⇒ 只警告不拦(交给 claude 自己报)。TRUST_CHECK=0 关。
+trusted() {  # <dir> → 0 信任 · 1 未信任 · 2 判不了。B21(2026-12-07,v4.85)按 Claude 2.1.337 实测规则判(维护者内部笔记里的实测例):
+  # 目录在 git 仓里(含 worktree)⇒ 只认本目录、该仓顶层、主仓根三处之一有 hasTrustDialogAccepted:true,**不**继承仓根以上的信任;不在仓里 ⇒ 沿祖先往上找(老规则)。
+  # 未信任时 stdout 打印「要用户确认一次的目录」(主仓根;不在仓里就是本目录)。
+  local top="" common="" main=""
+  if command -v git >/dev/null; then
+    top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
+    common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    [[ -n $common ]] && main=$(dirname "$common")
+  fi
+  python3 - "$1" "${CLAUDE_JSON:-$HOME/.claude.json}" "$top" "$main" <<'PY' 2>/dev/null
+import json, os, sys
+d, f, top, main = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+try: P = json.load(open(f))["projects"]
+except Exception: sys.exit(2)
+def ok(x):
+    v = P.get(x); return isinstance(v, dict) and bool(v.get("hasTrustDialogAccepted"))
+cands = list(dict.fromkeys((d, os.path.realpath(d))))   # B173 第 1 期 f:claude 记的是真实路径,两种写法都查
+if top:   # 在 git 仓里:不往上继承
+    keys = cands + [k for x in (top, main) if x for k in (x, os.path.realpath(x))]
+    if any(ok(k) for k in keys): sys.exit(0)
+    print(main or top); sys.exit(1)
+for d0 in cands:
+    while True:
+        if ok(d0): sys.exit(0)
+        if d0 == "/": break
+        d0 = os.path.dirname(d0)
+print(cands[0]); sys.exit(1)
+PY
+}
+shell_only() {  # <tmux 会话名> → shell-only | "有 claude" | "有非 shell 进程:<comm>" | "判不清"
+  local pids; pids=$(tmux list-panes -s -t "=$1" -F '#{pane_pid}' 2>/dev/null) || { echo 判不清; return; }
+  [[ -n $pids ]] || { echo 判不清; return; }
+  plat_ps_tree 2>/dev/null | awk -v roots="$pids" '
+    BEGIN { n = split(roots, r, "\n"); for (i = 1; i <= n; i++) keep[r[i]] = 1 }
+    { pid[NR] = $1; pp[NR] = $2; cm[NR] = $3 }
+    END { ch = 1; while (ch) { ch = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in keep) && (pp[i] in keep)) { keep[pid[i]] = 1; ch = 1 } }
+          seen = 0; bad = ""; cl = 0
+          for (i = 1; i <= NR; i++) if (pid[i] in keep) { seen++; if (cm[i] ~ /claude/) cl = 1; else if (cm[i] !~ /^-?(bash|zsh|sh|dash|fish|line-hold)$/) bad = cm[i] }
+          if (!seen) print "判不清"; else if (cl) print "有 claude"; else if (bad != "") print "有非 shell 进程:" bad; else print "shell-only" }'
+}
+spawn_pre() {  # 类 T / 类 B 共用前置:无活 → (T)撞名 → trust;不过 ⇒ 磁盘零改动(trust 失败只记 log 一行)
+  local how=$1
+  [[ $rc -eq 2 ]] || { CODE=3 die "类 $CLASS 前置失败:目录 $DIR 已有活会话 pid $PID —— 问用户:派给它(去掉 --$how 走类 A)还是关掉重开?"; }
+  [[ $how != tmux ]] || type -P tmux >/dev/null || die "--tmux 需要 tmux(没装);临时可用 --bg"
+  if [[ $how == tmux ]] && tmux has-session -t "=$TNAME" 2>/dev/null; then
+    # 2026-10-02 v4.4(用户裁:残留壳自清,同 09-11 空壳自清):claude 退出后 `exec bash` 留下的壳占着名字。
+    # 判据(全部成立才清):该 tmux 会话所有 pane 的进程树里只有 shell(bash/zsh/sh/dash/fish)⇒ 必无 claude、也没有别的作业在跑。
+    # 有 claude、有任何非 shell 进程(别人的作业)、或判不清 ⇒ 照旧退出 3。--check 只报 would-clean。
+    local where verdict; where=$(tmux display-message -p -t "=$TNAME:" '#{pane_current_path} · #{pane_current_command}' 2>/dev/null || true)
+    verdict=$(shell_only "$TNAME")
+    if [[ $verdict == shell-only ]]; then
+      if (( CHECK )); then SHELL_NOTE="would-clean:$TNAME"
+      else
+        TMUX_GUARD_ALLOW=1 tmux kill-session -t "=$TNAME" 2>/dev/null || CODE=3 die "残留壳 '$TNAME' 清不掉(tmux kill-session 失败)⇒ 停,报用户"
+        L=$B/log-$(date +%F).md; [[ -f $L ]] || printf '# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n' "$(date +%F)" > "$L"
+        printf -- '- %s · 清残留壳 %s(%s;pane 里只有 shell)\n' "$(date +%H:%M)" "$TNAME" "$where" >> "$L"
+        SHELL_NOTE="cleaned:$TNAME"
+      fi
+    else
+      CODE=3 die "类 T 前置失败:tmux 会话名 '$TNAME' 已存在($where;$verdict)= 撞名 ⇒ 停,报用户;不改名、不顶替、不清。tmux 名 = 工单 name,全机唯一 ⇒ 多半是别处同名任务,换个 name 重写单"
+    fi
+  fi
+  if [[ ${TRUST_CHECK:-1} == 1 ]]; then
+    local t=0 tdir; tdir=$(trusted "$DIR") || t=$?
+    if (( t == 1 )); then
+      (( CHECK )) || { L=$B/log-$(date +%F).md; [[ -f $L ]] || printf '# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n' "$(date +%F)" > "$L"
+        printf -- '- %s · 派工未开线(目录未 trust) · %s · %s\n' "$(date +%H:%M)" "$ROLE" "$DIR" >> "$L"; }
+      _td=${tdir:-$DIR}; notify_user trust-pre "$TNAME 没开线:目录未被 claude 信任 ⇒ 要你在自己终端 cd ${_td/#$HOME/\~},选 Yes trust 后 /exit"
+      CODE=4 die "目录 $DIR 未被 claude 信任,开线会卡在「trust this folder」对话框 ⇒ 没开线、单没装。$([[ ${tdir:-$DIR} != "$DIR" ]] && echo "它在 git 仓 ${tdir} 里:Claude 不继承仓根以上目录的信任,只认本目录或主仓根(B21)。")请用户确认一次(每个仓只要一次,之后该仓所有 worktree 都生效):在自己的终端 \`cd $(printf %q "${tdir:-$DIR}") && claude\`,选「Yes, trust this folder…」后 /exit;然后重跑本命令。⛔ 工具不替用户写信任"
+    elif (( t == 2 )); then echo "dispatch: warn 读不到 ~/.claude.json 的 trust 记录,跳过 trust 预检" >&2; fi
+  fi
+}
+if (( TM )); then
+  CLASS=T; spawn_pre tmux
+elif (( BG )); then
+  CLASS=B; spawn_pre bg
+else
+  CLASS=A
+  if [[ $WOKE == would-wake:* ]]; then   # --check:会唤醒,读数取候选 transcript(同一格式,判闸同一把尺子)
+    READING="cand-$W_SHORT/u$(grep -c '"type":"user"' "$W_F" || true)/a$(grep -c '"type":"assistant"' "$W_F" || true)/"
+  else
+    [[ $rc -eq 0 ]] || { CODE=4 die "类 A 需要该角色已有一个活会话(现在没有,也没有可唤醒的回收线);要总控自己开线就加 --bg"; }
+    if (( UC )); then   # v4.11 B32:已在跑的线 ⇒ 必须在 tmux 窗格里、闲、输入框空;否则磁盘零改动退出
+      kd=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" 2>/dev/null | jq -r '.kind // "?"')
+      [[ $kd == interactive ]] || CODE=4 die "--ultracode:线 $ROLE 是 $kd 会话(不是窗格里的交互线)⇒ 没法打开关;请用户在网页该线页面切 Ultracode;单没装"
+      UC_PANE=$(pane_of "$PID") || CODE=4 die "--ultracode:线 $ROLE(pid $PID)不在 tmux 窗格里 ⇒ 没法打开关;请用户在该线自己的输入框打 \`/effort ultracode on\`,或网页该线页面切 Ultracode;单没装"
+      st=$(role_state); [[ $st == idle ]] || CODE=3 die "--ultracode:线 $ROLE 正忙(state=$st)⇒ 不往忙线里打字;等它闲下来重跑,或报用户;单没装"
+      is=$(input_state "$UC_PANE"); [[ $is == empty ]] || CODE=3 die "--ultracode:线 $ROLE 输入框不空($is)⇒ 可能有人正在打字,不混键;报用户;单没装"
+    fi
+    draft_gate "$PID"   # B185:有草稿 ⇒ 这里就停(验单 / 归档 / 装单 / 流水都在后面);判不出来 ⇒ 放行 + warn
+    case $DRAFT in typed) draft_die ;; unknown:*) echo "dispatch: warn 没看成线 $ROLE 的输入框(${DRAFT#unknown:})⇒ 照旧放行;用户若在那条线留了草稿,这一单会排在它前面" >&2 ;; esac
+    RJSON=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE"); READING=$(jq -r .transcript <<<"$RJSON")   # B239:整份留着给用户直聊闸取 cwd / session_id(省第二次 sessions-here ≈0.9 s)
+  fi
+  if [[ $READING == no-transcript ]]; then VERDICT=clean
+  else a=$(sed -n 's/.*\/a\([0-9]*\)\/.*/\1/p' <<<"$READING"); a=${a:-0}
+    (( a <= ${GATE_MAX_TURNS:-30} )) && VERDICT=clean || VERDICT=dirty; fi
+  if [[ $VERDICT == dirty && -n $SAME_ARC ]]; then VERDICT="dirty(同弧豁免)"; fi
+  # B239(2026-12-11 v4.106):用户直聊闸。上次清线(本 transcript 最后一条 /clear)之后,用户亲手在这条线打过字 ⇒ 不派(11-25 误派正陪用户做事的 fix1)。
+  # 只取来源标记与时间,不读内容:origin.kind / turnOrigin = human ⇒ 用户;peer / task-notification / system / sdk ⇒ 机器;命令行(<command-name>,含 dispatch 自己发的
+  # /rename)、压缩摘要、isMeta、工具结果 ⇒ 不算;排队打字(queue-operation enqueue 带内容、不是跨会话 / 任务通知)⇒ 用户。都没有标记 ⇒ 判不出 ⇒ 也拒(宁拒不放)。
+  # --same-arc 豁免(同弧里用户答线的问题是常事),写进流水;USER_CHAT_GATE=0 关(逃生口)。退出 10,磁盘零改动(验单 / 装单都在后面)。
+  UCHAT=-
+  if [[ ${USER_CHAT_GATE:-1} != 0 && $READING != no-transcript ]]; then
+    if [[ $WOKE == would-wake:* ]]; then UC_TR=$W_F
+    else UC_TR=$(jq -r '"\(.cwd)\t\(.session_id)"' <<<"${RJSON:-}" 2>/dev/null) || UC_TR=
+      UC_TR=$(cs_transcript_of "${UC_TR%%$'\t'*}" "${UC_TR#*$'\t'}"); fi
+    [[ -f $UC_TR ]] && UCHAT=$(jq -nr '
+      def cls: if .type == "queue-operation" then
+          (if .operation == "enqueue" and (.content|type) == "string"
+                and (.content|test("^\\s*(<cross-session-message|Another Claude session|<task-notification)")|not) then ["queued", .timestamp] else null end)
+        elif .type != "user" or .isCompactSummary == true then null
+        else (.message.content) as $c | (if (.origin|type) == "object" then .origin.kind else null end // .turnOrigin // null) as $k
+          | if ($c|type) == "array" and ([$c[]?|.type] | all(. == "tool_result")) then null
+            elif ($c|type) == "string" and ($c|test("^\\s*<(command-name|local-command)")) then null
+            elif $k == "human" then ["human", .timestamp]
+            elif $k != null or .isMeta == true then null
+            else ["unknown", .timestamp] end end;
+      reduce (inputs | fromjson? | select(type == "object")) as $r (null;
+        if $r.type == "user" and ($r.message.content|type) == "string" and ($r.message.content|test("^\\s*<command-name>/clear</command-name>")) then null
+        else ($r|cls) as $x | if $x == null then . elif . == null or (.[0] == "unknown" and $x[0] != "unknown") then $x
+          elif $x[0] != "unknown" then $x else . end end)
+      | if . == null then "-" else "\(.[0]) \(.[1])" end' -R "$UC_TR" 2>/dev/null) || UCHAT="unknown 读不了 transcript"
+  fi
+  if [[ $UCHAT != - ]]; then
+    _uk=${UCHAT%% *}; _ut=${UCHAT#* }; _ul=$(date -d "$_ut" '+%m-%d %H:%M' 2>/dev/null || echo "$_ut")
+    case $_uk in human) _um="用户 $_ul 亲手在这条线打过字(上次清线之后)" ;; queued) _um="用户 $_ul 在这条线排队打过字(上次清线之后)" ;;
+      *) _um="上次清线之后有一条判不出来源的用户消息(${_ul};没有 origin / turnOrigin 标记,分不清是用户亲打还是跨会话)" ;; esac
+    if [[ -n $SAME_ARC ]]; then UCHAT="$_uk $_ul(同弧豁免)"; echo "dispatch: warn $_um ⇒ --same-arc 豁免,照派;流水记一笔" >&2
+    else CODE=10 die "用户直聊闸(B239):线 $ROLE —— $_um ⇒ 不派,磁盘零改动。用户可能正在这条线上做事:换一条空线派;或问用户这条线是否用完了,用完再 line-clear 后派(同一弧的续单才用 --same-arc)"; fi
+  fi
+fi
+
+# ---- 3. 验单 ----
+REQ=(state title 主要矛盾 目的 交付物 完成判据 禁区 档位 智力档位 硬预算 回报路由 不同意之处)  # v4.49 B127:不同意之处只查存在,值可为固定句
+validate() {  # <file> → 打印缺项/空项,返回 1 有问题
+  local f=$1 k bad=0 v
+  for k in "${REQ[@]}"; do
+    v=$(kv "$f" "$k") || { echo "  缺项:$k"; [[ $k == 不同意之处 ]] && echo "    样例:- **不同意之处**: 回报必写。(执行者回报必写不同意 / 不确定之处;总控对用户指示有保留也写这里;B127 v4.49)"; bad=1; continue; }
+    if [[ $k =~ ^(档位|智力档位|硬预算|title|主要矛盾)$ ]]; then
+      v=$(sed -E 's/^"//; s/"?[[:space:]]*,?[[:space:]]*$//; s/^\[\]$//' <<<"$v")
+      [[ -n ${v//[[:space:]]/} ]] || { echo "  空项:$k(必须写值;不写档位 ⇒ 执行者默认最重档)"; bad=1; }; fi
+  done; return $bad
+}
+SRC=${FROM:-$ASSIGN}
+[[ -f $SRC ]] || die "没有工单可派:$SRC 不存在(给 --from)"
+if ! v=$(validate "$SRC"); then echo "dispatch: 工单 $SRC 不合格:" >&2; echo "$v" >&2; echo "  格式样例(四种都认):- **档位**: 一次过档 · - 档位: 一次过档 · ## 档位(值写下一行)· JSON \"档位\": \"…\"" >&2; exit 4; fi
+# B177(11-16):工单里有「像放行行」的 frozen-ok 行,但冻结闸 guard-claim 认不出(加粗 / 全角冒号 / 条目不在冻结清单)⇒ 不派。
+# 闸只认 `^\s*[-*]?\s*`?frozen-ok:\s*<条目…>`;认不出 = 机器眼里没放行,线要么被拦、要么以为放行了走旁路(11-14 实例)。句子中间提到 frozen-ok 的不算。
+frozen_ok_lint() {  # <工单> → 打印闸不认的行 / 条目,返回 1 有问题
+  local f=$1 d fz ents="" bad=0 n line body tok toks
+  d=$(cd "$(dirname "$_me")" && pwd -P); fz=$d/../frozen.txt
+  if [[ ! -f $fz && $d == */releases/* ]]; then fz=${d%%/releases/*}/reference/frozen.txt; fi
+  if [[ -f $fz ]]; then ents=$(sed -E 's/[[:space:]]+#.*$//; /^[[:space:]]*(#|$)/d; s/^[[:space:]]+//; s/[[:space:]]+$//' "$fz"); fi
+  while IFS= read -r line; do
+    n=${line%%:*}; line=${line#*:}
+    if ! grep -qE '^[[:space:]]*[-*]?[[:space:]]*`?frozen-ok:' <<<"$line"; then
+      echo "  第 $n 行格式闸不认:$line"; bad=1; continue; fi
+    body=$(sed -E 's/^[[:space:]]*[-*]?[[:space:]]*`?frozen-ok:[[:space:]]*//' <<<"$line")
+    toks=$(tr ' \t' '\n\n' <<<"$body" | sed -E 's/^(·|[`,;])+//; s/(·|[`,;])+$//; /^$/d')
+    [[ -n $toks ]] || { echo "  第 $n 行放行行是空的(冒号后没有条目)"; bad=1; continue; }
+    [[ -n $ents ]] || continue
+    while IFS= read -r tok; do
+      case $tok in '*'|--freeze|releases|reference/frozen.sha256|reference/frozen.txt) continue ;; esac
+      grep -qxF -- "$tok" <<<"$ents" && continue
+      sed -E 's/@[^@]*$//' <<<"$ents" | grep -qxF -- "$tok" && continue
+      echo "  第 $n 行条目不在冻结清单(闸对不上,等于没放行):$tok"; bad=1
+    done <<<"$toks"
+  done < <(grep -nE '^[[:space:]]*([-*+][[:space:]]+)?[*_`~[:space:]]*frozen-ok[*_`[:space:]]*(:|：)' "$f" || true)
+  return $bad
+}
+if ! v=$(frozen_ok_lint "$SRC"); then echo "dispatch: 工单 $SRC 的 frozen-ok 行冻结闸不认:" >&2; echo "$v" >&2; echo "  正确写法(独占一行,不加粗,半角冒号,条目用空格分开,条目照抄 reference/frozen.txt):- frozen-ok: reference/bin/beacon-size reference/frozen.sha256" >&2; exit 4; fi
+if ! grep -qE '(^|·)[[:space:]]*验(:|：)' "$SRC"; then echo "dispatch: warn 完成判据没有一条「验:<命令>」⇒ 交付只能人审(N4;模板「完成判据」格,bin/verify-delivery 跑)" >&2
+elif [[ -x $ME/verify-delivery ]]; then
+  # v4.88:verify-delivery 已认 dispatch kv() 口径的三种写法,本提示只剩「验:」后不是反引号只读命令这一种会触发。
+  # v4.86(#1 之一):写了「验:」但 verify-delivery 一条都认不出(head 区 11-20 起 92 张单只认得 9 张)⇒ 交付时机械验收 = 0 条,给改写样例。
+  # 只提示不拦;判据 = `verify-delivery --dry` 退出 2(没有「完成判据」格 / 一条「验:」命令都没有)。verify-delivery 是冻结件,本处只读调用。
+  set +e; timeout 20 "$ME/verify-delivery" --dry "$SRC" >/dev/null 2>&1; vd=$?; set -e
+  if (( vd == 2 )); then cat >&2 <<'VDEOF'
+dispatch: 工单写了「验:」,但 verify-delivery 一条也认不出 ⇒ 交付时机械验收会是 0 条。照这个样子改「完成判据」格(单照派,不拦):
+  - **完成判据**:
+    - C1 <判据一句> · 验:`<只读命令,在工作区根跑,退出 0 = 过>`
+    - C2 <判据一句> · 人审
+  要点:「完成判据」写成「- **完成判据**」/「- 完成判据:」/ `## 完成判据` / 行首「完成判据:」都认(v4.88);每条判据一个子项;「验:」在行首或「·」之后,紧跟反引号包住的只读命令(占位符 <…>、写操作、跑脚本不认,列人审)。
+  自查:~/.claude/skills/controller-staff/reference/bin/verify-delivery --dry <工单>(列出 N 条「验」即对)
+VDEOF
+  fi
+fi
+sz=$(plat_stat_size "$SRC"); (( sz > ${LIM_ASSIGN:-6144} )) && echo "dispatch: warn 工单 $sz B > ${LIM_ASSIGN:-6144} B(目标 2–3 KB;事实 ≤3 条,多了进卷宗)" >&2
+title_of() { kv "$1" title 2>/dev/null | sed -E 's/^"//; s/"?[[:space:]]*,?[[:space:]]*$//' || true; }
+# v4.87(#1 之 1a,用户 12-07 裁「按建议裁定」):装新单时旧单 state 不是终态 ⇒ 照派(不拦),归档件开头机械标一行 superseded(未核),stderr + 流水各一句。
+# 为什么不拒收:12-07 只读盘点 14 区,各区最近 30 张归档里 17.0%(31/182)不是终态、现行单 45%,拒收会拦下约 1/6 的正常派工(门槛 5%)。
+# 终态 = 首个英文词在下表,或以 ✅ / 已完成 / 已交付 / 完成 / 交付 开头(盘点里出现过的写法);其余(queued / assigned / active / dispatched / 空 …)= 未核。
+ORDER_TERMINAL=' delivered done closed paused frozen cancelled canceled retired cleared dropped archived accepted superseded standby idle hold abandoned complete completed '
+order_state() { kv "$1" state 2>/dev/null | head -1 | sed -E 's/^[[:space:]"`*]+//; s/[",[:space:]]+$//' || true; }
+state_terminal() {  # <state 原值> → 0 = 终态
+  local s=$1 w
+  [[ $s == ✅* || $s == 已完成* || $s == 已交付* || $s == 完成* || $s == 交付* ]] && return 0
+  w=$(sed -nE 's/^([A-Za-z_-]+).*/\1/p' <<<"$s" | tr 'A-Z' 'a-z')
+  [[ -n $w && $ORDER_TERMINAL == *" $w "* ]]; }
+mark_superseded() {  # <归档件> <旧 state>:md ⇒ 首行插一行;JSON ⇒ 首个 { 后插 "superseded" 键,插完 parse 不过就不动。只追加信息,state 原值不改
+  local f=$1 line tmp; line="未核 · $(date '+%F %H:%M') 被新单「${TITLE:0:40}」顶替 · 归档时 state=${2:-空}(dispatch v4.87)"
+  tmp=$f.superseded.$$
+  if [[ $(sed -n '/[^[:space:]]/{p;q;}' "$f") =~ ^[[:space:]]*\{ ]]; then
+    python3 -Ic 'import json,sys; p,v=sys.argv[1],sys.argv[2]; t=open(p,encoding="utf-8").read(); i=t.index("{")+1; n=t[:i]+"\n  \"superseded\": "+json.dumps(v,ensure_ascii=False)+","+t[i:]; json.loads(n); sys.stdout.write(n)' "$f" "$line" > "$tmp" 2>/dev/null \
+      && cat "$tmp" > "$f" || echo "dispatch: warn 归档件是 JSON 但插不进 superseded 键(原文不动):$f" >&2
+  else { printf -- '- superseded: %s\n' "$line"; cat "$f"; } > "$tmp" && cat "$tmp" > "$f"; fi
+  rm -f "$tmp"; return 0; }
+TITLE=$(title_of "$SRC"); TITLE=${TITLE:-"(无 title)"}
+# v4.12 B33:会话显示名 = 工单 name(任务名)。目录 / 角色 / 信标路径都不动,寻址照旧走 cwd;tmux 名 v4.13 起也 = name(见 TNAME)。
+NAME=$(name_of "$SRC")
+NAME_FIX="修法:工单加一行 \`- **name**: issue<N>-<slug>\`(照任务分支名、去 opt/;无 issue 号用 <对象>-<动作>,例 issue238-solver-option-switch);不以 line 开头"
+if [[ -z $NAME ]]; then
+  [[ -z $FROM ]] || CODE=4 die "工单 $SRC 缺 name(会话名 = 任务名,B33)。$NAME_FIX"
+  echo "dispatch: warn 已装工单没有 name ⇒ 本次沿用旧名式、类 A 不改名;下一单记得写 name(B33)" >&2
+elif [[ $(plat_lower "$NAME") == line* ]]; then CODE=4 die "工单 name「${NAME}」以 line 开头(用户 10-14 定:会话名不以 line 开头)。$NAME_FIX"
+elif [[ $NAME =~ [[:space:]/·@] ]]; then CODE=4 die "工单 name「${NAME}」含空白 / 斜杠 / · / @(会话名要能原样当 --name 与 /rename 参数)。$NAME_FIX"
+fi
+# ---- 3-cap. v4.78 B236(用户 11-24 裁「B」:Chrome 插件不全局开,只给点名的线开):工单「能力」格 → 开线参数,走白名单 ----
+# 不做任意参数透传(那等于开了绕过权限设置的口子);白名单里永远不放与权限模式有关的参数。不写这一格 / 写「无」⇒ 与以前完全一样。
+# claudeInChromeDefaultEnabled 只认全局 ~/.claude.json、CLAUDE_CODE_ENABLE_CFC 在项目设置里被忽略(且开线前 CLAUDE_* 全 unset)⇒ 只能走 --chrome。
+CAP_ALLOW="chrome"
+cap_arg() { case $1 in chrome) echo --chrome ;; *) return 1 ;; esac; }
+CAP_RAW=$(kv "$SRC" 能力 2>/dev/null | sed -E 's/^"//; s/"?[[:space:]]*,?[[:space:]]*$//' || true)
+CAPS=(); CAP_ARGS=()
+read -ra _toks <<<"$(plat_lower "$CAP_RAW" | sed -E 's/[`,，;；·、/]+/ /g')"
+for tok in ${_toks[@]+"${_toks[@]}"}; do
+  case $tok in 无|none|-|不需要) continue ;; esac
+  a=$(cap_arg "$tok") || CODE=4 die "工单「能力」格有白名单外的值「${tok}」(只认:$CAP_ALLOW;B236)⇒ 拒派,单没装。要别的能力先报用户,不做任意参数透传"
+  [[ " ${CAPS[*]} " == *" $tok "* ]] || { CAPS+=("$tok"); CAP_ARGS+=("$a"); }
+done
+CAP_NOTE=${CAPS[*]:-}; CAP_NOTE=${CAP_NOTE// /,}
+# v4.96 B267:工单「岔自」= 这条线是谁的附属线(branch-line 写的单都带;手工开线照写这一格也算)
+BRANCH_FROM=$(kv "$SRC" 岔自 2>/dev/null | head -1 | sed -E 's/^[[:space:]"`]*//; s/["`]?[[:space:]]*,?[[:space:]]*$//; s/[[:space:]].*$//' || true)
+[[ -z $BRANCH_FROM || $BRANCH_FROM =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "dispatch: warn 工单「岔自」格的值「${BRANCH_FROM:0:30}」不像角色名 ⇒ 不登记附属线" >&2; BRANCH_FROM=; }
+
+# ---- 3a. v4.18 B50:智力档位两态(用户 10-18 裁:默认 = opus medium,v4.111 起 5.6;非默认 ⇒ 总控停住,用户手动开)----
+# 以 默认 / 继承 / 常规 开头 ⇒ 默认(旧模板句「默认模型 … 建议用户切 Fable」也落这里)。否则找模型字样(完整 ID 优先,其次「Fable 5.1」式,再次裸族名)
+# 与 effort 字样;都没有(「中」「高」这类)⇒ 按默认 + warn;有且与默认不同 ⇒ 非默认。裸族名与默认同族(opus)算默认。
+IQ_RAW=$(kv "$SRC" 智力档位 2>/dev/null | sed -E 's/^"//; s/"?[[:space:]]*,?[[:space:]]*$//' || true)
+IQ_MODE=default; IQ_MODEL=$STAFF_MODEL; IQ_EFFORT=$STAFF_EFFORT; IQ_NOTE=""
+iql=$(plat_lower "$IQ_RAW")
+if [[ ! $iql =~ ^[[:space:]*]*(默认|继承|常规) ]]; then
+  m=$(grep -oE 'claude-(fable|opus|sonnet|haiku)-[0-9]+(-[0-9]+)?' <<<"$iql" | head -1 || true)
+  if [[ -z $m ]]; then m=$(grep -oE '(fable|opus|sonnet|haiku)[ -]?[0-9]+(\.[0-9]+)?' <<<"$iql" | head -1 || true)
+    [[ -z $m ]] || m=claude-$(sed -E 's/[ -]?([0-9])/-\1/; s/\./-/g' <<<"$m"); fi
+  [[ -n $m ]] || m=$(grep -oE 'fable|opus|sonnet|haiku' <<<"$iql" | head -1 || true)
+  e=$(grep -oE '(^|[^a-z])(xhigh|low|medium|high|max)([^a-z]|$)' <<<"$iql" | grep -oE 'xhigh|low|medium|high|max' | head -1 || true)
+  if [[ -n $m && $m != "$STAFF_MODEL" && " $STAFF_MODEL_PREV " == *" $m "* && $IQ_RAW != *开线时指定* ]]; then   # v4.111:旧默认 ⇒ 当默认(附属线 B269 指定的照旧)
+    IQ_NOTE="智力档位写的是旧默认 $m ⇒ 按现默认 $STAFF_MODEL 开线(v4.111);真要旧模型 ⇒ 用户手动开(B50)"; m=
+  fi
+  [[ -z $m || $m == "$STAFF_MODEL" || $STAFF_MODEL == claude-$m-* ]] || { IQ_MODE=nondefault; IQ_MODEL=$m; }
+  [[ -z $e || $e == "$STAFF_EFFORT" ]] || { IQ_MODE=nondefault; IQ_EFFORT=$e; }
+  [[ -n $m$e$IQ_NOTE ]] || IQ_NOTE="智力档位「${IQ_RAW:0:30}」里认不出模型 / effort 字样 ⇒ 按默认 $STAFF_MODEL/$STAFF_EFFORT;要别的模型就写模型名(例 claude-fable-5-1 high)"
+fi
+# v4.97 B269(用户 12-09 定稿第 4 条「开线时可指定模型」):branch-line --model 写的格带「开线时指定」且工单有「岔自」⇒ 按它开线,不走 B50 的退出 7。
+# 只认模型:同时要了非默认 effort ⇒ 照旧 B50(effort 只有用户亲手改)。L_MODEL = 开线实际传的 --model。
+[[ $IQ_MODE == nondefault && -n $BRANCH_FROM && $IQ_EFFORT == "$STAFF_EFFORT" && $IQ_RAW == *开线时指定* ]] && IQ_MODE=branch
+L_MODEL=$STAFF_MODEL; [[ $IQ_MODE != branch ]] || L_MODEL=$IQ_MODEL
+[[ -z $IQ_NOTE ]] || echo "dispatch: warn $IQ_NOTE" >&2
+manual_cmd() {  # 非默认 ⇒ 给用户的两行命令(同 LAUNCH,只换模型);用户在自己终端跑,不经总控的 Bash(B50:模型不是总控能替用户选的)
+  local a=(claude --permission-mode bypassPermissions --name "${NAME:-$ROLE}" --remote-control-session-name-prefix "$(basename "$DIR")")
+  local st=${DISPATCH_SETTINGS:-}; [[ -n $st || ! -f $B/staff-settings.json ]] || st=$B/staff-settings.json
+  [[ -z $st || $st == none ]] || a+=(--settings "$st")
+  a+=(--model "$IQ_MODEL" --effort "$IQ_EFFORT" ${CAP_ARGS[@]+"${CAP_ARGS[@]}"})   # B236:能力格照带
+  echo "  当前终端:cd $(printf %q "$DIR") &&$(printf ' %q' "${a[@]}")"
+  local in; in="$(printf %q "$ME/line-hold") $(printf '%q ' "${a[@]}")"; in="${in% }"; [[ $in == *\'* ]] && in=$(printf %q "$in") || in="'$in'"   # 没单引号就整段单引号包,好读
+  echo "  tmux 新会话:tmux new-session -s $(printf %q "$(cs_tmux_fmt "$TNAME")") -c $(printf %q "$(cs_tmux_fmt "$DIR")") $in"; }
+
+# ---- 3b. 网页分组(2026-10-13 v4.10 B30,用户明令「新开的线必须尽可能在正确的位置」)----
+# 网页侧栏按会话**新建**时客户端报的 origin 分组(线 gitdir/config → commondir config,pushurl 优先)。只对要新开的线(类 T / B)做:
+# 线 origin ≠ 总控 ⇒ 线是 worktree 就写 <主仓>/.git/worktrees/<名>/config 覆盖(git 不读,只 Claude 读);独立仓 / 非仓 ⇒ 不改,warn。--check 只报 would-write。
+ORIGIN_NOTE="-"
+if (( SPAWNS && ${WEBGRP:-0} )) && [[ -x $ME/origin-of ]] && CDIR=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --dir controller 2>/dev/null); then
+  set +e; ORIGIN_NOTE=$("$ME/origin-of" --fix "$CDIR" "$DIR" --label "$ROLE" $( ((CHECK)) && echo --dry-run) 2>&1); set -e
+  [[ $ORIGIN_NOTE == warn* ]] && echo "dispatch: $ORIGIN_NOTE(线照开,网页上会和总控分两组)" >&2
+fi
+
+if (( CHECK )); then
+  echo "check: role=$ROLE class=$CLASS dir=$DIR live_pid=${PID:--} wake=$WOKE shell=$SHELL_NOTE reading=$READING verdict=${VERDICT:-n/a} order=$SRC ${sz}B title=$TITLE"
+  (( !TM )) || echo "check: tmux 名 $TNAME"
+  [[ -z $ASLEEP_NOTE ]] || echo "check: would-open $ASLEEP_NOTE"
+  [[ ${UCHAT:--} == - ]] || echo "check: 用户直聊 $UCHAT(B239;没有 --same-arc ⇒ 退出 10 不会走到这里)"
+  [[ $DRAFT == - ]] || echo "check: 输入框 $DRAFT(B185;有草稿 ⇒ 退出 9 不会走到这里)"
+  (( !SPAWNS )) || echo "check: 算力 $( ((NONICE)) && echo '--no-nice ⇒ 不降' || { ((TM)) && { [[ $(cpu_pre) == systemd-run* ]] && echo "scope CPUWeight=$CPU_W + nice $CPU_N" || echo "nice $CPU_N(systemd-run --user --scope 不可用)"; } || echo "renice $CPU_N(daemon cgroup 不碰)"; })"
+  [[ -z $CAP_NOTE ]] || echo "check: 能力 $CAP_NOTE($( ((SPAWNS)) && echo "开线加 ${CAP_ARGS[*]}" || echo '类 A 已开的线不补;要补 ⇒ line-reopen'))"
+  [[ -z $NAME ]] || echo "check: 会话名 $NAME($([[ $CLASS == A ]] && echo '类 A ⇒ /rename' || echo '开线 --name'))"
+  if (( SPAWNS )); then echo "check: 模型 $IQ_MODEL/$IQ_EFFORT($(case $IQ_MODE in default) echo '默认 ⇒ 开线 --model --effort' ;; branch) echo '附属线开线时指定(B269)⇒ 以它开线' ;; *) echo '非默认 ⇒ 不开线,退出 7,等用户手动开' ;; esac))"
+  elif [[ -n ${PID:-} ]]; then echo "check: 模型 线实际 $(live_model)(类 A 不改;工单要 $IQ_MODEL/$IQ_EFFORT)"; fi
+  (( !(SPAWNS) )) || [[ $IQ_MODE == default || $IQ_MODE == branch ]] || { manual_cmd; exit 7; }
+  [[ $ORIGIN_NOTE == - ]] || echo "check: 分组 $ORIGIN_NOTE"
+  [[ -z $RETIRED_NOTE ]] || echo "check: 注意 $RETIRED_NOTE"
+  if [[ -n $BRANCH_FROM ]]; then   # v4.96 B267
+    set +e; _br=$("$ME/branch-line" --register "$ROLE" --parent "$BRANCH_FROM" --dry-run "${SHARGS[@]+"${SHARGS[@]}"}" 2>&1); set -e
+    echo "check: 岔自 $BRANCH_FROM ⇒ $(tr '\n' ' ' <<<"$_br" | sed -E 's/^branch-line: (拒绝 —— )?//')"
+    _rv=$(kv "$SRC" 回报路由 2>/dev/null | head -1 || true); [[ -n ${_rv//[[:space:]]/} ]] || echo "check: 回报路由空 ⇒ would-fill 发父线 $BRANCH_FROM(B269)"; fi
+  case $VERDICT in dirty) exit 2 ;; *) exit 0 ;; esac
+fi
+
+# ---- 4. 归档旧单 + 装新单(只有 --from 时才动) ----
+ARCHIVED="-"
+if [[ -n $FROM ]]; then
+  if [[ ! -d $RB ]]; then
+    if [[ -d $B/_role-template ]]; then cp -r "$B/_role-template" "$RB"; else mkdir -p "$RB"; fi; fi
+  mkdir -p "$RB/archive"
+  if [[ -f $ASSIGN ]] && [[ -n $(title_of "$ASSIGN") ]]; then   # 空模板(title 空)不归档
+    old=$(title_of "$ASSIGN")
+    s=${SLUG:-$old}; s=$(sed -E 's#[/[:space:]]+#-#g; s/[^[:alnum:]_.-]//g' <<<"$s" | python3 -Ic 'import sys; print(sys.stdin.read().strip()[:40])'); s=${s:-untitled}   # v4.52 B140(B62):按字符截,cut -c 按字节截会切坏中文
+    dest="$RB/archive/assignment-$(date +%F)-$s.md"; [[ -e $dest ]] && dest="${dest%.md}-$(date +%H%M%S).md"
+    old_st=$(order_state "$ASSIGN")
+    mv "$ASSIGN" "$dest"; ARCHIVED=$dest
+    if ! state_terminal "$old_st"; then mark_superseded "$dest" "$old_st"
+      SUPERSEDED_NOTE="旧单「${old:0:40}」state=${old_st:-空}"
+      echo "dispatch: 旧单「${old:0:40}」state=${old_st:-空}(不是终态:交付后没写回 delivered / paused / dropped …)⇒ 照派;归档件已标 superseded(未核):$dest。交付其实核过了 ⇒ 以后装新单前先把 state 改 delivered;本来就是改单重派 ⇒ 不用管(#1 v4.87)" >&2; fi; fi
+  cp "$FROM" "$ASSIGN"
+fi
+# ---- 4b. v4.96 B267:附属线补登记(手工 lines-layout --add + dispatch 开的线也能成附属线;branch-line 自己开的线早已登记 ⇒ 不出声)----
+if [[ -n $BRANCH_FROM && -f $ASSIGN ]]; then   # v4.97 B269:附属线的上级是父线 ⇒ 「回报路由」空就补成发父线(写了的不动)
+  _shx=$B/bin/sessions-here; [[ -x $_shx ]] || _shx=$SH
+  set +e; _rf=$(python3 -I - "$ASSIGN" "$BRANCH_FROM" "$_shx" <<'PY'
+import re, sys
+f, p, sh = sys.argv[1:4]
+t = open(f, encoding="utf-8").read()
+rx = re.compile(r"^([ \t]*(?:[-*][ \t]*)?(?:\*\*回报路由\*\*[ \t]*[:：]?|\*\*回报路由[:：]\*\*|回报路由[ \t]*[:：]))[ \t]*$", re.M)
+m = rx.search(t)
+if not m: sys.exit(1)
+v = (f"发总控(父线就是总控;地址 `{sh} --addr controller`)" if p == "controller" else
+     f"发父线 {p}(附属线的上级是父线,B269):中途提问、交付都 SendMessage 发父线,地址现算 `{sh} --addr {p}`;它退出非 0 = 父线已关 / 睡着 ⇒ 改发总控 `--addr controller`;不另给总控发消息")
+open(f, "w", encoding="utf-8").write(t[:m.end(1)] + " " + v + "(dispatch 按「岔自」补)" + t[m.end():])
+PY
+); _rfc=$?; set -e
+  (( _rfc != 0 )) || echo "dispatch: 工单「回报路由」是空的 ⇒ 已补成发父线 $BRANCH_FROM(B269)"
+fi
+if [[ -n $BRANCH_FROM ]]; then
+  set +e; _br=$("$ME/branch-line" --register "$ROLE" --parent "$BRANCH_FROM" --json "${SHARGS[@]+"${SHARGS[@]}"}" 2>/dev/null); _brc=$?; set -e
+  if (( _brc == 0 )) && [[ $(jq -r '.registered' <<<"$_br" 2>/dev/null) == true ]]; then
+    echo "dispatch: 已登记为 $BRANCH_FROM 的附属线($(jq -r '.parent_beacon // ""' <<<"$_br" | sed "s#^$B/##") 的 branches 节追了一行$( [[ $(jq -r '.parent_beacon_created' <<<"$_br" 2>/dev/null) == true ]] && echo ';父线信标按模板补建' );看板会把它画在 $BRANCH_FROM 下面)"
+  elif (( _brc != 0 )); then
+    echo "dispatch: warn 工单写了「岔自: $BRANCH_FROM」,但附属线没登记上:$(jq -r '.reason // "branch-line 没给原因"' <<<"$_br" 2>/dev/null || echo "branch-line 退出 $_brc")(派工照常;别对用户说「已岔出 / 附属线」,修好后 \`branch-line --register $ROLE\` 补登)" >&2
+  fi
+fi
+
+# ---- 5. log 一行(退出 2 也记) ----
+LOG=$B/log-$(date +%F).md
+[[ -f $LOG ]] || printf '# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n' "$(date +%F)" > "$LOG"
+[[ -z ${SUPERSEDED_NOTE:-} ]] || printf -- '- %s · 旧单未核即归档(superseded) · %s · %s · %s\n' "$(date +%H:%M)" "$ROLE" "$SUPERSEDED_NOTE" "$ARCHIVED" >> "$LOG"
+if [[ $VERDICT == dirty ]]; then
+  printf -- '- %s · 工单就位(未派,等 /clear) · %s · %s · 读数 %s\n' "$(date +%H:%M)" "$ROLE" "$TITLE" "$READING" >> "$LOG"
+  echo "role=$ROLE class=A pid=$PID reading=$READING verdict=dirty assignment=$ASSIGN archived=$ARCHIVED log=$LOG"
+  echo "已就位未派:该会话还背着上一交付物(助手回合 > ${GATE_MAX_TURNS:-30})。报用户:请对 $ROLE /clear(或经用户同意 \`line-clear $ROLE\`;⛔ 不手打 send-keys),然后 \`dispatch $ROLE\`(不带 --from)再投。同弧延续 ⇒ --same-arc \"<理由>\"。"
+  exit 2
+fi
+
+# ---- 5b. v4.18 B50:非默认模型 ⇒ 单已装,不开线,把命令交给用户 ----
+if (( SPAWNS )) && [[ $IQ_MODE != default && $IQ_MODE != branch ]]; then
+  printf -- '- %s · 工单就位(未开线,非默认模型 %s/%s,等用户手动开) · %s · %s\n' "$(date +%H:%M)" "$IQ_MODEL" "$IQ_EFFORT" "$ROLE" "$TITLE" >> "$LOG"
+  echo "role=$ROLE class=$CLASS dir=$DIR assignment=$ASSIGN archived=$ARCHIVED model=$IQ_MODEL/$IQ_EFFORT(非默认) log=$LOG"
+  echo "已就位未开线:工单智力档位「${IQ_RAW:0:40}」要 $IQ_MODEL/$IQ_EFFORT,不是默认 $STAFF_MODEL/$STAFF_EFFORT(B50:非默认由用户手动开)。"
+  echo "报用户,请用户在自己的终端跑其一(总控别替用户跑):"
+  manual_cmd
+  echo "线起来后:\`dispatch $ROLE\`(类 A,不带 --from)投递。用户在已开线里切模型 ⇒ /model 选择器里按 s(只改本会话);别打 /model <名> 回车(会改全局默认)。"
+  exit 7
+fi
+
+# v4.21 B30:开线失败而 3b 已写分组 config ⇒ 流水记一行(以前只有 stderr,config 已写无人知)。只加日志,四处 die 的分支与文字不变。
+die_spawn() { if [[ ${ORIGIN_NOTE:-} == wrote* ]]; then printf -- '- %s · 开线失败(B30:分组 config 已写:%s) · %s · %s · %s\n' "$(date +%H:%M)" "$ORIGIN_NOTE" "$ROLE" "$TITLE" "$(cut -c1-120 <<<"$*")" >> "$LOG"; fi; die "$@"; }
+# B233(2026-11-24):等角色超时 ⇒ 自诊一次「新线目录会被认成谁」。roles.tsv 按行序前缀匹配,新行追加在 controller(根)行之后 ⇒ 新会话被认成总控,永远等不到。
+role_diag() { local got err rt=$B/roles.tsv; [[ -d $DIR ]] || return 0
+  got=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --role-of "$DIR" 2>/dev/null) || { err=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --role-of "$DIR" 2>&1 >/dev/null || true)
+    [[ $err == *不属于任何角色* ]] && printf '\n  ⚠️ 自诊(B233):%s 不属于任何角色 ⇒ 这条线起来了也进不了花名册;核 %s 里 %s 那一行的目录' "$DIR" "$rt" "$ROLE"; return 0; }
+  [[ $got == "$ROLE" ]] && return 0
+  printf '\n  ⚠️ 自诊(B233):%s 被认成「%s」,不是「%s」⇒ roles.tsv 行序:%s 行排在 %s 行之后(表按行序前缀匹配,第一个命中算)。\n  改:把 %s 里「%s<TAB>…」那一行挪到「%s<TAB>…」那一行之前,核 `sessions-here --role-of %s` = %s,再 `dispatch %s --tmux`(不带 --from,单已装好);先关掉上面那个 tmux 会话里的线,免得同目录两活' \
+    "$DIR" "$got" "$ROLE" "$ROLE" "$got" "$rt" "$ROLE" "$got" "$DIR" "$ROLE" "$ROLE"; }
+# ---- 6. 类 T / 类 B 开线 ----
+SPAWN="-"
+if (( SPAWNS )); then
+  name=$(basename "$DIR")
+  # 2026-09-21:网页会话列表按 --name 显示,同一角色反复派工会给出一串同名条目
+  # (实测 Other 里 pilot_case_a ×4、claude ×3),分不清哪条是哪次。加分钟级
+  # 时间戳后缀把它们拆开。角色寻址走 cwd(sessions-here 的 role_of),不读这个名字,
+  # 故安全;--remote-control-session-name-prefix 仍传裸角色名,前缀语义不变。
+  # 2026-09-30(v4,用户定):<角色>@<HHhMM>-<DDMon>·<工作区根名>,例 line1@10h30-30Sep·appsim-dev。
+  # 区分度高的放前面(网页列表会截断;同一天开多条线很常见);无年无秒;LC_TIME=C 保证月份是英文缩写。
+  # 工作区根名 = 信标目录的上一级;分隔符「·」待实测网页显示,不行改 WSEP='-'。
+  WSEP=${WSEP:-·}
+  disp_name="$ROLE@$(LC_TIME=C date +%Hh%M-%d%b)$WSEP$("$(dirname "$(readlink -f "$0")")/regname" "$(dirname "$B")" 2>/dev/null || basename "$(dirname "$B")")"   # v4.27:工作区名 = 登记名
+  [[ -z $NAME ]] || disp_name=$NAME   # v4.12 B33:有 name 就只用它(上面的时刻 / 工作区名式只给没写 name 的旧单兜底)
+  # 两条路共用的 claude 参数。N3 / N20 的 `--settings <工作区文件>` 从这里注入(DISPATCH_SETTINGS=<文件>;不动全局 settings.json)。
+  LAUNCH=(--permission-mode bypassPermissions --name "$disp_name" --remote-control-session-name-prefix "$name" --model "$L_MODEL" --effort "$STAFF_EFFORT")   # v4.18 B50;v4.97 B269 附属线可指定模型
+  # v4.4(N3 / N20):工作区有 `_beacons/staff-settings.json` ⇒ 缺省用它(挂 reanchor + guard-claim,脚本从 skill 路径调用,不拷进实例);DISPATCH_SETTINGS=none 关。
+  [[ -n ${DISPATCH_SETTINGS:-} || ! -f $B/staff-settings.json ]] || DISPATCH_SETTINGS=$B/staff-settings.json
+  # v4.40 B117:缺文件不再静默(11-03 appsim-release / -dev 员工线全没挂写权守卫也没人知道)。只警告,不自动拷:实例自己决定。
+  if [[ -z ${DISPATCH_SETTINGS:-} ]]; then
+    SKR=$(dirname "$(readlink -f "$0")"); SKR=${SKR%%/releases/*}; SKR=${SKR%/reference/bin}   # 从版本副本跑也落回 skill 根
+    SS_WARN="实例缺 $B/staff-settings.json ⇒ 本线未挂 reanchor + guard-claim(无写权守卫);从模板拷:cp $SKR/reference/templates/_beacons/staff-settings.json $B/(有意不挂 ⇒ DISPATCH_SETTINGS=none 消掉本警告)"
+    echo "dispatch: WARN $SS_WARN" >&2
+    printf -- '- %s · WARN 缺 staff-settings.json(B117) · %s · %s\n' "$(date +%H:%M)" "$ROLE" "$TITLE" >> "$LOG"
+  fi
+  [[ -z ${DISPATCH_SETTINGS:-} || $DISPATCH_SETTINGS == none ]] || LAUNCH+=(--settings "$DISPATCH_SETTINGS")
+  LAUNCH+=(${CAP_ARGS[@]+"${CAP_ARGS[@]}"})   # v4.78 B236:工单「能力」格(白名单,见 3-cap)
+fi
+if (( TM )); then
+  # 2026-10-02 v4.3(B1,用户裁):员工线一律 tmux 常驻;会话名 v4.13(B34)起 = 工单 name(TNAME),旧单兜底角色名。命令样板 = 当天总控手开 fix/monitor 那条。
+  # unset CLAUDECODE / CLAUDE_*:从总控的 Bash 工具里起,不清就被当成嵌套子会话(不写 transcript、不进注册表,#34);
+  # umask 0002:tmux server 可能继承 0117(09-28 坑),新线写出的文件别人读不了;claude 退出后 exec bash 留壳,便于用户 attach 看现场。
+  # v4.17 B29:claude 进自己的 user scope(CPUWeight=$CPU_W,跨窗格比的是 cgroup 权重)+ nice $CPU_N(scope 内与自己开的 Bash / 子代理比);
+  # systemd-run --scope 是自己先进 scope 再 exec,没有竞态;claude 的父进程仍是窗格 bash(pane_of 不受影响)。exec bash 留的壳不降。
+  # v4.22 B66(用户 10-22 裁:任何误按都不得挂起或关闭):claude 经 line-hold 起 —— 忽略 TSTP + 挂起自动 SIGCONT;退出后持位提示、read 阻塞,
+  # 不再 exec bash 留可 exit 的壳。窗格再 set -p remain-on-exit on(line-hold 也死了窗格仍在)。
+  # v4.30 B91:remain-on-exit 在 exec 之前由窗格自己设(外面开窗后再设赶不上秒退:exec 失败时窗格与服务器已没了,错误无处可看)
+  inner="command tmux -S $(printf %q "$CS_TMUX_SOCK") set-option -p -t \"\$TMUX_PANE\" remain-on-exit on 2>/dev/null; umask 0002; unset CLAUDECODE \$(compgen -v CLAUDE_); exec $(printf %q "$ME/line-hold") $(cpu_pre)claude$(printf ' %q' "${LAUNCH[@]}")"
+  set +e; out=$(env -u CLAUDECODE $(env | grep -oE '^CLAUDE[A-Z_0-9]*' | sed 's/^/-u /') tmux -S "$CS_TMUX_SOCK" new-session -d -s "$(cs_tmux_fmt "$TNAME")" -c "$(cs_tmux_fmt "$DIR")" "bash -c $(printf '%q' "$inner")" 2>&1); rc=$?; set -e
+  (( rc == 0 )) || die_spawn "tmux new-session 退出 $rc:${out}。单已装好(旧单已归档);排查后 \`dispatch $ROLE --tmux\`(不带 --from)重试"
+  tmux set-option -p -t "=$TNAME:" remain-on-exit on 2>/dev/null || echo "dispatch: warn 窗格 remain-on-exit 没设上(派工照常)" >&2
+  # v4.75 B228:ctrl+z 改由 tmux 根表绑定拦(line-hold 不再每秒轮询);主服务器没加载这行 ⇒ 只提示,派工照常(一次 list-keys,不常驻)
+  tmux -S "$CS_TMUX_SOCK" list-keys -T root C-z 2>/dev/null | grep -q '@cs_claude' || echo "dispatch: warn 主 tmux 服务器没加载 ctrl+z 绑定(B228)⇒ 这条线误按 ctrl+z 会停在「suspended」(kill -CONT <claude pid> 即回)。~/.tmux.conf 加一行 source-file -q ~/.claude/skills/controller-staff/reference/tmux-ctrl-z.conf,再 tmux source-file ~/.tmux.conf" >&2
+  dead=""
+  for _ in $(seq 1 45); do PID=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --pid "$ROLE" 2>/dev/null) && break
+    [[ $(tmux display-message -p -t "=$TNAME:" '#{pane_dead}' 2>/dev/null) == 1 ]] && { dead=$(tmux display-message -p -t "=$TNAME:" '#{pane_dead_status}' 2>/dev/null); break; }   # v4.30:窗格已死就别等满 45 s
+    tmux capture-pane -p -t "=$TNAME:" 2>/dev/null | grep -qE 'Accessing workspace|trust this folder|Do you trust' && { TRUSTBOX=1; break; }   # B21 v4.85:撞信任框就别等满 45 s
+    sleep 1; done
+  if [[ -z ${PID:-} && ${TRUSTBOX:-0} == 1 ]]; then
+    tr_d=$(trusted "$DIR" || true)
+    notify_user trustbox "$TNAME 开线卡在信任对话框 ⇒ 要你 tmux attach -t $TNAME 选 Yes trust this folder"
+    die_spawn "开线卡在「trust this folder」对话框(tmux '$TNAME')⇒ 线没起来,单已装好。请用户确认一次信任:\`tmux attach -t $TNAME\` 在框里选「Yes, trust this folder…」(每个仓只要一次,之后该仓所有 worktree 都生效;要确认的目录 ${tr_d:-$DIR}),线随即起来;然后 \`dispatch $ROLE\`(类 A,不带 --from)投递。⛔ 别替用户按键、别重复开线(B21)"
+  fi
+  if [[ -z ${PID:-} ]]; then
+    # v4.30 B91:打印窗格最后 3 行非空输出(remain-on-exit 保住了 exec 的报错);抓不到再说原因
+    scr=$(tmux capture-pane -p -S -200 -t "=$TNAME:" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -v '^Pane is dead' | tail -3 | sed 's/^/    | /' || true)
+    if [[ -n $dead ]]; then
+      notify_user pane-dead "$TNAME 开线失败:窗格里的命令已退出(rc=${dead:-?})⇒ 要你 tmux attach -t $TNAME 看报错(缺链多半是 upgrade 没补)"
+      die_spawn "开线失败:tmux '$TNAME' 窗格里的命令已退出(rc=${dead:-?}),线没起来。窗格最后输出:"$'\n'"${scr:-    (无输出)}"$'\n'"  死窗格留着看现场(tmux attach -t $TNAME);修好后先关掉这个死窗格再 \`dispatch $ROLE --tmux\`(不带 --from,单已装好)。缺链 ⇒ \`upgrade <实例>\` 补"
+    fi
+    notify_user roster-timeout "$TNAME 开线 45 轮未进花名册 ⇒ 要你 tmux attach -t $TNAME 看一眼(多半卡在对话框)"
+    die_spawn "开线后 45 s 内未进花名册(tmux '$TNAME')$( tmux has-session -t "=$TNAME" 2>/dev/null && echo ',窗格最后输出:' || echo ',会话已不在,屏幕抓不到')"$'\n'"${scr:-    (无输出)}"$'\n'"  \`tmux attach -t $TNAME\` 看一眼(多半卡在对话框),别重复开;单已装好,线出现后 \`dispatch $ROLE\`(类 A)投递$(role_diag)"
+  fi
+  SPAWN="tmux:$TNAME"
+elif (( BG )); then
+  # 不接 head:后台服务冷启动时 claude 先打印「Starting background service…」再打印 backgrounded 行,head -1 会让第二行 SIGPIPE、管道非零(projb 2026-09-10 实测误判)
+  set +e; out=$(cd "$DIR" && claude --bg "${LAUNCH[@]}" 2>&1); rc=$?; set -e
+  SPAWN=$(grep -m1 -i 'backgrounded' <<<"$out" || true); SPAWN=${SPAWN:-$(tail -1 <<<"$out")}
+  (( rc == 0 )) || die_spawn "claude --bg 退出 $rc:$(tr '\n' ' ' <<<"$out" | cut -c1-200)。单已装好(旧单已归档);排查后 \`dispatch $ROLE --bg\`(不带 --from)重试;若花名册里已经有线 ⇒ 去掉 --bg 走类 A"
+  for _ in $(seq 1 45); do PID=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --pid "$ROLE" 2>/dev/null) && break; sleep 1; done
+  [[ -n ${PID:-} ]] || notify_user bg-timeout "$ROLE 后台开线 45 轮未进花名册 ⇒ 要你跑 claude agents 看一眼(别重复开)"
+  [[ -n ${PID:-} ]] || die_spawn "开线后 45 s 内未进花名册($SPAWN);\`claude agents\` 看一眼,别重复开;单已装好,线出现后 \`dispatch $ROLE\`(类 A)投递$(role_diag)"
+fi
+# v4.90 B264:开线成功 ⇒ 删睡眠书签(新开始;唤醒已发生)
+if (( SPAWNS )) && [[ -n ${PID:-} && -f $ASLEEP_BM ]]; then rm -f "$ASLEEP_BM" && ASLEEP_NOTE="${ASLEEP_NOTE:-线有睡眠书签} · 书签已删"; fi
+CPU="-"
+if (( SPAWNS || ${WOKE_PID:-0} )) && [[ -n ${PID:-} ]]; then
+  if (( NONICE )); then CPU="不降(--no-nice)"; else CPU=$(deprio "$PID"); fi
+  [[ $CPU == *CPUWeight=$CPU_W@* || ( $CPU == *nice=$CPU_N* && $SPAWN != tmux:* ) || ( $CPU == *nice=$CPU_N* && $PLAT == Darwin ) || $CPU == 不降* ]] || echo "dispatch: warn 降优先级没全成:$CPU(派工照常)" >&2
+fi
+# ---- 6b. v4.12 B33:类 A 换题 ⇒ 在线的窗格里 /rename 成任务名(用户实测 /rename 即时生效,不用重启;不改名不阻断派工)----
+RENAME="-"
+if [[ $CLASS == A && -n $NAME ]]; then
+  cur=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" 2>/dev/null | jq -r '.name // ""')
+  if [[ $cur == "$NAME" ]]; then RENAME="已是"
+  elif ! RP=$(pane_of "$PID"); then RENAME="跳过:线不在 tmux 窗格 ⇒ 报用户在该线输入框打 /rename $NAME"
+  else
+    for _ in $(seq 1 30); do [[ $(role_state) == idle && $(input_state "$RP") == empty ]] && break; sleep 1; done
+    if [[ $(role_state) != idle || $(input_state "$RP") != empty ]]; then RENAME="跳过:30 s 内线不闲或输入框有字 ⇒ 报用户在该线打 /rename $NAME"
+    else
+      [[ -z ${DISPATCH_RN_TEST_INJECT:-} ]] || tmux send-keys -t "$RP" -l "$DISPATCH_RN_TEST_INJECT"   # 测试钩子:模拟检查后有人插打
+      if ! type_checked "$RP" "/rename $NAME"; then RENAME="失败:输入框内容对不上(有人同时在打字?),没回车,字原样留着 ⇒ 报用户"
+      else RENAME="未见(10 s 内注册表名没变)"
+        for _ in $(seq 1 10); do sleep 1; [[ $("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" 2>/dev/null | jq -r '.name // ""') == "$NAME" ]] && { RENAME=ok; break; }; done; fi
+    fi
+  fi
+  [[ $RENAME == ok || $RENAME == 已是 ]] || echo "dispatch: warn 改名 $RENAME(派工照常)" >&2
+fi
+# v4.78 B236:类 A / 唤醒线不改启动参数;工单要的能力线上没带 ⇒ 只 warn,给接回命令(line-reopen 同窗格、同会话号带上)
+if (( !SPAWNS )) && [[ -n $CAP_NOTE && -n ${PID:-} ]]; then
+  cl=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || true)
+  for i in "${!CAPS[@]}"; do [[ " $cl " == *" ${CAP_ARGS[$i]} "* ]] || echo "dispatch: warn 工单要能力 ${CAPS[$i]},线 $ROLE 是已开的线、启动时没带 ${CAP_ARGS[$i]} ⇒ 本次不补(派工照常);要补:$(printf %q "$ME/line-reopen") $ROLE --${CAPS[$i]}(线闲、输入框空时同窗格、同会话号接回)" >&2; done
+fi
+# v4.18 B50:模型读数。开线 = 传的参数;类 A = 线实际(transcript 最近助手回合),不改,与工单不符只 warn。
+if (( SPAWNS )); then MODEL="$L_MODEL/$STAFF_EFFORT"
+else MODEL=$(live_model)
+  [[ $MODEL == "?/?" || $MODEL == "$IQ_MODEL/$IQ_EFFORT" ]] || echo "dispatch: warn 线实际 $MODEL,工单要 $IQ_MODEL/$IQ_EFFORT ⇒ 已开的线不改模型(不追溯);要切请用户在该线 /model 选择器里按 s(只改本会话),别打 /model <名> 回车" >&2
+fi
+TO=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --addr "$ROLE")
+READING=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" | jq -r .transcript)
+notify_clear   # v4.86:派工成功 ⇒ 清该线的通知去重标记(下次再失败会重新叫用户)
+printf -- '- %s · %s → %s · %s · 类 %s · transcript %s%s%s\n' "$(date +%H:%M)" "$( ((WAKEF)) && echo '唤醒 ·' || echo '派工 · controller')" "$ROLE" "$TITLE" "$CLASS" "$READING" "${SAME_ARC:+ · 同弧豁免:$SAME_ARC}" "$([[ $WOKE != - ]] && echo " · 唤醒回收线 $WOKE")$([[ -n $RETIRED_NOTE ]] && echo " · 未唤醒回收线 $W_SHORT")$([[ $ORIGIN_NOTE == wrote* || $ORIGIN_NOTE == warn* ]] && echo " · 分组 ${ORIGIN_NOTE%% · /*}")$([[ -n $NAME ]] && echo " · 名 $NAME")$([[ $RENAME != - ]] && echo " · rename $RENAME")$([[ $CPU != - ]] && echo " · 算力 $CPU")$([[ -n $CAP_NOTE ]] && echo " · 能力 $CAP_NOTE")$([[ -n $ASLEEP_NOTE ]] && echo " · $ASLEEP_NOTE")$( ((WAKEF)) && echo " · 不带新单(工单不变)")$([[ ${UCHAT:--} != - ]] && echo " · 用户直聊 $UCHAT") · 模型 $MODEL" >> "$LOG"
+
+echo "role=$ROLE class=$CLASS dir=$DIR pid=$PID to=$TO transcript=$READING woke=$WOKE assignment=$ASSIGN archived=$ARCHIVED spawn=$SPAWN cpu=$CPU model=$MODEL caps=${CAP_NOTE:--} shell=$SHELL_NOTE name=${NAME:--} rename=$RENAME log=$LOG"
+[[ -z $RETIRED_NOTE ]] || echo "注意:${RETIRED_NOTE}。⇒ 报用户这一句;用户要旧对话 ⇒ 干净终端 \`claude attach $W_SHORT\`,但别与新线同时写同一目录。新线工单「事实」里列旧线未 /save 的去处(transcript $W_F)。"
+[[ $ORIGIN_NOTE == wrote* || $ORIGIN_NOTE == warn* ]] && echo "分组(B30):$ORIGIN_NOTE"
+(( !TM )) || echo "用户要看 / 直聊这条线 ⇒ 看板(Controller-Staff Board)侧栏点 \`$TNAME\` 即可;没开看板才 \`tmux attach -t $TNAME\`(Ctrl-b d 离开,线不停)"
+# v4.7(B14):新开的线 ⇒ 读 boot SKILL 开机;类 A(已在跑、多半刚 /clear,reanchor 已注入锚点)⇒ 不重新开机,只跑 boot-report 拿读数 —— 与 reanchor 文字同口径。
+if (( SPAWNS )); then
+  BOOTLINE="再开机:读 \`~/.claude/skills/boot/SKILL.md\` 照做(一条 boot-report 命令拿齐读数与信标;没人替新开的线打 /boot)"
+else
+  BOOTLINE="不要重新开机(/boot 全套);要读数只跑 \`~/.claude/skills/controller-staff/reference/bin/boot-report\`,然后按工单开工序做"
+fi
+# v4.14(B37):回执首行 = 任务名(工单 name;旧单无 name ⇒ 角色名);对用户只称任务名,角色名只作地址
+MSG="工单已就位 \`_beacons/$ROLE/assignment.md\`(title:$TITLE)。收到后**第一件事**回一句回执给我(${NAME:-$ROLE} · title · 你要做的第一步${NAME:+;对用户称这条线用「${NAME}」,角色名 $ROLE 只作地址}),${BOOTLINE}——回执不等它。做完回报 ≤15 行,首词用 完成 / 部分 / 阻塞 / 放弃 之一;带问句的不同意之处,总控当轮回线或记待裁。"
+if (( UC )); then
+  # ---- 7. v4.11 B32:窗格里开 ultracode + 打开工句(用户裁方案 B;卷宗 plans/b32-ultracode-handoff_2026-10-13.md ④)----
+  # 为什么开工句也要 send-keys:实测 2.1.296,开关后经 SendMessage 投的那轮没有 ultra_effort_enter 附件,输入框提交的那轮才挂。
+  # 开工句里不写那个关键词,也不写「用户已开」:线以自己看到的系统提示为准。
+  uc_fail() { printf -- '- %s · ultracode 失败 · %s · %s\n' "$(date +%H:%M)" "$ROLE" "$1" >> "$LOG"; CODE=6 die "--ultracode:$1。单已装好、线在 tmux $UC_PANE,**未派工** ⇒ 别手动往窗格里补打;\`tmux attach -t $UC_PANE\` 看一眼后报用户;要先按普通档派 ⇒ \`dispatch $ROLE\`(类 A,不带 --ultracode)"; }
+  [[ -n ${UC_PANE:-} ]] || UC_PANE=$(pane_of "$PID") || uc_fail "找不到线的 tmux 窗格"
+  for _ in $(seq 1 60); do [[ $(role_state) == idle && $(input_state "$UC_PANE") == empty ]] && break; sleep 1; done
+  [[ $(role_state) == idle ]] || uc_fail "60 s 内线没进入 idle"
+  [[ $(input_state "$UC_PANE") == empty ]] || uc_fail "输入框不空($(input_state "$UC_PANE"))"
+  n0=$(tmux capture-pane -p -S -200 -t "$UC_PANE" | grep -c 'Ultracode on' || true)
+  [[ -z ${DISPATCH_UC_TEST_INJECT_EFFORT:-} ]] || tmux send-keys -t "$UC_PANE" -l "$DISPATCH_UC_TEST_INJECT_EFFORT"   # 测试钩子:模拟检查后有人插打
+  type_checked "$UC_PANE" '/effort ultracode on' || uc_fail "打 /effort ultracode on 后输入框内容对不上(有人同时在打字?),没按回车;输入框里的字原样留着(总控别清)"
+  ok=0; for _ in $(seq 1 10); do sleep 1; scr=$(tmux capture-pane -p -S -200 -t "$UC_PANE")
+    (( $(grep -c 'Ultracode on' <<<"$scr" || true) > n0 )) && { ok=1; break; }
+    grep -qE "Ultracode needs dynamic workflows|Ultracode isn't available" <<<"$scr" && uc_fail "客户端说本会话不能开:$(grep -m1 -oE "Ultracode (needs|isn't)[^.]*" <<<"$scr")"; done
+  (( ok )) || uc_fail "打了 /effort ultracode on,10 s 内屏上没出现 Ultracode on"
+  CTO=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --addr controller 2>/dev/null || echo "?")
+  KICK="${MSG/回一句回执给我/用 SendMessage 回一句回执给总控(to: $CTO)} 会话级编排开关已由 dispatch 在你这个窗格里打开,以你自己看到的系统提示为准。"
+  SID=$("$SH" "${SHARGS[@]+"${SHARGS[@]}"}" --json "$ROLE" | jq -r .session_id); CONF=未见
+  tf() { find ~/.claude/projects -maxdepth 2 -name "$SID.jsonl" 2>/dev/null | head -1; }
+  e0=0; f=$(tf); [[ -z $f ]] || e0=$(grep -c '"ultra_effort_enter"' "$f" || true); e0=${e0:-0}   # 类 A 的线可能以前开过 ⇒ 只认新增的
+  for _ in $(seq 1 10); do [[ $(input_state "$UC_PANE") == empty ]] && break; sleep 1; done
+  is=$(input_state "$UC_PANE"); [[ $is == empty ]] || uc_fail "开关已开,但打开工句前输入框不空($is),怕混键没打开工句 ⇒ 输入框清空后重跑 \`dispatch $ROLE --ultracode\`(重打开关无害,开工句才会挂确认;别改用普通 SendMessage)"
+  [[ -z ${DISPATCH_UC_TEST_INJECT_KICK:-} ]] || tmux send-keys -t "$UC_PANE" -l "$DISPATCH_UC_TEST_INJECT_KICK"   # 测试钩子:同上
+  type_checked "$UC_PANE" "$KICK" || uc_fail "开关已开,但开工句打进去后输入框内容对不上(有人同时在打字?),没按回车;输入框里的字原样留着 ⇒ 报用户,由用户清空后重跑 \`dispatch $ROLE --ultracode\`"
+  for _ in $(seq 1 90); do f=$(tf)
+    [[ -n $f ]] && (( $(grep -c '"ultra_effort_enter"' "$f" || true) > e0 )) && { CONF=ok; break; }
+    (( e0 > 0 )) && [[ $(input_state "$UC_PANE") == empty && $(role_state) != idle ]] && { CONF="沿用(此前已开,开关无变化不再挂新确认)"; break; }; sleep 1; done
+  printf -- '- %s · ultracode on · %s · 开关已确认 · 开工句 send-keys · ultra_effort_enter %s\n' "$(date +%H:%M)" "$ROLE" "$CONF" >> "$LOG"
+  echo "ultracode:开关已确认(屏上 Ultracode on)· 开工句已打进 tmux $UC_PANE(代替首条 SendMessage)· transcript ultra_effort_enter=$CONF"
+  [[ $CONF == ok || $CONF == 沿用* ]] || echo "dispatch: warn 90 s 内 transcript 没见 ultra_effort_enter ⇒ 看板点开或 \`tmux attach -t $UC_PANE\` 看一眼;别重打开工句" >&2
+  echo "== 不要再发派工 SendMessage(开工句已在线的输入框里)。等回执 / 交付:SendMessage to=$TO notify_when_idle:true,不带 message(纯订阅)。"
+  exit 0
+fi
+# v4.6(B11 / B12):给可直接抄的 SendMessage 参数;to 是此刻现算的,⛔ 别用上下文里记着的旧地址(线重启 ⇒ socket 换了,旧地址 ENOENT / stale)。
+# SendMessage 是 deferred 工具:总控会话第一次发要先 ToolSearch "select:SendMessage"(≤3 调用里算 1 次,无解)。
+echo "== SendMessage 照抄(to 此刻现算;等交付靠 idle 通知,不轮询;回执 = 送达证明)"
+echo "to: $TO"
+echo "notify_when_idle: true"
+echo "message: $MSG"
+echo "== 投递失败(success:false · ENOENT · socket path is stale)= 线重启过、地址换了 ⇒ \`$SH --addr $ROLE\` 取新地址,原 message 重发一次;它退出 2 = 线已不在 ⇒ 报用户,或 \`$ME/dispatch $ROLE --tmux\` 开新线(单已装好,不带 --from)"

@@ -1,0 +1,12 @@
+# controller-staff B46 (2026-10-18): side monitor of the main tmux server. Linked into ~/.config/systemd/user/.
+[Unit]
+Description=Alert when the main tmux server stops (cs-outage-watch)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.claude/tools/cs-guard/cs-outage-watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

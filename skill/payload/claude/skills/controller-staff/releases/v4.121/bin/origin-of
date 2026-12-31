@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# origin-of — 网页分组一致性(B30,v4.10,2026-10-13):按 Claude Code 客户端的读法算一个目录报上去的 origin,和总控比。
+# 原理(notes/web-grouping-same-group_2026-10-13.md,2.1.296 实读):网页侧栏按「会话**新建**时客户端报的 origin」分组;
+#   客户端先读会话自己 gitdir 下的 `config`,取不到再读 commondir 的 `config`;remote.origin.pushurl 优先于 url。
+#   线是别仓的 worktree ⇒ 在 <主仓>/.git/worktrees/<名>/config 写一段 [remote "origin"] 覆盖(git 不读这个文件,只有 Claude 读)。
+#   --resume 接回的会话不重新归组;写完要新会话(/save → /exit → 原参数重开 → /boot)才生效。
+# 用法:
+#   origin-of <dir>                          打印 kind(worktree|repo|none) · origin(Claude 读到的,无则 -)· 来源文件
+#   origin-of --check <总控目录> <线目录>    同组 ⇒ 打印 ok 退出 0;不同 ⇒ 打印 mismatch 一行 + 修法,退出 1
+#   origin-of --fix <总控目录> <线目录> [--label <线名>] [--dry-run]
+#                                            不同且线是 worktree ⇒ 写 gitdir/config(带注释头)退出 0;--dry-run 只打印 would-write
+#                                            线是独立仓 / 不是仓 / 总控无 origin ⇒ 不改,打印 warn 一行,退出 1
+#                                            gitdir/config 已存在且内容不是本工具写的 ⇒ 不覆盖,warn,退出 1
+#   norm 比较:大小写、https/ssh/scp 写法、.git 后缀都不计;只比 host/owner/repo
+# 退出码:0 同组或已修 · 1 不同组(需人处理)· 4 用法错
+import os, re, subprocess, sys, datetime
+
+def find_gitdir(d):
+    d = os.path.realpath(d)
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isdir(g): return g, False
+        if os.path.isfile(g):
+            m = re.match(r"gitdir:\s*(.+)", open(g).read().strip())
+            if m:
+                p = m.group(1)
+                return os.path.realpath(p if os.path.isabs(p) else os.path.join(d, p)), True
+        if d == "/": return None, False
+        d = os.path.dirname(d)
+
+def commondir(gd):
+    f = os.path.join(gd, "commondir")
+    if os.path.isfile(f):
+        p = open(f).read().strip()
+        return os.path.realpath(p if os.path.isabs(p) else os.path.join(gd, p))
+    return gd
+
+def get(cfg, key):
+    if not os.path.isfile(cfg): return None
+    r = subprocess.run(["git", "config", "-f", cfg, "--get", key], capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+def origin(d):
+    """→ (kind, origin|None, 来源文件|None, gitdir|None)"""
+    gd, wt = find_gitdir(d)
+    if not gd: return "none", None, None, None
+    for cfg in dict.fromkeys([os.path.join(gd, "config"), os.path.join(commondir(gd), "config")]):
+        for k in ("remote.origin.pushurl", "remote.origin.url"):
+            v = get(cfg, k)
+            if v: return ("worktree" if wt else "repo"), v, cfg, gd
+    return ("worktree" if wt else "repo"), None, None, gd
+
+def norm(u):
+    if not u: return None
+    u = u.strip().lower()
+    u = re.sub(r"^[a-z+]+://", "", u)            # https:// ssh://
+    u = re.sub(r"^[^@/]+@", "", u)               # user@ / git@
+    u = re.sub(r"^([^/:]+):(?!\d+/)", r"\1/", u)  # scp 写法 host:owner/repo
+    u = re.sub(r":\d+/", "/", u)                 # 端口
+    return re.sub(r"(\.git)?/*$", "", u)
+
+TAG = "# Claude Code 网页分组用(B30)"
+OURS = "# Claude Code 网页分组用"   # 手写样板(line4 / fem,10-13)同前缀,也算可覆盖
+def header(label, ctrl):
+    return (f"{TAG}:让 {label} 与总控同组。git 不读本文件;写于 {datetime.date.today()} by origin-of。"
+            f"总控根 {ctrl}。见 skill controller-staff PROTOCOL §1.2\n")
+
+def main(a):
+    if a and a[0] in ("-h", "--help"): print(open(__file__).read().split("import ")[0], end=""); return 0   # B163:帮助打 stdout 退 0;真用法错仍退 4
+    if len(a) == 1 and not a[0].startswith("-"):
+        k, o, src, _ = origin(a[0]); print(f"{k} · {o or '-'} · {src or '-'}"); return 0
+    if len(a) < 3 or a[0] not in ("--check", "--fix"): print(open(__file__).read().split("import ")[0], file=sys.stderr); return 4
+    mode, ctrl, line, rest = a[0], a[1], a[2], a[3:]
+    label = rest[rest.index("--label") + 1] if "--label" in rest else os.path.basename(os.path.realpath(line))
+    dry = "--dry-run" in rest
+    ck, co, _, _ = origin(ctrl); lk, lo, lsrc, lgd = origin(line)
+    if norm(co) == norm(lo):
+        print(f"ok · {label} · {co or '(都无 origin)'}"); return 0
+    if mode == "--check":
+        if not co: how = "总控根无 origin ⇒ 工作区先入 GitHub 私有仓(且有内容),线才可能同组"
+        elif lk == "worktree": how = f"写 {lgd}/config:[remote \"origin\"] url = {co}(origin-of --fix),该线新会话才生效,--resume 不算"
+        elif lk == "repo": how = "线是独立仓,改 origin 会影响 git 推送 ⇒ 不自动修,报用户"
+        else: how = "线不是仓 ⇒ 放进总控仓的子目录,或报用户"
+        print(f"mismatch · {label}({lk}) · 线 {lo or '-'} ≠ 总控 {co} · 修:{how}"); return 1
+    # --fix
+    if not co: print(f"warn · {label} · 总控根无 origin,无从对齐;不改"); return 1
+    if lk != "worktree":
+        print(f"warn · {label}({lk}) · 线 {lo or '-'} ≠ 总控 {co};不是 worktree ⇒ 不自动改(独立仓改 origin 会把 git 推送带偏),报用户"); return 1
+    cfg = os.path.join(lgd, "config")
+    if os.path.exists(cfg) and not open(cfg).read().startswith(OURS):
+        print(f"warn · {label} · {cfg} 已存在且不是本工具写的 ⇒ 不覆盖,报用户"); return 1
+    body = header(label, os.path.realpath(ctrl)) + f'[remote "origin"]\n\turl = {co}\n'
+    if dry: print(f"would-write · {label} · {cfg} · url = {co}(原 {lo or '-'})"); return 0
+    tmp = cfg + ".tmp"; open(tmp, "w").write(body); os.replace(tmp, cfg)
+    print(f"wrote · {label} · {cfg} · url = {co}(原 {lo or '-'})"); return 0
+
+sys.exit(main(sys.argv[1:]))

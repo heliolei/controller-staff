@@ -1,0 +1,11 @@
+# controller-staff B46 (2026-10-18): a cs-restore manifest every 30 s (ring of 240 = 2 h).
+[Unit]
+Description=Snapshot the Claude lines for cs-restore every 30 s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

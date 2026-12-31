@@ -1,0 +1,15 @@
+- **state**: queued
+- **title**: release-smoke fixture order
+- **name**: smoke-fixture
+- **dispatched_by / 日期**: controller 类 B · 2026-11-07
+- **主要矛盾**: 不适用:release-smoke 夹具
+- **目的**: release-smoke 用 dispatch --check 验单(磁盘零改动)
+- **交付物**: 无
+- **完成判据**:
+  - C1 夹具 · 验:`true`
+- **禁区**: 全部
+- **档位**: 一次过档
+- **智力档位**: 默认
+- **硬预算**: ≤1 分钟
+- **回报路由**: 总控
+- **不同意之处**: 无

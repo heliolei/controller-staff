@@ -1,0 +1,411 @@
+#!/bin/bash
+# line-sleep <角色|会话名|claude pid> [--yes] [--dry-run] [--json] [--root <dir>] [--beacons <dir>] —— 让一条闲着的线睡(B264 第 2 步,v4.90,2026-12-09)。
+# line-sleep --all [--dry-run] [--json] [--root <dir>] [--beacons <dir>]                       —— 整区睡:员工线先睡,总控最后睡,逐条报 睡了 / 跳过 + 原因。
+# line-sleep --auto [--dry-run] [--json] [--max N] [--roles a,b] [--root <dir>] [--beacons <dir>]             —— 自动睡(B264 第 3 步,v4.92):闲满阈值的线按整区睡的守卫睡,书签 by=auto。
+#   设置 = ~/.config/controller-staff/sleep.json(看板 collector 与 ws-sweep 读同一份;测试用 CS_SLEEP_CONFIG=<文件> 顶替;缺文件 / 缺键用缺省):
+#     auto_sleep_days 3(闲几天算够闲,可写小数)· expire_days 30(看板过期用,本脚本不读)· mode list|on(缺省 list:只出名单,一条不睡 = 强制 --dry-run)
+#     · max_per_round 5(一轮最多睡几条;--max 覆盖,ws-sweep 跨工作区传剩余额度)· gap_seconds 10(真睡两条之间隔几秒,免 CPU 尖峰)
+#   闲置 = 花名册 transcript 列的 idle 分钟数(最后一条 user / assistant 消息距今:人最后一次输入与它自己最后一次活动取较晚的,B28 同源)。
+#   守卫 = 整区睡的 a b c d 全挡(跳过并记原因)+ 不在 tmux / bg / 两活 / 调用者自己照拒 + 「不自动睡」标记:
+#     <信标>/<角色>/keep-awake(总控 <信标>/controller.keep-awake)空文件在 ⇒ 永不自动睡(why=keep-awake;手动睡不受它管)。
+#   结果另有:awake(没闲够,why=not-idle-enough)· skipped why=round-cap(「排第 k,本轮只睡前 N 条」,下轮再看)· why=idle-unknown(读不到闲置)。每条带 idle_min。
+#   v4.94:区内员工线按闲置从长到短排(闲得最久的先睡),总控仍最后;--roles a,b 只看这几个角色(ws-sweep 全盘排好名次后逐区真睡用)。
+#   mode=on 真睡时每睡一条在本区当日流水记「HH:MM · 自动睡 · <角色> · 闲 N.N 天 · …」;只出名单时磁盘零改动。
+# 一家子(v4.99,用户 12-09 裁「不存在给父线 sleep、其他附属线不 sleep 的行为」):父线 + 它醒着的附属线(岔自 <父>:附属线信标先、工单后;
+#   都没写 ⇒ 谁的信标 `## branches` 节登记了它 —— 与看板 collector branched_from / 侧栏 parentOf 同一个判法;更深的旧线一并算,深的先睡)是一个整体:
+#   · 手动睡父线、它有醒着的附属线 ⇒ 先问(result confirm,why=branches-awake,原因列出名字;加 --yes = 确认),确认后附属线先睡、父线最后;
+#     预检里任何一条被挡(正在跑 / 草稿 / 后台活 / 定时唤醒 / 不在 tmux …)⇒ 整组都不睡,父线 refused why=family-blocked(退出 22),逐条报谁、为什么;
+#     附属线的「工单未交付」不挡(列在确认里,确认即算数)。真睡时一条附属线没睡下 ⇒ 停,父线与其余不动(退出 23,why=family-partial)。没有附属线 ⇒ 行为不变。
+#   · 整区睡:附属线排在父线前;父线轮到时还有附属线醒着(被跳过)⇒ 父线也跳过,why=branch-awake。
+#   · 自动睡:父线本轮开始时还有醒着的附属线(不论交没交付)⇒ 跳过,why=branch-awake,原因列名字;附属线自己照常判,可以先睡;父线下一轮再判。
+#   · 唤醒不联动(Wake 父线不带醒附属线)。书签多一个字段 family(附属线随父线睡时 = 父角色)。
+# 睡 = 守卫 → 写书签 → 会话正常退出(/exit;走 line-close --sleep,不 kill、不手打别的键)。进程没了,对话文件留在盘上;看板照样列出这条线(灰色),点 Wake 照书签接回。
+# 来源:用户 12-09 定「状态只有醒着 / 睡着」「单个会话可以睡,整个工作区也可以一键睡」;方案在维护者内部笔记里。
+# 不睡守卫(跳过 / 拒绝时逐条写原因):
+#   a 正在跑一轮(注册表 status 不是 idle;status=shell = 闲着但挂后台 shell,不算 a,归 c)                 —— 单条:拒(退出 7) · 整区:跳过
+#   b 输入框有没发出的草稿(判法同 line-clear B83)          —— 单条:拒(退出 9) · 整区:跳过
+#   c 挂着后台进程(claude 名下 Bash 工具起的 shell)或定时唤醒(ScheduleWakeup 未到期 · 会话里 CronCreate 多于 CronDelete)
+#                                                          —— 单条:提示,不带 --yes 不睡(退出 20,磁盘零改动)· 整区:跳过
+#   d 有人在等它回报:员工线工单未交付(state 不是 delivered / paused / archived / closed / cancelled,也不是明写待命 / 无在途工单,v4.95);总控 = 有醒着的员工线工单未交付
+#                                                          —— 同 c
+#   p 不在 tmux 窗格里的会话(用户自己终端开的、bg 会话)⇒ 拒,说明要人在那个终端里 /exit(退出 6)
+#   调用者自己(本命令是从这条线的 Bash 里跑的)⇒ 拒(退出 21):自己没法在跑命令的同时 /exit
+# 书签:<信标>/<角色>/asleep.json(总控:<信标>/controller.asleep.json,不建 controller/ 目录,免得被当成员工角色)。字段:
+#   role · name(会话名)· tmux(tmux 会话名)· session_id · cwd · slept_at(ISO 时间)· slept_epoch · order_state · order_title · by(manual | workspace | auto)· pid(睡前)· tool(line-sleep 版本)
+#   · idle_min(只 by=auto:睡时闲了几分钟)
+#   唤醒照它走(看板 Wake 用 session_id 接回;dispatch 往有书签的线派工 ⇒ 自动开线);唤醒成功后删。line-close 没把会话关下去 ⇒ 书签撤回。
+# 流水:<信标>/log-<今天>.md 追一行「睡 · <角色> · …」(整区睡另追一行汇总)。
+# --dry-run:只判,打印 would-sleep / 跳过原因,磁盘零改动。--json:最后一行打印一个 JSON 对象 {"ok","results":[{role,name,pid,result,reason,why,code,warnings,warn_codes}]}(看板用)。
+#   v4.91 原因码(why,字符串;同一退出码下的不同原因各有其码):not-found already-asleep two-live caller-self bg-session not-in-tmux pane-not-unique
+#   no-tmux-server busy draft no-input-box exit-mismatch typed-before-exit no-exit bg-dialog holder-busy holder-failed bookmark-write;
+#   警告码(warn_codes,与 warnings 同序;整区跳过 / 要确认时 why = 第一条的码):bg-procs bg-shell wakeup cron order-open staff-open。
+#   result ∈ slept · would-sleep · confirm(c / d 要确认,单条未带 --yes)· skipped · refused · failed · partial(claude 已退,持位窗格没清,书签留着)
+# 退出码(单条):0 睡了 / dry-run 可睡 · 2 找不到活会话(已睡?)· 3 同角色两活 · 4 用法 · 5 tmux 连不上 · 6 不在 tmux 窗格 / 窗格不唯一 · 7 不 idle · 9 草稿 / 无输入行
+#   · 10 打 /exit 时核对失败(没回车)· 11 claude 没退(书签已撤)· 12 / 13 claude 已退但持位窗格没清(书签留着,看 line-close 的提示)· 20 c / d 要确认(加 --yes)· 21 调用者自己
+#   · 22 一家子里有一条睡不了,整组没动 · 23 一家子睡到一半停了(先睡的附属线已睡,父线没动)
+#   整区:0(每条的结果在输出里)· 4 用法 · 5 自检失败
+# 测试:CS_TMUX_SOCKET 指到独立 tmux 服务器;LINE_SLEEP_REG=<目录> 顶替注册表(透传给 line-close 的 LINE_CLOSE_REG);LINE_SLEEP_NOW=<epoch> 顶替「现在」(c 的定时唤醒判到期)。
+# deps: sessions-here line-close
+set -u
+# v4.93:按字符截断(GNU cut -c 按字节切,会把汉字切成半个,坏字节进 stderr、书签与当日流水)
+ccut() { cut -c1-"$1" | iconv -c -f UTF-8 -t UTF-8 2>/dev/null || true; }
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P)
+. "$B/_platform.sh" || { echo "line-sleep: 缺平台小层 _platform.sh(应与本脚本同目录)" >&2; exit 5; }
+ME=$(cd "$(dirname "$0")" && pwd)   # 兄弟脚本经 $ME 调(实例 bin 是逐文件链接;缺链 ⇒ 落回解链目录)
+sib() { if [[ -x $ME/$1 ]]; then echo "$ME/$1"; else echo "$B/$1"; fi; }
+SH=$(sib sessions-here); LC=$(sib line-close)
+REG=${LINE_SLEEP_REG:-$HOME/.claude/sessions}; [[ -n ${LINE_SLEEP_REG:-} ]] && export LINE_CLOSE_REG=$LINE_SLEEP_REG
+VER=v4.100
+NOW=${LINE_SLEEP_NOW:-$(date +%s)}
+die() { local c=$1; shift; echo "line-sleep: $*" >&2; exit "$c"; }
+order_kv() {  # <文件> <键> → 值(markdown `- **键**: v` / `- 键: v`,或 JSON "键": "v")
+  local v; v=$(grep -m1 -E "^(- )?(\*\*)?$2(\*\*)?[:：]" "$1" 2>/dev/null | sed -E "s/^(- )?(\*\*)?$2(\*\*)?[:：][[:space:]]*//")
+  [[ -n $v ]] || v=$(grep -m1 -E "^[[:space:]]*\"$2\"[[:space:]]*:" "$1" 2>/dev/null | sed -E "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"?//; s/\",?[[:space:]]*\$//")
+  printf '%s' "$v"; }
+state_word() { order_kv "$1" state | grep -oE '^[A-Za-z_-]+' | tr A-Z a-z; }
+is_closed() { case $1 in delivered|paused|archived|closed|cancelled) return 0;; *) return 1;; esac; }
+# v4.95:待命不算未交付。state 明写待命(standby / idle / 待命 / 空闲 开头)或「无在途工单」;state 空时看 title(「(无在途工单)上一单见…」)。
+# 与看板 collector 的 IDLE_STATE / order_free 同一张表(两边各有单测;改一边就改另一边)。active / assigned / queued / 看不懂的写法照旧算未交付(宁可少睡)。
+IDLE_JQ='def idle: test("^[\\W\\x{FE0F}]*(?:(?:standby|idle)\\b|待命|空闲|(?:无|没有)在途工单)";"i"); ($s|idle) or (($s|test("^\\s*$")) and ($t|idle))'
+order_free() {  # <工单文件> → 0 = 手上没活(关单 is_closed,或明写待命 / 无在途工单)· 1 = 有活在身上
+  is_closed "$(state_word "$1")" && return 0
+  jq -en --arg s "$(order_kv "$1" state)" --arg t "$(order_kv "$1" title)" "$IDLE_JQ" >/dev/null 2>&1; }
+# 测试入口(v4.95):line-sleep --order-free <工单文件>… → 每个一行「free|open<TAB>文件」,不碰花名册、磁盘零改动
+if [[ ${1:-} == --order-free ]]; then shift; for f in "$@"; do order_free "$f" && printf 'free\t%s\n' "$f" || printf 'open\t%s\n' "$f"; done; exit 0; fi
+ALL=0; AUTO=0; MAXN=""; ONLYR=""; YES=0; DRY=0; JSON=0; ARG=""; SHARGS=(); ROOT=""; BEA=""
+while (( $# )); do case $1 in
+  --all) ALL=1;; --auto) AUTO=1; ALL=1;; --max) MAXN=${2:?}; [[ $MAXN =~ ^[0-9]+$ ]] || die 4 "--max 要非负整数"; shift;; --roles) ONLYR=",${2:?},"; shift;; --yes|-y) YES=1;; --dry-run) DRY=1;; --json) JSON=1;;
+  --root) ROOT=${2:?}; SHARGS+=(--root "$2"); shift;; --beacons) BEA=${2:?}; SHARGS+=(--beacons "$2"); shift;;
+  -h|--help) sed -n '2,/^set -u/{/^set -u/!p;}' "$0"; exit 0;;
+  -*) die 4 "未知选项 $1";; *) [[ -z $ARG ]] && ARG=$1 || die 4 "只收一个目标";; esac; shift; done
+(( ALL )) && [[ -n $ARG ]] && die 4 "--all / --auto 不带目标"
+[[ -n $ONLYR ]] && (( !AUTO )) && die 4 "--roles 只配 --auto"
+(( ALL )) || [[ -n $ARG ]] || die 4 "用法:line-sleep <角色|会话名|pid> [--yes] [--dry-run] [--json] [--root <dir>] · line-sleep --all [--dry-run] [--json] [--root <dir>]"
+sc=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --selfcheck 2>&1) || die 5 "花名册自检失败:$sc"
+WS=${sc#*root=}; WS=${WS%% beacons=*}; BD=${sc#* beacons=}; BD=${BD%% mode=*}   # v4.120:路径里可以有空格
+[[ -d $BD ]] || die 5 "信标目录解析失败:$sc"
+LCARGS=(--root "$WS" --beacons "$BD")
+
+reg() { jq -r ".$2 // empty" "$REG/$1.json" 2>/dev/null; }
+# 调用者:沿 $PPID 往上第一个有注册表的活 claude(本命令从某条线的 Bash 里跑 ⇒ 那条线);没有 ⇒ 空
+CALLER=""; _p=$PPID
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [[ -n $_p && $_p != 0 && $_p != 1 ]] || break
+  if [[ -f $REG/$_p.json ]] && plat_is_claude "$_p"; then CALLER=$_p; break; fi
+  _p=$(ps -o ppid= -p "$_p" 2>/dev/null | tr -d ' '); done
+
+order_file() { [[ $1 == controller ]] && return 1; [[ -s $BD/$1/assignment.md ]] && echo "$BD/$1/assignment.md"; }
+bookmark() { [[ $1 == controller ]] && echo "$BD/controller.asleep.json" || echo "$BD/$1/asleep.json"; }
+transcript() { [[ -n $1 ]] && find "$HOME/.claude/projects" -maxdepth 2 -name "$1.jsonl" 2>/dev/null | head -1; }
+jstr() { jq -Rn --arg s "$1" '$s'; }
+
+# c:后台进程(claude 直属的 Bash 工具 shell:argv 带 shell-snapshots/snapshot-;线 idle 时它们只可能是后台作业)· 定时唤醒(transcript 现读)
+guard_c() {  # <pid> <sid> → 每条一行「原因码<TAB>原因」;没有 ⇒ 空(v4.91:码给看板等调用方,文字照旧给人)
+  local pid=$1 sid=$2 n tr
+  n=$(ps -ax -o pid=,ppid=,args= 2>/dev/null | awk -v p="$pid" '$2==p && /shell-snapshots\/snapshot-/' | wc -l | tr -d ' ')
+  (( n > 0 )) && printf 'bg-procs\t%s\n' "挂着 $n 个后台进程(Bash 工具 run_in_background / Monitor;睡了就跟着结束)"
+  (( n == 0 )) && [[ $(reg "$pid" status) == shell ]] && printf 'bg-shell\t%s\n' "注册表报挂着后台 shell(status=shell;睡了就跟着结束)"
+  tr=$(transcript "$sid"); [[ -n $tr ]] || return 0
+  grep -E '"name":"(ScheduleWakeup|CronCreate|CronDelete)"' "$tr" 2>/dev/null | jq -r --argjson now "$NOW" '
+    (.timestamp // "" | sub("\\.[0-9]+Z$";"Z") | try fromdateiso8601 catch 0) as $t
+    | .message.content[]? | select(.type=="tool_use" and (.name=="ScheduleWakeup" or .name=="CronCreate" or .name=="CronDelete"))
+    | "\(.name) \($t) \(.input.delaySeconds // 0) \(.input.stop // false) \(.input.recurring // false) \(.input.durable // false)"' 2>/dev/null |
+  awk -v now="$NOW" '
+    $1=="ScheduleWakeup" { lastw=$2; due=$2+$3; stop=($4=="true") }
+    $1=="CronCreate" && $6!="true" && ($5=="true" || now-$2 < 7*86400) { cc++ }
+    $1=="CronDelete" { cd++ }
+    END { if (lastw && !stop && due > now) printf "wakeup\t挂着定时唤醒(ScheduleWakeup,%d 分钟后到期;睡了就不会再醒来跑)\n", int((due-now)/60)+1
+          if (cc > cd) printf "cron\t会话里建过 %d 个定时任务(CronCreate),只删了 %d 个(会话内的定时任务随会话结束而丢)\n", cc, cd+0 }'
+}
+# d:有人在等它回报
+guard_d() {  # <角色> → 每条一行「原因码<TAB>原因」
+  local r=$1 f w who x xf xs
+  if [[ $r != controller ]]; then
+    f=$(order_file "$r") || return 0; w=$(state_word "$f")
+    order_free "$f" && return 0
+    printf 'order-open\t%s\n' "工单未交付(state=${w:-无}:$(order_kv "$f" title | ccut 60)),总控在等它回报"
+  else
+    while IFS='|' read -r x xp _rest; do x=$(tr -d ' ' <<<"$x"); xp=$(tr -d ' ' <<<"$xp")
+      [[ -n $x && $x != controller && $xp =~ ^[0-9]+$ ]] || continue
+      [[ -n ${SLEPT_NOW:-} && " $SLEPT_NOW " == *" $x "* ]] && continue
+      xf=$(order_file "$x") || continue; xs=$(state_word "$xf"); order_free "$xf" && continue
+      printf 'staff-open\t%s\n' "员工线 $x 醒着、工单未交付(state=${xs:-无}),交付时要回报给总控"
+    done < <("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --list 2>/dev/null)
+  fi
+}
+lc_reason() {  # <line-close 退出码> → 短原因
+  case $1 in 2) echo "找不到活会话";; 3) echo "同角色多个活会话";; 5) echo "tmux 主服务器连不上";;
+    6) echo "不在 tmux 窗格里(或窗格 / 会话不唯一)";; 7) echo "正在跑一轮(不是 idle)";; 9) echo "输入框有没发出的草稿(或画面里没有输入框)";;
+    10) echo "打 /exit 时输入框对不上(有人同时在打?),没回车";; 11) echo "发了 /exit,claude 没退出";;
+    12) echo "claude 已退,持位窗格里还有别的进程,窗格没清";; 15) echo "发 /exit 前一刻输入框里有人打了字,一个字没打、没关";; 14) echo "claude 问后台任务怎么办(没确认 c),已按 Esc 收回,线照旧醒着";; 13) echo "claude 已退,清持位窗格失败";; *) echo "line-close 退出 $1";; esac; }
+
+lc_why() {  # <line-close 退出码> → 原因码(v4.91;同一退出码下不同原因由调用处细分)
+  case $1 in 2) echo not-found;; 3) echo two-live;; 5) echo no-tmux-server;; 6) echo pane-not-unique;; 7) echo busy;; 9) echo draft;;
+    10) echo exit-mismatch;; 11) echo no-exit;; 12) echo holder-busy;; 13) echo holder-failed;; 14) echo bg-dialog;; 15) echo typed-before-exit;; *) echo "line-close-$1";; esac; }
+wtext() { cut -f2- <<<"$1"; }   # 警告行 → 只要文字
+
+RESULTS=()   # 每条一个 JSON 对象
+add_result() {  # role name pid result reason code warnings(「码<TAB>文字」换行分隔) why
+  local w wc; w=$(printf '%s' "$7" | jq -Rsc 'split("\n") | map(select(length > 0) | (split("\t") | if length > 1 then .[1:] | join("\t") else .[0] end))')
+  wc=$(printf '%s' "$7" | jq -Rsc 'split("\n") | map(select(length > 0) | (split("\t") | if length > 1 then .[0] else "" end))')
+  RESULTS+=("$(jq -nc --arg role "$1" --arg name "$2" --arg pid "$3" --arg result "$4" --arg reason "$5" --argjson code "$6" --argjson warnings "$w" --argjson wc "$wc" --arg why "${8:-}" \
+    --arg idle "${CUR_IDLE:-}" '{role:$role,name:$name,pid:($pid|tonumber? // null),result:$result,reason:$reason,why:$why,code:$code,warnings:$warnings,warn_codes:$wc}
+      + (if $idle == "" then {} else {idle_min:($idle|tonumber)} end)')"); }
+say() { (( JSON )) && echo "$*" >&2 || echo "$*"; }
+
+sleep_one() {  # <目标> <by: manual|workspace> → 返回退出码(见文件头);结果进 RESULTS
+  local tgt=$1 by=$2 js rc pid role name sid cwd kind st warn hard out lrc bm tmp w t tm
+  js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$tgt" 2>/dev/null); rc=$?
+  if (( rc != 0 )) && [[ $tgt =~ ^[0-9]+$ ]] && [[ -f $REG/$tgt.json ]]; then   # pid:反查角色
+    role=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --role-of "$(reg "$tgt" cwd)" 2>/dev/null) && { js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$role" 2>/dev/null); rc=$?; }
+  fi
+  if (( rc != 0 )) && [[ ! $tgt =~ ^[0-9]+$ ]]; then   # 会话名:按花名册 name 列找
+    role=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} 2>/dev/null | awk -F' [|] ' -v n="$tgt" '!/^#/ && $NF==n {print $1}' | head -2)
+    [[ -n $role && $role != *$'\n'* ]] && { js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$role" 2>/dev/null); rc=$?; }
+  fi
+  if (( rc == 3 )); then add_result "$tgt" "" "" refused "同角色多个活会话(两活),不睡" 3 "" two-live; say "line-sleep: 拒绝 —— $tgt 同角色多个活会话"; return 3; fi
+  if (( rc != 0 )) || [[ -z $js ]]; then
+    bm=$(bookmark "$tgt"); w="找不到 $tgt 的活会话"; wy=not-found; [[ -f $bm ]] && { w="$tgt 已经睡着(书签 ${bm/#$HOME/\~})"; wy=already-asleep; }
+    add_result "$tgt" "" "" refused "$w" 2 "" "$wy"; say "line-sleep: 拒绝 —— $w"; return 2; fi
+  pid=$(jq -r .pid <<<"$js"); role=$(jq -r .role <<<"$js"); name=$(jq -r '.name // ""' <<<"$js"); sid=$(jq -r '.session_id // ""' <<<"$js")
+  cwd=$(jq -r '.cwd // ""' <<<"$js"); kind=$(jq -r '.kind // ""' <<<"$js"); st=$(jq -r '.state // ""' <<<"$js")
+  if [[ -n $CALLER && $pid == "$CALLER" ]]; then
+    add_result "$role" "$name" "$pid" refused "是调用者自己(本命令从这条线里跑的,没法一边跑命令一边 /exit)" 21 "" caller-self; say "line-sleep: 拒绝 —— $role 是调用者自己"; return 21; fi
+  if [[ $kind == bg || $kind == background ]]; then
+    add_result "$role" "$name" "$pid" refused "是后台(bg)会话,不在 tmux 窗格里 ⇒ 不归本命令;要睡就 claude stop / 在网页里关" 6 "" bg-session; say "line-sleep: 拒绝 —— $role 是 bg 会话"; return 6; fi
+  # a b p:line-close --dry-run 同一套闸(idle · 输入框 · 定位 pane);--force 只是让它不在「工单未结 / 常驻线」上停,那两条归下面 d 判
+  out=$("$LC" "$pid" --dry-run --force --sleep "${LCARGS[@]}" 2>&1); lrc=$?; DOUT=$out
+  if (( lrc != 0 )); then
+    hard=$(lc_reason "$lrc"); wy=$(lc_why "$lrc")
+    if (( lrc == 6 )) && grep -q '落在 0 个' <<<"$out"; then hard="不在 tmux 窗格里(用户自己终端开的?)⇒ 要人在那个终端里 /exit;本命令只睡 tmux 里的线"; wy=not-in-tmux; fi
+    (( lrc == 9 )) && grep -q '找不到 ❯ 输入行' <<<"$out" && wy=no-input-box
+    (( lrc == 9 )) && w=$(grep -o '❯ .*' <<<"$out" | head -1) && [[ -n $w ]] && hard="$hard:${w:0:80}"
+    add_result "$role" "$name" "$pid" "$( [[ $by != manual ]] && echo skipped || echo refused)" "$hard" "$lrc" "" "$wy"
+    say "line-sleep: $( [[ $by != manual ]] && echo 跳过 || echo 拒绝) —— $role($name,pid $pid):$hard"; return "$lrc"; fi
+  warn=$(guard_c "$pid" "$sid"; guard_d "$role")
+  if [[ -n $warn ]]; then
+    if [[ $by != manual ]]; then
+      add_result "$role" "$name" "$pid" skipped "$(wtext "$warn" | head -1)" 20 "$warn" "$(head -1 <<<"$warn" | cut -f1)"; say "line-sleep: 跳过 —— $role($name):$(wtext "$warn" | paste -sd';')"; return 20; fi
+    if (( !YES )); then
+      add_result "$role" "$name" "$pid" confirm "要确认:$(wtext "$warn" | head -1)" 20 "$warn" "$(head -1 <<<"$warn" | cut -f1)"
+      say "line-sleep: 要确认 —— $role($name):"; say "$(wtext "$warn" | sed 's/^/  · /')"; say "  确认还睡就加 --yes(磁盘没动)"; return 20; fi
+  fi
+  if (( DRY )); then add_result "$role" "$name" "$pid" would-sleep "" 0 "$warn"; say "line-sleep: 可睡 —— $role($name,pid $pid)${warn:+(带提示:$(wtext "$warn" | paste -sd';'))}"; return 0; fi
+  # 书签(先写;line-close 没把会话关下去就撤)
+  bm=$(bookmark "$role"); t=""; tm=""
+  of=$(order_file "$role") && t=$(order_kv "$of" title | ccut 200)
+  tm=$(sed -nE 's/^target=%[0-9]+ session=(.*) pid=[0-9]+ name=.*/\1/p' <<<"$DOUT" | head -1)   # line-close --dry-run 报的持位会话名
+  mkdir -p "$(dirname "$bm")" || { add_result "$role" "$name" "$pid" failed "建不了书签目录" 4 "" bookmark-write; return 4; }
+  tmp="$bm.tmp.$$"
+  jq -n --arg role "$role" --arg name "$name" --arg tmux "$tm" --arg sid "$sid" --arg cwd "$cwd" --arg at "$(date -Iseconds)" --argjson ep "$(date +%s)" \
+        --arg st "${of:+$(state_word "$of")}" --arg title "$t" --arg by "$by" --argjson pid "$pid" --arg tool "line-sleep $VER" --arg idle "$( [[ $by == auto ]] && echo "${CUR_IDLE:-}")" \
+        --arg fam "$( [[ ${FAMILY_OF:-} != "$role" ]] && echo "${FAMILY_OF:-}")" \
+    '{role:$role,name:$name,tmux:$tmux,session_id:$sid,cwd:$cwd,slept_at:$at,slept_epoch:$ep,order_state:$st,order_title:$title,by:$by,pid:$pid,tool:$tool}
+     + (if $idle == "" then {} else {idle_min:($idle|tonumber)} end) + (if $fam == "" then {} else {family:$fam} end)' > "$tmp" \
+    && mv -f "$tmp" "$bm" || { rm -f "$tmp"; add_result "$role" "$name" "$pid" failed "书签写不进 $bm" 4 "" bookmark-write; say "line-sleep: 失败 —— 书签写不进 $bm"; return 4; }
+  out=$("$LC" "$pid" --force --sleep $( [[ -n $warn ]] && echo --stop-bg) "${LCARGS[@]}" 2>&1); lrc=$?   # --stop-bg 只在 c / d 提示过且用户 --yes 确认后带(走到这里有 warn 必是单条 --yes)
+  if (( lrc == 0 )) && [[ $by == auto ]]; then
+    printf -- '- %s · 自动睡 · %s · 闲 %s 天 · %s · sid %s · 工单 %s · 书签 %s\n' "$(date +%H:%M)" "$role" "$(awk -v m="${CUR_IDLE:-0}" 'BEGIN{printf "%.1f", m/1440}')" "${name:--}" "${sid:0:8}" \
+      "$( [[ -n $of ]] && state_word "$of" || echo -)" "${bm#$WS/}" >> "$BD/log-$(date +%F).md"
+    add_result "$role" "$name" "$pid" slept "" 0 ""; say "line-sleep: ✓ $role($name)自动睡了 · 书签 ${bm/#$HOME/\~}"; return 0
+  elif (( lrc == 0 )); then
+    printf -- '- %s · 睡 · %s · %s · sid %s · 工单 %s · %s%s · 书签 %s\n' "$(date +%H:%M)" "$role" "${name:--}" "${sid:0:8}" "$( [[ -n $of ]] && state_word "$of" || echo -)" "$by" \
+      "${warn:+ · 确认后睡($(wtext "$warn" | paste -sd';'))}" "${bm#$WS/}" >> "$BD/log-$(date +%F).md"
+    add_result "$role" "$name" "$pid" slept "" 0 "$warn"; say "line-sleep: ✓ $role($name)睡了 · 书签 ${bm/#$HOME/\~} · 唤醒:看板 Wake,或 cd $(printf %q "$cwd") && claude --resume $sid"; return 0
+  elif (( lrc == 12 || lrc == 13 )); then
+    printf -- '- %s · 睡(半截:%s)· %s · %s · sid %s · 书签留着\n' "$(date +%H:%M)" "$(lc_reason "$lrc")" "$role" "${name:--}" "${sid:0:8}" >> "$BD/log-$(date +%F).md"
+    add_result "$role" "$name" "$pid" partial "$(lc_reason "$lrc")" "$lrc" "$warn" "$(lc_why "$lrc")"; say "line-sleep: 半截 —— $role:$(lc_reason "$lrc");书签留着。line-close 原话:"; say "$out"; return "$lrc"
+  else
+    rm -f "$bm"
+    add_result "$role" "$name" "$pid" "$( [[ $by != manual ]] && echo skipped || echo failed)" "$(lc_reason "$lrc")" "$lrc" "$warn" "$(lc_why "$lrc")"
+    say "line-sleep: 没睡 —— $role:$(lc_reason "$lrc")(书签已撤)"; say "$(tail -3 <<<"$out")"; return "$lrc"
+  fi
+}
+
+finish() { local rc=$1
+  (( JSON )) && printf '%s\n' ${RESULTS[@]+"${RESULTS[@]}"} | jq -sc --argjson rc "$rc" --arg ws "$WS" --argjson dry "$DRY" --arg auto "${AUTO_META:-}" \
+    '{ok:($rc==0),exit:$rc,workspace:$ws,dry_run:($dry==1),results:.} + (if $auto == "" then {} else {auto:($auto|fromjson)} end)'
+  exit "$rc"; }
+
+# ---- 一家子(v4.99):谁是谁的附属线 —— 与看板同一个判法:岔自(附属线信标先、工单后),都没写 ⇒ 谁的 `## branches` 节登记了它
+PARENT_RE='^[[:space:]]*([-*][[:space:]]*)?(\*\*)?岔自(\*\*)?[[:space:]]*(:|：)[[:space:]]*`?([A-Za-z0-9_.-]+)'
+declare -A PAR=()
+parent_of() {  # <角色> → 父角色;没有 ⇒ 空(结果缓存在 PAR)
+  local r=$1 f p=""
+  [[ -n ${PAR[$r]+x} ]] && { printf '%s' "${PAR[$r]}"; return 0; }
+  if [[ $r != controller ]]; then
+    for f in "$BD/$r/beacon.md" "$BD/$r/assignment.md"; do
+      [[ -f $f ]] || continue
+      p=$(head -80 "$f" | grep -m1 -E "$PARENT_RE" | sed -E "s/$PARENT_RE.*/\5/")
+      [[ -n $p ]] && break
+    done
+    if [[ -z $p ]]; then
+      for f in "$BD/controller.md" "$BD"/*/beacon.md; do
+        [[ -f $f ]] || continue
+        case $f in "$BD"/archive/*|"$BD"/story/*) continue;; esac
+        awk -v r="$r" 'BEGIN{pre="- "} /^## /{s=($0 ~ /^## branches/)} s && index($0, " · 岔出 " r " · ") && substr($0,1,2)==pre {f=1} END{exit !f}' "$f" || continue
+        [[ $f == "$BD/controller.md" ]] && p=controller || p=$(basename "$(dirname "$f")"); break
+      done
+    fi
+  fi
+  [[ $p == "$r" ]] && p=""
+  PAR[$r]=$p; printf '%s' "$p"; }
+# v4.100:花名册一次读完,下面整区睡复用(旧做法读两遍);自动睡不读 --list,只读便宜的 --idle(活会话 · 闲置 · 会话名),由它拼出同样的「角色 | pid」行
+if (( AUTO )); then
+  IDLEOUT=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --idle 2>/dev/null)
+  LISTOUT=$(awk -F'\t' 'NF >= 2 && $1 != "" { if (!($1 in p)) { o[++n] = $1; p[$1] = $2 } else p[$1] = p[$1] "," $2 } END { for (i = 1; i <= n; i++) print o[i] " | " p[o[i]] }' <<<"$IDLEOUT")
+else LISTOUT=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --list 2>/dev/null); fi
+LIVE=()   # 花名册上有活会话的角色(两活也算:它醒着)
+while IFS='|' read -r _r _p _rest; do _r=$(tr -d ' ' <<<"$_r"); _p=$(tr -d ' ' <<<"$_p"); [[ -n $_r && $_r != \#* && -n $_p && $_p != - ]] && LIVE+=("$_r"); done <<<"$LISTOUT"
+kids_awake() {  # <父> → 醒着的后代角色,一行一个,深的在前(旧的更深的线一并算;最多 4 层,环路截断)
+  local par=$1 lvl r c p out=() cur=("$1") next seen=" $1 "
+  for lvl in 1 2 3 4; do next=()
+    for r in ${LIVE[@]+"${LIVE[@]}"}; do [[ $seen == *" $r "* ]] && continue; p=$(parent_of "$r")
+      for c in "${cur[@]}"; do [[ -n $p && $p == "$c" ]] && { next+=("$r"); seen+="$r "; break; }; done; done
+    (( ${#next[@]} )) || break; out=("${next[@]}" ${out[@]+"${out[@]}"}); cur=("${next[@]}"); done
+  (( ${#out[@]} )) && printf '%s\n' "${out[@]}"; return 0; }
+role_of_target() {  # <角色|会话名|pid> → 角色;认不出 ⇒ 空(由 sleep_one 报错)
+  local t=$1 js r
+  js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$t" 2>/dev/null) && r=$(jq -r '.role // empty' <<<"$js" 2>/dev/null) && [[ -n $r ]] && { echo "$r"; return; }
+  if [[ $t =~ ^[0-9]+$ && -f $REG/$t.json ]]; then "$SH" ${SHARGS[@]+"${SHARGS[@]}"} --role-of "$(reg "$t" cwd)" 2>/dev/null; return; fi
+  r=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} 2>/dev/null | awk -F' [|] ' -v n="$t" '!/^#/ && $NF==n {print $1}' | head -2)
+  [[ -n $r && $r != *$'\n'* ]] && echo "$r"; }
+names_of() { local r js n o=(); for r in "$@"; do js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$r" 2>/dev/null); n=$(jq -r '.name // ""' <<<"$js" 2>/dev/null)
+  o+=("$r${n:+($n)}"); done; local IFS='、'; printf '%s' "${o[*]}"; }
+HARD_WARN='^(bg-procs|bg-shell|wakeup|cron)$'   # 一家子里这几种「后台活」挡整组;工单未交付(order-open / staff-open)只列进确认
+
+family_sleep() {  # <父角色> → 没有醒着的附属线 ⇒ 返回 99(调用方照旧单条睡);否则按上面的规矩做完并返回退出码
+  local par=$1 k x rc res wc blk="" dwarn="" pname kidsn
+  local -a kids PRE
+  mapfile -t kids < <(kids_awake "$par"); (( ${#kids[@]} )) || return 99
+  # 预检:附属线(深的先)与父线各按单条的闸 dry-run;--yes 只为让 c / d 不在预检里停,c 由下面判挡
+  local sDRY=$DRY sYES=$YES; DRY=1; YES=1; RESULTS=()
+  for k in "${kids[@]}" "$par"; do sleep_one "$k" manual >/dev/null 2>&1
+    x=${RESULTS[-1]}; res=$(jq -r .result <<<"$x")
+    if [[ $res != would-sleep ]]; then blk+="${blk:+;}$k:$(jq -r '.reason' <<<"$x")"; continue; fi
+    while IFS=$'\t' read -r wc w; do [[ -n $wc ]] || continue
+      if [[ $wc =~ $HARD_WARN ]]; then blk+="${blk:+;}$k:$w"; RESULTS[-1]=$(jq -c --arg w "$w" --arg c "$wc" '.result="refused" | .reason=$w | .why=$c | .code=20' <<<"$x")
+      else dwarn+="$wc"$'\t'"$k:$w"$'\n'; fi
+    done < <(jq -r '[.warn_codes, .warnings] | transpose[] | @tsv' <<<"$x")
+  done
+  PRE=("${RESULTS[@]}"); DRY=$sDRY; YES=$sYES; RESULTS=()
+  pname=$(jq -r '.name // ""' <<<"${PRE[-1]}"); kidsn=$(names_of "${kids[@]}")
+  local famj; famj=$(printf '%s\n' "${kids[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+  local kidrows=("${PRE[@]:0:${#kids[@]}}")
+  if [[ -n $blk ]]; then
+    add_result "$par" "$pname" "$(jq -r '.pid // ""' <<<"${PRE[-1]}")" refused "一家子里有睡不了的,整组都不睡($blk)" 22 "" family-blocked
+    RESULTS[-1]=$(jq -c --argjson f "$famj" '. + {family:$f}' <<<"${RESULTS[-1]}")
+    for x in "${kidrows[@]}"; do [[ $(jq -r .result <<<"$x") == would-sleep ]] && x=$(jq -c '.result="skipped" | .reason="一家子里有睡不了的,随整组不睡" | .why="family-blocked" | .code=22' <<<"$x"); RESULTS+=("$x"); done
+    say "line-sleep: 拒绝 —— $par 连同附属线 $kidsn:有睡不了的,整组都不睡"; say "$(tr ';' '\n' <<<"$blk" | sed 's/^/  · /')"; say "  (磁盘没动)"
+    return 22; fi
+  if (( !YES )); then
+    add_result "$par" "$pname" "$(jq -r '.pid // ""' <<<"${PRE[-1]}")" confirm "要确认:连同 ${#kids[@]} 条附属线一起睡:$kidsn" 20 \
+      "$(printf 'branches-awake\t连同 %s 条附属线一起睡:%s(附属线先睡,%s 最后)\n%s' "${#kids[@]}" "$kidsn" "$par" "$dwarn")" branches-awake
+    RESULTS[-1]=$(jq -c --argjson f "$famj" '. + {family:$f}' <<<"${RESULTS[-1]}"); RESULTS+=("${kidrows[@]}")
+    say "line-sleep: 要确认 —— $par 有 ${#kids[@]} 条醒着的附属线:$kidsn";
+    [[ -n $dwarn ]] && say "$(cut -f2- <<<"$dwarn" | sed '/^$/d; s/^/  · /')"
+    say "  连同它们一起睡就加 --yes(附属线先睡、$par 最后;磁盘没动)"; return 20; fi
+  if (( DRY )); then
+    add_result "$par" "$pname" "$(jq -r '.pid // ""' <<<"${PRE[-1]}")" would-sleep "" 0 "$dwarn"
+    RESULTS[-1]=$(jq -c --argjson f "$famj" '. + {family:$f}' <<<"${RESULTS[-1]}"); RESULTS+=("${kidrows[@]}")
+    say "line-sleep: 可睡 —— $par 连同附属线 $kidsn(附属线先睡,$par 最后)"; return 0; fi
+  # 真睡:附属线先(深的先),父线最后;中途一条没睡下 ⇒ 停
+  local done_k=() krows=()
+  FAMILY_OF=$par
+  for k in "${kids[@]}"; do sleep_one "$k" manual; rc=$?; krows+=("${RESULTS[-1]}"); unset 'RESULTS[-1]'
+    if (( rc != 0 )); then
+      add_result "$par" "$pname" "$(jq -r '.pid // ""' <<<"${PRE[-1]}")" failed "附属线 $k 没睡下($(jq -r .reason <<<"${krows[-1]}")),$par 与其余没动${done_k[*]:+;已睡的:${done_k[*]}}" 23 "" family-partial
+      RESULTS[-1]=$(jq -c --argjson f "$famj" '. + {family:$f}' <<<"${RESULTS[-1]}"); RESULTS+=("${krows[@]}")
+      printf -- '- %s · 一家子睡(停在 %s)· %s · 已睡 %s · 父线没动\n' "$(date +%H:%M)" "$k" "$par" "${done_k[*]:-无}" >> "$BD/log-$(date +%F).md"
+      FAMILY_OF=""; return 23; fi
+    done_k+=("$k"); done
+  FAMILY_OF=""
+  sleep_one "$par" manual; rc=$?
+  RESULTS[-1]=$(jq -c --argjson f "$famj" '. + {family:$f}' <<<"${RESULTS[-1]}"); RESULTS+=("${krows[@]}")
+  printf -- '- %s · 一家子睡 · %s 连同附属线 %s · 父线%s\n' "$(date +%H:%M)" "$par" "${done_k[*]}" "$( (( rc == 0 )) && echo 睡了 || echo "没睡下(退出 $rc)")" >> "$BD/log-$(date +%F).md"
+  return $rc; }
+
+if (( !ALL )); then
+  T_ROLE=$(role_of_target "$ARG")
+  if [[ -n $T_ROLE ]]; then family_sleep "$T_ROLE"; rc=$?; (( rc == 99 )) || finish $rc; fi
+  sleep_one "$ARG" manual; finish $?; fi
+
+keepawake() { [[ $1 == controller ]] && echo "$BD/controller.keep-awake" || echo "$BD/$1/keep-awake"; }
+
+if (( AUTO )); then   # B264 第 3 步:自动睡
+  CFG=${CS_SLEEP_CONFIG:-$HOME/.config/controller-staff/sleep.json}
+  cfg() { local v; v=$(jq -r --arg k "$1" 'if type == "object" then .[$k] // empty else empty end' "$CFG" 2>/dev/null); printf '%s' "${v:-$2}"; }
+  ADAYS=$(cfg auto_sleep_days 3); [[ $ADAYS =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v d="$ADAYS" 'BEGIN{exit !(d > 0)}' || ADAYS=3
+  AMODE=$(cfg mode list); [[ $AMODE == on ]] || AMODE=list
+  AMAX=${MAXN:-$(cfg max_per_round 5)}; [[ $AMAX =~ ^[0-9]+$ ]] || AMAX=5
+  AGAP=$(cfg gap_seconds 10); [[ $AGAP =~ ^[0-9]+$ ]] || AGAP=10
+  THR=$(awk -v d="$ADAYS" 'BEGIN{printf "%d", d*1440 + 0.5}'); (( THR >= 1 )) || THR=1
+  [[ $AMODE == on ]] || DRY=1
+  AUTO_META=$(jq -nc --arg m "$AMODE" --argjson d "$ADAYS" --argjson t "$THR" --argjson x "$AMAX" --argjson g "$AGAP" --arg c "${CFG/#$HOME/\~}" --argjson cf "$([[ -f $CFG ]] && echo true || echo false)" \
+    '{mode:$m,auto_sleep_days:$d,threshold_min:$t,max:$x,gap_seconds:$g,config:$c,config_found:$cf}')
+  ROLES=(); CTRL=""; SLEPT_NOW=""; NDONE=0; NCAP=0; FIRST=1; declare -A AJS=() AIM=()
+  while IFS='|' read -r r p _rest; do r=$(tr -d ' ' <<<"$r"); p=$(tr -d ' ' <<<"$p"); [[ -n $r && $p != - ]] || continue
+    [[ -z $ONLYR || $ONLYR == *",$r,"* ]] || continue
+    if [[ ! $p =~ ^[0-9]+$ ]]; then add_result "$r" "" "" skipped "同角色多个活会话(两活:$p)" 3 "" two-live; continue; fi
+    [[ $r == controller ]] && CTRL=$r || ROLES+=("$r")
+  done <<<"$LISTOUT"
+  # v4.100 先便宜后贵:闲置 / 会话名一次读完(sessions-here --idle,与 --json 的 transcript 列 idle<N>m 同口径);
+  # 全套 --json(权限、消息条数)只给读不到闲置的线现取,守卫只给闲够阈值的线跑(sleep_one 自己取)。
+  declare -A ANM=() APD=()
+  while IFS=$'\t' read -r r p im nm; do [[ -n $r ]] || continue; AIM[$r]=$im; ANM[$r]=$nm; APD[$r]=$p; done \
+    <<<"$IDLEOUT"
+  if (( ${#ROLES[@]} > 1 )); then
+    mapfile -t ROLES < <(for r in "${ROLES[@]}"; do printf '%s\t%s\n' "${AIM[$r]:--1}" "$r"; done | sort -t$'\t' -s -k1,1nr | cut -f2)
+  fi
+  auto_one() { local r=$1 js tr im rc
+    CUR_IDLE=""
+    im=${AIM[$r]:-}
+    if [[ -z $im ]]; then AJS[$r]=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$r" 2>/dev/null); js=${AJS[$r]}; tr=$(jq -r '.transcript // ""' <<<"$js" 2>/dev/null)
+      im=$(grep -oE 'idle[0-9]+m' <<<"$tr" | grep -oE '[0-9]+' | head -1); AIM[$r]=$im   # --idle 漏了它(刚起 / 刚退)⇒ 按旧路读
+    else js=$(jq -nc --arg n "${ANM[$r]:-}" --arg p "${APD[$r]:-}" '{name:$n,pid:($p|tonumber? // null)}'); fi
+    CUR_IDLE=$im
+    local ka; ka=$(keepawake "$r")   # v4.94:标记先看 —— 标了的线不论闲多久都显示「不自动睡」
+    if [[ -e $ka ]]; then add_result "$r" "$(jq -r '.name // ""' <<<"$js" 2>/dev/null)" "$(jq -r '.pid // ""' <<<"$js" 2>/dev/null)" skipped "标了不自动睡(${ka#$WS/})" 0 "" keep-awake; say "line-sleep: 跳过 —— $r 标了不自动睡"; return 1; fi
+    if [[ -z $im ]]; then add_result "$r" "$(jq -r '.name // ""' <<<"$js" 2>/dev/null)" "$(jq -r '.pid // ""' <<<"$js" 2>/dev/null)" skipped "读不到闲置时长(transcript 列:${tr:-无})" 0 "" idle-unknown; return 1; fi
+    if (( im < THR )); then add_result "$r" "$(jq -r '.name // ""' <<<"$js")" "$(jq -r '.pid' <<<"$js")" awake "闲 ${im} 分钟,没到 ${THR} 分钟" 0 "" not-idle-enough; return 1; fi
+    local ks; ks=$(kids_awake "$r")   # v4.99:父线本轮开始时还有醒着的附属线 ⇒ 跳过(不占额度),附属线都睡了 / 关了再判
+    if [[ -n $ks ]]; then mapfile -t _k <<<"$ks"; add_result "$r" "$(jq -r '.name // ""' <<<"$js")" "$(jq -r '.pid' <<<"$js")" skipped "附属线还醒着:$(names_of "${_k[@]}")(一家子一起睡;它们睡了或关了,下一轮再判)" 0 "" branch-awake
+      RESULTS[-1]=$(jq -c --argjson f "$(printf '%s\n' "${_k[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" '. + {family:$f}' <<<"${RESULTS[-1]}"); say "line-sleep: 跳过 —— $r 还有醒着的附属线 ${_k[*]}"; return 1; fi
+    if (( NDONE >= AMAX )); then NCAP=$((NCAP+1)); add_result "$r" "$(jq -r '.name // ""' <<<"$js")" "$(jq -r '.pid' <<<"$js")" skipped "排第 $((NDONE+NCAP)),本轮只睡前 $AMAX 条" 0 "" round-cap; return 1; fi
+    (( !DRY && !FIRST && AGAP > 0 )) && sleep "$AGAP"
+    sleep_one "$r" auto; rc=$?
+    if (( rc == 0 )); then NDONE=$((NDONE+1)); SLEPT_NOW="$SLEPT_NOW $r"; (( DRY )) || FIRST=0; fi
+    return $rc; }
+  for r in ${ROLES[@]+"${ROLES[@]}"}; do auto_one "$r"; done
+  [[ -n $CTRL ]] && auto_one controller
+  CUR_IDLE=""
+  ns=0; nk=0; na=0; for x in ${RESULTS[@]+"${RESULTS[@]}"}; do case $(jq -r .result <<<"$x") in slept|would-sleep) ns=$((ns+1));; awake) na=$((na+1));; *) nk=$((nk+1));; esac; done
+  say "line-sleep: 自动睡($AMODE · 阈值 $ADAYS 天 · 额度 $AMAX)—— $( (( DRY )) && echo 会睡 || echo 睡了) $ns 条 · 跳过 $nk 条 · 没闲够 $na 条"
+  finish 0
+fi
+
+# 整区睡:员工线先(花名册顺序),总控最后;每条的结果逐条列出
+ROLES=(); CTRL=""; SLEPT_NOW=""
+while IFS='|' read -r r p _rest; do r=$(tr -d ' ' <<<"$r"); p=$(tr -d ' ' <<<"$p"); [[ -n $r ]] || continue
+  if [[ $p == - ]]; then continue; fi
+  if [[ ! $p =~ ^[0-9]+$ ]]; then add_result "$r" "" "" skipped "同角色多个活会话(两活:$p)" 3 "" two-live; say "line-sleep: 跳过 —— $r 两活($p)"; continue; fi
+  [[ $r == controller ]] && CTRL=$r || ROLES+=("$r")
+done <<<"$LISTOUT"
+depth_of() { local r=$1 n=0 p; while p=$(parent_of "$r"); [[ -n $p && $n -lt 6 ]]; do n=$((n+1)); r=$p; done; echo $n; }
+if (( ${#ROLES[@]} > 1 )); then   # v4.99:附属线排在父线前(深的先;同深度保持花名册顺序)
+  mapfile -t ROLES < <(for r in "${ROLES[@]}"; do printf '%s\t%s\n' "$(depth_of "$r")" "$r"; done | sort -t$'\t' -s -k1,1nr | cut -f2)
+fi
+ws_one() {  # <角色> → 整区睡一条;它还有附属线醒着(被跳过)⇒ 它也跳过
+  local r=$1 k left=() js
+  while IFS= read -r k; do [[ -n $k && " $SLEPT_NOW " != *" $k "* ]] && left+=("$k"); done < <(kids_awake "$r")
+  if (( ${#left[@]} )); then js=$("$SH" ${SHARGS[@]+"${SHARGS[@]}"} --json "$r" 2>/dev/null)
+    add_result "$r" "$(jq -r '.name // ""' <<<"$js" 2>/dev/null)" "$(jq -r '.pid // ""' <<<"$js" 2>/dev/null)" skipped "附属线还醒着:$(names_of "${left[@]}")(一家子一起睡,父线不先睡)" 0 "" branch-awake
+    say "line-sleep: 跳过 —— $r 还有醒着的附属线 ${left[*]}"; return 20; fi
+  sleep_one "$r" workspace; }
+for r in ${ROLES[@]+"${ROLES[@]}"}; do ws_one "$r"; rc=$?; (( rc == 0 )) && SLEPT_NOW="$SLEPT_NOW $r"; done
+[[ -n $CTRL ]] && ws_one controller
+ns=0; nk=0; for x in ${RESULTS[@]+"${RESULTS[@]}"}; do case $(jq -r .result <<<"$x") in slept|would-sleep) ns=$((ns+1));; *) nk=$((nk+1));; esac; done
+(( DRY )) || (( ns + nk == 0 )) || printf -- '- %s · 整区睡 · 睡了 %d 条 · 跳过 %d 条%s\n' "$(date +%H:%M)" "$ns" "$nk" \
+  "$(for x in ${RESULTS[@]+"${RESULTS[@]}"}; do jq -r 'select(.result!="slept") | " · \(.role):\(.reason)"' <<<"$x"; done | tr -d '\n' | ccut 600)" >> "$BD/log-$(date +%F).md"
+say "line-sleep: 整区$( (( DRY )) && echo '(dry-run)')—— $( (( DRY )) && echo 可睡 || echo 睡了) $ns 条 · 跳过 $nk 条"
+finish 0

@@ -1,0 +1,193 @@
+#!/bin/bash
+# line-clear <角色|会话名|claude pid> [--force] [--dry-run] [--delivered "<核验备注>" [--no-clear]] —— 清一条线的唯一入口(v4.24 B70,用户 10-23 裁)。
+# 事故:10-22 22:44 `send-keys -t "=$T:"` 里 T 为空 ⇒ "=:" ⇒ tmux 不报错、发给当前活跃窗口,/clear 落到用户正在用的另一条线;
+#       10-23 15:42 手工按 %id 清 fix2,输入框里有一行未发草稿,/clear 追加在草稿后发出。
+# 每步不成立即拒绝(退出码见末尾),不猜、不自动清草稿:
+#   1 定位 claude pid:纯数字 = pid;否则先 sessions-here --pid <角色>(当前工作区),再按注册表 name 全机精确匹配;0 / >1 ⇒ 拒绝并列候选
+#   2 定位 pane:主服务器 list-panes -a,对每个 pane_pid 的 pstree -p 精确匹配 (<pid>);按 pane id 去重(view-* 组会话共享 pane);≠1 ⇒ 拒绝;
+#     注册表 tmux 字段里的 %id 与之不符 ⇒ 拒绝
+#   3 闸:注册表 status 必须 idle;工单闸(v4.26 O1):目标线 <beacons>/<角色>/assignment.md 的 state 不是 delivered / archived / closed / cancelled
+#     (有工单却没有 state 行也算未结;没有工单 / 空单放行)⇒ 打印 title 与 state 后拒绝,--force 放行 —— 交付了就先把 state 改 delivered;非 head 区常驻线(fix1/fix2/monitor/csb-standby、intake-standby 且 cwd 在 head 根下,见 in_head)要 --force,
+#     不带时打印该线最近一条用户消息时间与 ctx% 后拒绝;输入框有未发草稿 ⇒ 原文打印那行、拒绝
+#   4 发送:只用 send-keys -t %<id>;先打 /clear(-l),核输入框正好是 /clear 才回车;--dry-run 打印 target 后止步
+#   5 核验(3 s):注册表 sessionId 换新、新 transcript 有 /clear 命令且没有别的用户文字、老 transcript 末条对话未变(元数据行不算)、输入框为空
+#   6 流水:<beacons>/log-<今天>.md 追一行(找不到工作区信标则只打印)
+# 主服务器 socket = $CS_TMUX_SOCKET(本区会话里由 unset-tmux-for-bash 导出)> /tmp/tmux-$UID/default;⛔ 不读 TMUX_TMPDIR(会话里被改到空目录)。
+# 测试:CS_TMUX_SOCKET=/tmp/tmux-$UID/b70test 指到独立服务器;LINE_CLEAR_ASSIGN=<文件> 顶替目标线的 assignment.md(只测工单闸)。
+# 收单(B77 并 B23,2026-11-12):--delivered "<一句核验备注>" = 总控核过交付 ⇒ 先把该线 assignment.md 的 state 行原地改成
+#   `delivered <日期 时:分>(<备注>)`(行前缀原样保留,其余行不动;写临时文件再 rename),流水追一行,再照常走 2–6 步;加 --no-clear 只翻 state 不清线
+#   (不碰 tmux;线已不在时按角色名找 $PWD 所在工作区的 _beacons/<角色>/assignment.md)。已是 delivered / archived / closed / cancelled ⇒ 不重写,照常往下;
+#   没有工单 / 没有 state 行 / 备注为空或含换行 ⇒ 拒绝(12 / 4),不造行、不猜。--dry-run 只打印将写的那一行,不落盘。
+#   ⚠️ 翻的是「现在装着的那张单」:dispatch 对脏线先装了新单再要求清线的场合(退出 2)别用它(会把新单标成 delivered),那里用 --force。
+set -u
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P)   # B173 第 1 期 d(2026-11-14):解链后 source 平台小层;/proc、pstree、tmux 路径走小层,本文件不用 bash 4 写法(macOS 只有 bash 3.2)
+. "$B/_platform.sh" || { echo "line-clear: 缺平台小层 _platform.sh(应与本脚本同目录)" >&2; exit 5; }
+TMUX_BIN=$(plat_tmux_bin)
+SOCK=${CS_TMUX_SOCKET:-/tmp/tmux-$(id -u)/default}
+T() { "$TMUX_BIN" -S "$SOCK" "$@"; }
+REG=${LINE_CLEAR_REG:-$HOME/.claude/sessions}
+STANDBY="fix1-standby fix2-standby monitor-standby csb-standby intake-standby"   # B271 附:csb / intake 两条常驻线(head 区 CLAUDE.md §命名)
+# head 区常驻线判据(v4.84,12-01 head 改名 platform-ws 后旧写法 */controller-staff/* 永不成立):cwd 解链后落在 head 根下才算;
+# 根 = $CS_HEAD_ROOT(测试 / 再改名时顶替)> ~/platform-ws;旧名 ~/controller-staff/ 是软链,解链即同根,字面也认(软链拆后的老注册表)。
+HEAD_ROOT=${CS_HEAD_ROOT:-$HOME/platform-ws}
+in_head() { local c=$1 h r; [[ -n $c ]] || return 1; h=$(cd "$HEAD_ROOT" 2>/dev/null && pwd -P) || h=$HEAD_ROOT; r=$(cd "$c" 2>/dev/null && pwd -P) || r=$c
+  [[ $r == "$h"/* || $c == "$HEAD_ROOT"/* || $c == "$HOME/controller-staff/"* ]]; }
+die() { local c=$1; shift; echo "line-clear: 拒绝 —— $*" >&2; exit "$c"; }
+FORCE=0; DRY=0; ARG=""; DELIV=0; NOTE=""; NOCLEAR=0
+while (( $# )); do a=$1; shift; case $a in --force) FORCE=1;; --dry-run) DRY=1;; -h|--help) sed -n '2,/^set -u/{/^set -u/!p;}' "$0"; exit 0;;
+  --delivered) (( $# )) || die 4 "--delivered 后面要跟一句核验备注"; DELIV=1; NOTE=$1; shift;;
+  --delivered=*) DELIV=1; NOTE=${a#--delivered=};;
+  --no-clear) NOCLEAR=1;;
+  -*) die 4 "未知选项 $a";; *) [[ -z $ARG ]] && ARG=$a || die 4 "只收一个目标";; esac; done
+[[ -n $ARG ]] || die 4 "用法:line-clear <角色|会话名|claude pid> [--force] [--dry-run] [--delivered \"<核验备注>\" [--no-clear]]"
+if (( DELIV )); then
+  NOTE=$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$NOTE")
+  [[ -n $NOTE && $NOTE != -* ]] || die 4 "--delivered 的备注为空或像个选项(「${NOTE}」)—— 写一句你核了什么"
+  [[ $NOTE != *$'\n'* ]] || die 4 "--delivered 的备注不能含换行"
+fi
+(( NOCLEAR && !DELIV )) && die 4 "--no-clear 只和 --delivered 连用"
+reg() { jq -r ".$2 // empty" "$REG/$1.json" 2>/dev/null; }
+live() { [[ -f $REG/$1.json ]] && plat_is_claude "$1"; }
+
+# B214 第二步(2026-11-20):cwd → 角色。有 <信标>/roles.tsv 先按表取最长前缀(工位可以在 <根>/lines/<角色>/),查不到再走「根下第一段」。
+# 旧写法只看第一段:lines 布局下会去找 _beacons/lines/assignment.md ⇒ 当成「无工单」把没结的单放行。ROLE_DIR = 表里登记的目录(第一段那条路为空)。
+role_of_cwd() {  # <cwd> <工作区根> <信标目录> → 打印角色;不在根下 ⇒ 返回 1
+  local c=$1 root=$2 bd=$3 r d x best="" bl=0; ROLE_DIR=""
+  if [[ -f $bd/roles.tsv ]]; then
+    while IFS=$'\t' read -r r d; do [[ -z $r || $r == \#* || -z $d ]] && continue; d=${d/#\~/$HOME}
+      for x in "$d" "$([[ -d $d ]] && cd "$d" 2>/dev/null && pwd -P)"; do [[ -n $x ]] || continue
+        if [[ ( $c == "$x" || $c == "$x"/* ) && ${#x} -gt $bl ]]; then best=$r; bl=${#x}; ROLE_DIR=$x; fi; done
+    done < "$bd/roles.tsv"
+    [[ -n $best ]] && { echo "$best"; return 0; }
+  fi
+  [[ $c != "$root" && $c == "$root"/* ]] || return 1
+  r=${c#"$root"/}; echo "${r%%/*}"; }
+
+# 1 pid
+if [[ $ARG =~ ^[0-9]+$ ]]; then PID=$ARG; live "$PID" || die 2 "pid $PID 不是活的 claude(或无注册表)"
+else
+  PID=$("$B/sessions-here" --pid "$ARG" 2>/dev/null); rc=$?
+  (( rc == 3 )) && die 3 "角色 $ARG 有多个活会话:$("$B/sessions-here" 2>/dev/null | grep -E "^$ARG \|")"
+  if (( rc != 0 )) || [[ ! $PID =~ ^[0-9]+$ ]]; then
+    PID=""; cands=()
+    for f in "$REG"/*.json; do p=$(basename "$f" .json); [[ $p =~ ^[0-9]+$ ]] && live "$p" && [[ $(reg "$p" name) == "$ARG" ]] && cands+=("$p"); done
+    (( ${#cands[@]} == 0 && DELIV && NOCLEAR )) && cands=("")   # 只收单不清线:线可以已经不在,下面按角色名找工单
+    (( ${#cands[@]} == 1 )) && PID=${cands[0]}
+    (( ${#cands[@]} == 0 )) && die 2 "找不到角色或会话名 = $ARG 的活会话(sessions-here 花名册:$("$B/sessions-here" 2>/dev/null | awk -F' [|] ' '!/^#/{printf "%s/%s ", $1, $NF}'))"
+    (( ${#cands[@]} > 1 )) && die 3 "会话名 $ARG 对应多个活会话:$(for p in "${cands[@]}"; do printf '%s(%s) ' "$p" "$(reg "$p" cwd)"; done)"
+  fi
+fi
+NAME=$(reg "$PID" name); CWD=$(reg "$PID" cwd); SID0=$(reg "$PID" sessionId)
+bdir=${CWD:-$PWD}; while [[ $bdir != / && ! -d $bdir/_beacons ]]; do bdir=$(dirname "$bdir"); done
+AS=${LINE_CLEAR_ASSIGN:-}
+if [[ -z $AS && -d $bdir/_beacons && -n $CWD && $CWD != "$bdir" ]]; then r=$(role_of_cwd "$CWD" "$bdir" "$bdir/_beacons") && AS=$bdir/_beacons/$r/assignment.md; fi
+
+# 收单(--delivered;B77):翻 state,不带 --no-clear 则继续往下清线
+if (( DELIV )); then
+  if [[ -z $PID ]]; then   # 只在 --no-clear 且线不在时走到这里
+    [[ -n $AS ]] || { [[ $ARG != */* && -d $bdir/_beacons/$ARG ]] && AS=$bdir/_beacons/$ARG/assignment.md; }
+    [[ -n $AS ]] || die 2 "找不到角色或会话名 = $ARG 的活会话,${bdir/#$HOME/\~}/_beacons/ 下也没有 $ARG/ —— 线不在时请用角色名(fix1 / monitor …)并在该工作区里跑"
+  fi
+  [[ -n $AS && -s $AS ]] || die 12 "收单失败:${NAME:-$ARG} 没有工单可收(${AS:-这条线不在员工目录里}${AS:+ 不存在或为空})"
+  AS=$(readlink -f "$AS")
+  sn=$(grep -n -m1 -E '^(- )?(\*\*)?state(\*\*)?:' "$AS" | cut -d: -f1)
+  [[ -n $sn ]] || die 12 "收单失败:$AS 里没有 state 行,不替你造 —— 先看这张单是不是坏了"
+  sl=$(sed -n "${sn}p" "$AS"); sw=$(sed -E 's/^(- )?(\*\*)?state(\*\*)?:[[:space:]]*//' <<<"$sl" | grep -oE '^[A-Za-z_-]+' | tr A-Z a-z)
+  case $sw in
+    delivered|archived|closed|cancelled) echo "line-clear: 收单:已是 $sw,不重写(第 $sn 行:$sl)";;
+    *) newv="delivered $(date '+%F %H:%M')($NOTE)"
+       if (( DRY )); then echo "line-clear: 收单(--dry-run,未落盘):$AS 第 $sn 行 state ${sw:-无} → $newv"
+       else
+         tmp="$AS.lc-tmp.$$"; cp -p -- "$AS" "$tmp" 2>/dev/null || die 12 "收单失败:建不了临时文件(${AS%/*} 不可写?),原文件未动"   # cp -p:权限随原文件
+         if LC_SN=$sn LC_NEW=$newv perl -CSD -Mutf8 -pe 'BEGIN{ $n=$ENV{LC_SN}; $v=$ENV{LC_NEW}; utf8::decode($v) } if ($. == $n) { s/^((?:- )?(?:\*\*)?state(?:\*\*)?:[ \t]*).*$/$1.$v/e or die "state 行对不上\n" }' "$AS" > "$tmp" \
+            && [[ $(wc -l < "$tmp") == "$(wc -l < "$AS")" ]] && mv -f -- "$tmp" "$AS"; then
+           echo "line-clear: 收单:${NAME:-$ARG} · $AS 第 $sn 行 state ${sw:-无} → $newv"
+           [[ -d $bdir/_beacons ]] && printf -- '- %s · line-clear --delivered · %s · state %s → delivered · 备注:%s\n' "$(date +%H:%M)" "${NAME:-$ARG}" "${sw:-无}" "$NOTE" >> "$bdir/_beacons/log-$(date +%F).md"
+         else rm -f -- "$tmp"; die 12 "收单失败:改写 $AS 没成功,原文件未动"; fi
+       fi
+       DELIV_DRY=$DRY;;
+  esac
+  (( NOCLEAR )) && exit 0
+fi
+
+# 2 pane
+T list-sessions >/dev/null 2>&1 || die 5 "主服务器 $SOCK 连不上"
+panes=$(T list-panes -a -F '#{pane_id} #{pane_pid} #{session_name}:#{window_index}' 2>/dev/null | while read -r id pp sw; do
+  plat_in_subtree "$pp" "$PID" && echo "$id $sw"; done | sort -u -k1,1)
+n=$(grep -c . <<<"$panes" || true)
+(( n == 1 )) || die 6 "pid $PID 落在 $n 个 pane 上(去重后),不唯一:${panes:-无}"
+PANE=${panes%% *}; WHERE=${panes#* }
+rp=$(reg "$PID" tmux); rp=${rp##*.}
+[[ -z $rp || $rp == "$PANE" ]] || die 6 "pstree 反查得 $PANE,注册表 tmux 字段是 $rp,两者不符"
+
+# 3 闸
+ST=$(reg "$PID" status); [[ $ST == idle ]] || die 7 "线 $NAME(pid $PID)状态 ${ST:-?},不是 idle"
+if [[ -n $AS && -s $AS ]]; then  # 状态词 = PROTOCOL §5.1 枚举(queued/active/blocked/delivered/frozen)+ 实例里见过的 assigned / archived / closed / cancelled
+  sl=$(grep -m1 -E '^(- )?(\*\*)?state(\*\*)?:' "$AS"); sw=$(sed -E 's/^(- )?(\*\*)?state(\*\*)?:[[:space:]]*//' <<<"$sl" | grep -oE '^[A-Za-z_-]+' | tr A-Z a-z)
+  tl=$(grep -m1 -E '^(- )?(\*\*)?title(\*\*)?:' "$AS" | sed -E 's/^(- )?(\*\*)?title(\*\*)?:[[:space:]]*//')
+  (( ${DELIV_DRY:-0} )) && sw=delivered   # --delivered --dry-run:没落盘,但后面的闸按「已收单」演
+  case $sw in delivered|archived|closed|cancelled) ;;
+    *) ainfo="工单未结:${AS/#$HOME/~} · state=${sw:-无} · title=${tl:-无}"
+       (( FORCE )) || die 8 "$ainfo —— 交付了、你核过了 ⇒ 收单并清线:line-clear $ARG --delivered \"<一句核验备注>\"(只收单不清线再加 --no-clear);没交付但确要清 ⇒ 核过这条线没在和用户讨论再加 --force"
+       echo "line-clear: --force:$ainfo";;
+  esac
+fi
+TR=$(ls "$HOME/.claude/projects/"*/"$SID0.jsonl" 2>/dev/null | head -1)
+standby=0; [[ " $STANDBY " == *" $NAME "* ]] && in_head "$CWD" && standby=1
+if (( !standby )); then
+  lu=$( [[ -n $TR ]] && jq -r 'select(.type=="user" and (.message.content|type)=="string" and (.isMeta|not)) | select(.message.content|test("<command-name>|^<local-command")|not) | .timestamp' "$TR" 2>/dev/null | tail -1)
+  ctx=$(jq -r '.context_window.used_percentage // "?"' "$HOME/.claude/statusline-cache/$SID0.json" 2>/dev/null)
+  info="线 $NAME(pid $PID,$CWD)最近一条用户消息 ${lu:-无记录}(UTC)· ctx ${ctx:-?}%"
+  (( FORCE )) || die 8 "不是 head 区常驻线(fix1/fix2/monitor/csb-standby、intake-standby)⇒ 要 --force。$info —— 核过这条线没在和用户讨论再加 --force"
+  echo "line-clear: --force:$info"
+fi
+input_line() { T capture-pane -p -e -t "$PANE" 2>/dev/null | grep -a $'^\(\e\[[0-9;]*m\)*❯' | tail -1; }
+input_text() {  # 先剔暗色段(\e[2m / \e[90m … 下一个 SGR 或行尾 = 占位提示 / 补全幽灵字,不是输入),剩下的才算草稿;NBSP 当空白
+  # v4.29 B83:旧版整行含暗色即判空 ⇒「半句草稿 + 暗色补全」被当空行,/clear 会接在草稿后发出
+  local l; l=$(input_line) || true; [[ -n $l ]] || { echo "<none>"; return; }
+  l=${l#*❯}
+  perl -CSD -pe 's/\e\[(?:2|90)m.*?(?=\e\[[0-9;]*m|$)//g; s/\e\[[0-9;]*m//g; s/\x{a0}/ /g; s/^\s+|\s+$//g' <<<"$l"; }
+d=$(input_text)
+[[ $d == "<none>" ]] && die 9 "pane $PANE 里找不到 ❯ 输入行(线可能在对话框 / 全屏视图里)"
+[[ -z $d ]] || die 9 "输入框有未发草稿,不清(也不替你删):❯ $d"
+
+# 4 发送
+echo "target=$PANE session=$WHERE pid=$PID name=$NAME sid=$SID0"
+(( DRY )) && { echo "line-clear: --dry-run,到此为止"; exit 0; }
+lastmsg() { jq -c 'select(.type=="user" or .type=="assistant")' "$1" 2>/dev/null | tail -1 | md5sum; }   # 末条对话;/clear 会往老文件追 cost-state 等元数据行,不算
+last0=$( [[ -n $TR ]] && lastmsg "$TR")
+T send-keys -t "$PANE" -l /clear; sleep 0.8
+d=$(input_text)
+if [[ $d != /clear ]]; then
+  echo "line-clear: 输入框不是 /clear(是「${d}」;有人同时在打?)⇒ 不回车。现场请人工看 $PANE" >&2; exit 10; fi
+T send-keys -t "$PANE" Enter
+
+# 5 核验
+sleep 3; bad=()
+SID1=$(reg "$PID" sessionId)
+[[ -n $SID1 && $SID1 != "$SID0" ]] || bad+=("注册表 sessionId 没换($SID1)")
+TR1=$(ls "$HOME/.claude/projects/"*/"$SID1.jsonl" 2>/dev/null | head -1)
+if [[ -z $TR1 ]]; then bad+=("新 transcript $SID1.jsonl 不存在")
+else
+  grep -q '<command-name>/clear</command-name>' "$TR1" || bad+=("新 transcript 里没有 /clear 命令")
+  other=$(jq -r 'select(.type=="user" and (.message.content|type)=="string" and (.isMeta|not)) | .message.content | select(test("<command-name>|^<local-command")|not)' "$TR1" 2>/dev/null | head -3)
+  [[ -z $other ]] || bad+=("新 transcript 里有别的用户文字:$other")
+fi
+[[ -z $TR || $(lastmsg "$TR") == "$last0" ]] || bad+=("老 transcript 末条对话变了")
+d=$(input_text); [[ -z $d ]] || bad+=("输入框不空:$d")
+if (( ${#bad[@]} )); then
+  printf 'line-clear: 核验失败 —— %s\n' "${bad[@]}" >&2
+  echo "--- 现场 $PANE ---" >&2; T capture-pane -p -t "$PANE" | tail -8 >&2; exit 11; fi
+echo "line-clear: 已清 $NAME($PANE,pid $PID)$SID0 → $SID1"
+# v4.76 B228 下半截:经 line-hold-migrate 热迁移的旧 line-hold(v4.72–v4.74)看守已停,没人再更新它的会话号文件 ⇒ 这里追写新号,持位提示才对;
+# 没有这个文件(v4.75 起的 line-hold、不经 line-hold 的线)⇒ 不做。
+_lh=$(ps -o ppid= -p "$PID" 2>/dev/null | tr -d ' '); _lf="${XDG_RUNTIME_DIR:-/tmp}/line-hold.$_lh"
+[[ -n $_lh && -f $_lf ]] && printf '%s\n' "$SID1" >> "$_lf" 2>/dev/null || true
+
+# 6 流水
+if [[ -d $bdir/_beacons ]]; then
+  printf -- '- %s · line-clear · %s · target=%s(%s)· pid %s · sid %s → %s\n' "$(date +%H:%M)" "$NAME" "$PANE" "$WHERE" "$PID" "${SID0:0:8}" "${SID1:0:8}" >> "$bdir/_beacons/log-$(date +%F).md"
+fi
+exit 0
+# 退出码:0 成功 / dry-run · 2 找不到 · 3 多候选 · 4 用法 · 5 tmux 连不上 · 6 pane 不唯一 · 7 不 idle · 8 缺 --force(工单未结 / 非常驻线) · 12 收单失败(无工单 / 无 state 行 / 写不进)· 9 草稿 / 无输入行 · 10 打字核对失败(未回车)· 11 发后核验失败

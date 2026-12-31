@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""cs-guard integrity reading (controller-staff B47 ①, 2026-11-05).
+
+Compares the guard scripts (sha256 + mode), the bin/ PATH links and the three settings.json hooks against
+integrity-baseline.json, which only changes when a person runs `integrity --accept`.
+
+  integrity            human-readable report; rc 1 if anything changed
+  integrity --json     one JSON line (ws-sweep guard_integrity() writes it to notes/health/guard-integrity.json)
+  integrity --accept   rewrite the baseline from the current state (run by hand, never from cron)
+"""
+import datetime as D, hashlib, json, os, re, stat, sys
+
+CSG = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+BASELINE = os.path.join(CSG, 'integrity-baseline.json')
+SETTINGS = os.path.expanduser('~/.claude/settings.json')
+SCRIPTS = ['guard-blast', 'guard-sendmessage', 'kill-guard', 'tmux-guard', 'unset-tmux-for-bash']
+LINKS = ['bin/kill', 'bin/pkill', 'bin/tmux']          # PATH-prepended wrappers; removing a link switches a guard off
+# B178-b (11-25): every hook command in these settings files must point at files that exist — otherwise the hook fails
+# silently (a Stop hook with a missing script only shows an error line in the session, nobody reads it). Baseline-free:
+# a missing target is always reported. CS_INTEGRITY_TARGET_SETTINGS (colon-separated) overrides the list (smoke tests).
+TARGET_SETTINGS = [p for p in os.environ.get('CS_INTEGRITY_TARGET_SETTINGS', ':'.join([
+    SETTINGS, os.path.expanduser('~/platform-ws/.claude/settings.json')])).split(':') if p]
+HOOKS = [  # (event, matcher or None, substring of the hook command)
+    ('SessionStart', None, 'cs-guard/unset-tmux-for-bash'),
+    ('PreToolUse', 'Bash', 'cs-guard/guard-blast'),
+    ('PreToolUse', 'SendMessage', 'cs-guard/guard-sendmessage'),
+]
+
+
+def now():
+    return D.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def file_state(rel):
+    p = os.path.join(CSG, rel)
+    try:
+        with open(p, 'rb') as fh:
+            h = hashlib.sha256(fh.read()).hexdigest()
+        st = os.stat(p)
+        return {'sha256': h, 'mode': oct(stat.S_IMODE(st.st_mode)), 'exec': os.access(p, os.X_OK)}
+    except OSError:
+        return None
+
+
+def link_state(rel):
+    try:
+        return os.readlink(os.path.join(CSG, rel))
+    except OSError:
+        return None
+
+
+def hook_present(settings, event, matcher, needle):
+    for grp in (settings.get('hooks') or {}).get(event) or []:
+        if matcher is not None and grp.get('matcher') != matcher:
+            continue
+        if any(needle in (h.get('command') or '') for h in grp.get('hooks') or []):
+            return True
+    return False
+
+
+def hook_targets():
+    """[(settings path, event, target path, exists)] for every $HOME/… ~/… or /… path a hook command names."""
+    out = []
+    for sp in TARGET_SETTINGS:
+        try:
+            with open(sp) as fh:
+                hooks = json.load(fh).get('hooks') or {}
+        except (OSError, ValueError):
+            continue
+        for event, grps in hooks.items():
+            for grp in grps or []:
+                for h in grp.get('hooks') or []:
+                    for tok in re.findall(r'(?:\$HOME|\$\{HOME\}|~)/[^\s\'";|&)]+|(?<![\w$.-])/(?:home|usr|opt|mnt)/[^\s\'";|&)]+',
+                                          h.get('command') or ''):
+                        p = os.path.expanduser(re.sub(r'^\$\{?HOME\}?', '~', tok))
+                        out.append((sp, event, p, os.path.exists(p)))
+    return out
+
+
+def hook_key(event, matcher, needle):
+    return f'{event}[{matcher or "*"}]:{needle}'
+
+
+def current():
+    try:
+        with open(SETTINGS) as fh:
+            settings = json.load(fh)
+    except (OSError, ValueError):
+        settings = {}
+    return ({s: file_state(s) for s in SCRIPTS}, {l: link_state(l) for l in LINKS},
+            {hook_key(*h): hook_present(settings, *h) for h in HOOKS})
+
+
+def accept():
+    scripts, links, hooks = current()
+    bad = [k for k, v in hooks.items() if not v] + [s for s, v in scripts.items() if v is None] + \
+        [f'{p} (hook target in {sp})' for sp, _, p, ok in hook_targets() if not ok]
+    if bad:
+        print('refusing --accept: missing now ⇒ ' + ', '.join(bad), file=sys.stderr)
+        return 2
+    base = {'ts': now(), 'note': 'written by `integrity --accept`; never auto-updated (B47)',
+            'scripts': {s: {'sha256': v['sha256'], 'mode': v['mode']} for s, v in scripts.items()},
+            'links': links, 'hooks': sorted(hooks)}
+    with open(BASELINE + '.tmp', 'w') as fh:
+        json.dump(base, fh, indent=1)
+    os.replace(BASELINE + '.tmp', BASELINE)
+    print(f'baseline written: {BASELINE} ({len(SCRIPTS)} scripts, {len(LINKS)} links, {len(HOOKS)} hooks)')
+    return 0
+
+
+def check():
+    try:
+        with open(BASELINE) as fh:
+            base = json.load(fh)
+    except (OSError, ValueError) as e:
+        return {'ts': now(), 'changed': True, 'baseline_ts': None,
+                'items': [{'path': BASELINE, 'status': 'missing', 'expected': 'baseline', 'actual': type(e).__name__}]}
+    scripts, links, hooks = current()
+    items = []
+    for s, exp in base.get('scripts', {}).items():
+        cur, path = scripts.get(s) if s in scripts else file_state(s), os.path.join(CSG, s)
+        if cur is None:
+            items.append({'path': path, 'status': 'missing', 'expected': exp['sha256'], 'actual': None})
+        elif cur['sha256'] != exp['sha256']:
+            items.append({'path': path, 'status': 'modified', 'expected': exp['sha256'], 'actual': cur['sha256']})
+        elif not cur['exec']:
+            items.append({'path': path, 'status': 'not-exec', 'expected': exp['mode'], 'actual': cur['mode']})
+        else:
+            items.append({'path': path, 'status': 'ok', 'expected': exp['sha256'], 'actual': cur['sha256']})
+    for l, exp in base.get('links', {}).items():
+        cur = links.get(l) if l in links else link_state(l)
+        st = 'ok' if cur == exp else ('missing' if cur is None else 'modified')
+        items.append({'path': os.path.join(CSG, l), 'status': st, 'expected': exp, 'actual': cur})
+    for k in base.get('hooks', []):
+        ok = hooks.get(k, False)
+        items.append({'path': f'{SETTINGS}#{k}', 'status': 'ok' if ok else 'hook-missing', 'expected': 'present',
+                      'actual': 'present' if ok else None})
+    for sp, event, p, ok in hook_targets():
+        if not ok:   # only failures: ok targets would bloat the reading (boot-report prints the bad ones)
+            items.append({'path': p, 'status': 'target-missing', 'expected': f'{sp}#{event}', 'actual': None,
+                          'checkId': 'GI-T'})
+    return {'ts': now(), 'changed': any(i['status'] != 'ok' for i in items), 'baseline_ts': base.get('ts'),
+            'items': items}
+
+
+def main(argv):
+    if '--accept' in argv:
+        return accept()
+    res = check()
+    if '--json' in argv:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        for i in res['items']:
+            print(f'{i["status"]:<12} {i["path"]}')
+        print(f'changed={res["changed"]} baseline_ts={res["baseline_ts"]}')
+    return 1 if res['changed'] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

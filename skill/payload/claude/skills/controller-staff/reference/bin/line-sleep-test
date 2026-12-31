@@ -1,0 +1,41 @@
+#!/bin/bash
+# line-sleep-test —— line-sleep「工单未交付」判法的单测(v4.95,B264 收尾「待命不算未交付」)。磁盘只写临时目录。
+# 用例表与看板仓 test/collector/test_asleep.py 的 STANDBY_TABLE 同一张(改一边就改另一边);唯一差别 PAUSED:这里算手上没活(is_closed 照旧),看板照旧画成睡着(放下待续)。
+# 用法:line-sleep-test(全过退出 0,打印 OK n;有失败逐条打印并退出 1)
+set -u
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P); LS=$B/line-sleep
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# 期望<TAB>state<TAB>title(state 写 - 表示没有 state 行)
+CASES='free	STANDBY(2026-11-21 恢复:line2 原会话接回;上一单已交付,等新单)	(无在途工单)上一单见 archive/
+free	standby	x
+free	idle 2026-12-01	x
+free	待命(等新单)	x
+free	✅ 空闲	x
+free	(无在途工单)	x
+free	-	(无在途工单)上一单见 archive/assignment-2026-10-25-retired
+free	 	没有在途工单
+free	delivered 2026-12-09	x
+free	PAUSED 2026-09-30 by user	x
+free	cancelled	x
+open	active	x
+open	ACTIVE	(无在途工单)
+open	assigned 2026-12-01(会前只待命:回执、开机后待命)	两份文稿同步线
+open	assigned 2026-12-09 · 本线待命答问	x
+open	queued	x
+open	dispatched 2026-12-02	x
+open	进行中(做完待命)	x
+open	standbyX	x
+open	-	y
+open	 	z
+open	看不懂的写法	x'
+n=0; bad=0
+while IFS=$'\t' read -r want st ti; do n=$((n+1)); f=$T/a$n.md
+  { [[ $st == - ]] || printf -- '- state: %s\n' "$st"; printf -- '- title: %s\n' "$ti"; } > "$f"
+  got=$("$LS" --order-free "$f" | cut -f1)
+  [[ $got == "$want" ]] || { bad=$((bad+1)); printf 'FAIL #%d 要 %s 得 %s · state=[%s] title=[%s]\n' "$n" "$want" "$got" "$st" "$ti"; }
+done <<<"$CASES"
+# **键** 写法与 JSON 写法也读得到
+printf -- '- **state**: standby\n- **title**: x\n' > "$T/b1.md"; [[ $("$LS" --order-free "$T/b1.md" | cut -f1) == free ]] || { bad=$((bad+1)); echo "FAIL **state** 写法"; }; n=$((n+1))
+printf '{\n  "state": "assigned",\n  "title": "x"\n}\n' > "$T/b2.md"; [[ $("$LS" --order-free "$T/b2.md" | cut -f1) == open ]] || { bad=$((bad+1)); echo "FAIL JSON 写法"; }; n=$((n+1))
+(( bad == 0 )) && { echo "OK $n"; exit 0; } || { echo "失败 $bad / $n"; exit 1; }

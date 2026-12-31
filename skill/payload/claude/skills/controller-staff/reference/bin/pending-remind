@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""pending-remind —— Stop hook(B178-b;11-16 起在 head 总控试挂,11-25 用户裁「留下,搬进正式位置」⇒ 住 skill 正本 reference/bin/)。
+挂法:只挂 head 一个区(`<head>/.claude/settings.json` 的 Stop,命令里判 cwd = 根);不进 templates/project-settings.json,不铺实例。
+冒烟:维护者本机另有一套回归样本(取自真实会话,未随公开版发布)。
+
+本轮最后一条回复的头两句里出现「等你」而本线信标的 pending_rulings 节本轮没变 ⇒ 提醒补记(PROTOCOL §3.2 待裁清单五条之 1)。
+只读 stdin 的 hook JSON、本线一个信标文件、transcript 末尾 ≤256 KB;不起进程、不联网。任何异常 ⇒ 静默放行(exit 0)。
+
+判定顺序(任何一步不满足 ⇒ 放行):
+  1. stop_hook_active 为真 ⇒ 放行(已经提醒过一次,不循环)。
+  2. 从 cwd 往上找 _beacons ⇒ 根 = 总控记 controller.md;子目录 = 员工线记 <角色>/beacon.md。找不到 ⇒ 放行。
+  3. 员工线且本轮是别的会话来信触发(不是用户直聊)⇒ 放行(五条之 4:先报总控,由总控记)。
+  4. 回复头两句(去掉引用块、代码、「」“”引号里的字、标题行)里有「等你」且前面不是否定(不 / 不用 / 不必 / 无需 / 别)。
+     B201(11-18):按子句再筛 —— 子句里「等你」前有 没有 / 没 / 无 ⇒ 否定;「在等你」⇒ 状态描述;主语是别的线 / 会话 / 分支且不是
+     「等你裁定 / 验收…」⇒ 转述;剩下的若只是回指前文(上面 / 还是 / 仍…)且节非空,或头两句的事已在节里(「N 条待裁」与节条数相同,
+     或与某条问题的字面二元组重合 ≥ 2/3)⇒ 已记,放行。
+     B178-b(11-25):重提已记的事 ⇒ 放行 —— 每个「等你」的对象(「等你」后到子句末)去掉含虚字的二元组后 ≥ 2 个、且 ≥ 2/3
+     落在节里同一条的问题里;或「等你的清单 / 待裁…四条」这类汇总句的条数(阿拉伯或中文数字)与节条数相同。对不上 / 对象太短 ⇒ 照旧拦。
+  5. pending_rulings 节的 sha1 与上次 Stop 时存的一样(没存过 ⇒ 看节里有没有今天日期的条目)。
+⇒ 输出 {"decision":"block","reason":…},模型多走一轮去补记。
+状态:<_beacons>/.pending-remind/<角色>.sha(一行 sha1;每次 Stop 更新)。
+"""
+import sys, os, re, json, hashlib, datetime
+
+
+def beacon_of(cwd):
+    d = os.path.realpath(cwd)
+    while d != '/':
+        if os.path.isdir(os.path.join(d, '_beacons')):
+            rel = os.path.relpath(os.path.realpath(cwd), d)
+            role = 'controller' if rel == '.' else rel.split(os.sep)[0]
+            b = os.path.join(d, '_beacons')
+            f = os.path.join(b, 'controller.md') if role == 'controller' else os.path.join(b, role, 'beacon.md')
+            return b, role, f
+        d = os.path.dirname(d)
+    return None, None, None
+
+
+def section(path):
+    out, on = [], False
+    for l in open(path, errors='replace').read().splitlines():
+        if re.match(r'^#+\s*.*pending_rulings', l): on = True; continue
+        if on and re.match(r'^#+\s', l): break
+        if on and l.strip(): out.append(l.rstrip())
+    return out
+
+
+def tail_entries(tp, cap=262144):
+    with open(tp, 'rb') as fh:
+        fh.seek(0, 2); n = fh.tell(); fh.seek(max(0, n - cap))
+        raw = fh.read().decode('utf-8', 'replace')
+    ents = []
+    for ln in raw.splitlines():
+        try: ents.append(json.loads(ln))
+        except ValueError: pass
+    return ents
+
+
+def text_of(e):
+    c = (e.get('message') or {}).get('content')
+    if isinstance(c, str): return c
+    if isinstance(c, list): return '\n'.join(x.get('text', '') for x in c if isinstance(x, dict) and x.get('type') == 'text')
+    return ''
+
+
+def is_prompt(e):
+    """真的一轮开头:type=user 且不是工具结果。"""
+    if e.get('type') != 'user': return False
+    c = (e.get('message') or {}).get('content')
+    return not (isinstance(c, list) and any(isinstance(x, dict) and x.get('type') == 'tool_result' for x in c))
+
+
+BOOT = re.compile(r'<command-name>/boot</command-name>|Base directory for this skill: \S*/skills/boot\b')
+BOOTREAD = re.compile(r'/skills/boot/SKILL\.md')
+IDLE = '[Cross-session idle notice]'
+NONEW = re.compile(r'没有新(?:情况|事|东西|内容|的事|增)|无新情况')
+
+
+def turns(ents):
+    """把 transcript 尾部切成轮:[(该轮开头的提示文字列表, 该轮的 assistant 条目列表)],最后一项 = 本轮。"""
+    out = []
+    for e in ents:
+        if is_prompt(e) and not text_of(e).startswith('Stop hook feedback'):
+            if not out or out[-1][1]: out.append(([], []))
+            out[-1][0].append(text_of(e))
+        elif e.get('type') == 'assistant' and out:
+            out[-1][1].append(e)
+    return out
+
+
+def boot_turn(prompts, asst):
+    """B178-e a:本轮是开机(/boot 命令,或说了「on boot 拉起」后第一步就 Read 了 boot 的 SKILL.md)。"""
+    if any(BOOT.search(p) for p in prompts): return True
+    for e in asst:                       # 只认本轮第一次工具调用就是 Read 它(轮中途读它 = 在查规程,不是开机)
+        c = (e.get('message') or {}).get('content')
+        u = next((x for x in c if isinstance(x, dict) and x.get('type') == 'tool_use'), None) if isinstance(c, list) else None
+        if u is not None:
+            return u.get('name') == 'Read' and bool(BOOTREAD.search(str((u.get('input') or {}).get('file_path', ''))))
+    return False
+
+
+def head2(msg, strip=True):
+    keep, code = [], False
+    for l in msg.splitlines():
+        if l.strip().startswith('```'): code = not code; continue
+        if code or re.match(r'^\s*(>|#|\||[-*]\s*\d\d:\d\d)', l) or not l.strip(): continue
+        keep.append(l.strip())
+    t = ' '.join(keep)
+    if strip: t = re.sub(r'「[^」]*」|“[^”]*”|"[^"]*"|`[^`]*`|『[^』]*』', '', t)
+    sents = [s for s in re.split(r'(?<=[。!?!?;;])\s*', t) if s.strip()]
+    return ''.join(sents[:2])
+
+
+WAIT = re.compile(r'(?<!不)(?<!不用)(?<!不必)(?<!无需)(?<!别)等你')
+# B201:只认「有新的事要用户裁」。下面三类「等你」放行。
+CUT = re.compile(r'[,,;;::。!?!?、·()()\s]')
+NEG = re.compile(r'没有|没|无|不用|不必|无需|别')                    # 子句里「等你」之前出现 ⇒ 否定句
+ANAPH = re.compile(r'上面|上述|前面|刚才|刚刚|还是|仍然|仍|依然|照旧')  # 子句里出现 ⇒ 重提前文(节非空才算)
+OTHER = re.compile(r'那条线|这条线|该线|那条会话|会话|分支|线已')        # 子句里「等你」之前 ⇒ 转述别的线
+RULE = re.compile(r'^等你(裁定|验收|拍板|定|选|确认|亲手|授权|点头|回话)')  # 转述句只在不是这些动词时放行
+TURN = re.compile(r'派|点名')                                         # 「等你」紧跟这些 ⇒ 轮到你派活,不算
+FUNC = set('的是了在和与还也就都要把被给我你他她它这那个么吗呢吧着过地得之其及或而但并再又才很更最已')   # 含虚字的二元组不算「等你」的对象
+CNUM = {c: i for i, c in enumerate('零一二三四五六七八九十')}
+STOPB = {'等你', '裁定', '验收', '建议', '待裁', '一下', '你说', '我就', '是否', '要不', '不要', '什么', '时候', '一条', '一个'}
+
+
+def grams(t):
+    g = set()
+    for run in re.findall(r'[\u4e00-\u9fff]+', t): g |= {run[i:i + 2] for i in range(len(run) - 1)}
+    g |= {w.lower() for w in re.findall(r'[A-Za-z0-9][A-Za-z0-9_.-]+', t)}
+    return g - STOPB
+
+
+def num(s):
+    if s.isdigit(): return int(s)
+    if s == '十': return 10
+    if len(s) == 2 and s[0] == '十': return 10 + CNUM.get(s[1], -99)
+    return CNUM.get(s, -1) if len(s) == 1 else -1
+
+
+def obj_grams(t):
+    """「等你」的对象:中文二元组(去掉含虚字的)+ 字母数字词,再去 STOPB。"""
+    g = set()
+    for run in re.findall(r'[一-鿿]+', t):
+        g |= {run[i:i + 2] for i in range(len(run) - 1) if not set(run[i:i + 2]) & FUNC}
+    g |= {w.lower() for w in re.findall(r'[A-Za-z0-9][A-Za-z0-9_.-]+', t)}
+    return g - STOPB
+
+
+def live_waits(t):
+    """头两句里每个「等你」按子句判:否定 / 正在等你(状态描述)/ 别的线的转述 ⇒ 不算;返回 [(子句, 是否回指前文, 对象)]。"""
+    out = []
+    for m in WAIT.finditer(t):
+        a = max([x.end() for x in CUT.finditer(t, 0, m.start())] or [0])
+        z = CUT.search(t, m.end()); z = z.start() if z else len(t)
+        pre, cl = t[a:m.start()], t[a:z]
+        if NEG.search(pre) or pre.endswith('在'): continue
+        if TURN.match(t, m.end()): continue                     # B178-e b:「等你派活 / 点名」= 轮到你了,不是待裁
+        if OTHER.search(pre) and not RULE.match(t[m.start():z]): continue
+        out.append((cl, bool(ANAPH.search(cl)), t[m.end():z]))
+    return out
+
+
+N = r'([0-9]+|[一二三四五六七八九十]{1,2})'
+COUNT = re.compile(N + r'\s*条(?:待裁|[^,,。]{0,6}等你)|等你\s*[((]\s*' + N + r'\s*条|等你的?(?:清单|待裁)[^,,。;;]{0,8}?' + N + r'\s*条')
+
+
+def recorded(sec, raw, lw=()):
+    """说的事已在 pending_rulings 节里:条数汇总句与节条数相同 / 与某条问题的字面二元组重合 ≥ 2/3 /
+    B178-b:每个「等你」的对象都在节里某一条问题里对得上(对象二元组 ≥ 2 个,≥ 2/3 落在同一条里)。"""
+    items = [l for l in sec if re.match(r'^\s*-\s', l)]
+    if not items: return False
+    m = COUNT.search(raw)
+    if m and num(next(x for x in m.groups() if x)) == len(items): return True
+    h = grams(raw)
+    qs = []
+    for l in items:
+        q = re.sub(r'^\s*-\s*(⏳\S+\s*)?([0-9]{2}-[0-9]{2}\s*·\s*)?', '', l)
+        q = re.split(r'[??]\s*建议|——|建议[::]', q)[0]
+        qs.append(q)
+        g = grams(q)
+        if len(g) >= 2 and len(g & h) * 3 >= len(g) * 2: return True
+    if lw:
+        qg = [grams(q) for q in qs]
+        def hit(o):
+            g = obj_grams(o)
+            return len(g) >= 2 and any(len(g & x) * 3 >= len(g) * 2 for x in qg)
+        if all(hit(o) for _, _, o in lw): return True
+    return False
+
+
+def handled(tp, ents, msg):
+    """B178-e(12-10):真要拦之前再看本轮是哪种轮 —— 只在这里多读 transcript,不拦的轮不多花。
+    a. 开机那一轮(盘面「等你 N 条」是全区合计,和总控节对不上)⇒ 放行。开机轮常比 256 KB 长 ⇒ 尾部里找不到本轮开头时放宽到 2 MB。
+    c. 空闲通知那一轮、回复自称没有新情况、且上一轮回复头两句已有「等你」(上一次 Stop 已判过同一件事)⇒ 放行。"""
+    if not tp or not os.path.isfile(tp): return False
+    T = turns(ents if ents is not None else tail_entries(tp))
+    if not T: T = turns(tail_entries(tp, 1 << 21))
+    if not T: return False
+    prompts, asst = T[-1]
+    if boot_turn(prompts, asst): return True
+    return (any(p.startswith(IDLE) for p in prompts) and bool(NONEW.search(head2(msg))) and len(T) > 1
+            and any(live_waits(head2(text_of(a))) for a in T[-2][1]))
+
+
+def main():
+    h = json.load(sys.stdin)
+    if h.get('stop_hook_active'): return
+    b, role, f = beacon_of(h.get('cwd') or os.getcwd())
+    if not f or not os.path.isfile(f): return
+    sec = section(f)
+    sha = hashlib.sha1('\n'.join(sec).encode()).hexdigest()
+    sd = os.path.join(b, '.pending-remind'); sf = os.path.join(sd, role + '.sha')
+    old = open(sf).read().strip() if os.path.isfile(sf) else None
+    os.makedirs(sd, exist_ok=True)
+    with open(sf, 'w') as fh: fh.write(sha + '\n')
+
+    msg, ents, tp = h.get('last_assistant_message'), None, h.get('transcript_path')
+    if (msg is None or role != 'controller') and tp and os.path.isfile(tp): ents = tail_entries(tp)
+    if msg is None and ents:
+        msg = next((text_of(e) for e in reversed(ents) if e.get('type') == 'assistant' and text_of(e).strip()), '')
+    if not msg: return
+    lw = live_waits(head2(msg))
+    if not lw: return
+    raw = head2(msg, strip=False)
+    if recorded(sec, raw, lw) or (all(an for _, an, _ in lw) and any(re.match(r'^\s*-\s', l) for l in sec)): return
+    if role != 'controller' and ents:
+        p = next((e for e in reversed(ents) if is_prompt(e)), None)
+        if p is not None and '<cross-session-message' in text_of(p): return
+    if old is None:
+        today = datetime.date.today().strftime('%m-%d')
+        changed = any(re.match(r'^\s*-\s*' + today + r'\s*·', l) for l in sec)
+    else:
+        changed = old != sha
+    if changed: return
+    if handled(tp, ents, msg): return
+    print(json.dumps({'decision': 'block', 'reason':
+        f'pending-remind:这一轮你对用户说了「等你」,但 {os.path.relpath(f, os.path.dirname(b))} 的 pending_rulings 节没变。'
+        '现在补一行 `- MM-DD · 一句话问题?建议:X`(问题 ≤24 字、建议 ≤12 字、一行一件事),然后只回一句「已记入待裁」;'
+        '如果这其实不是要用户裁定 / 验收 / 亲手做的事,回一句「不属待裁」即可,不要重复上一条回复。'}, ensure_ascii=False))
+
+
+try:
+    main()
+except Exception:
+    pass
+sys.exit(0)

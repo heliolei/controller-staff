@@ -1,0 +1,84 @@
+#!/bin/bash
+# 用法:line-hold-migrate [--apply] [--socket <tmux socket>] | -h|--help —— 在跑的旧 line-hold(v4.74 及以前,带每秒看守)不重开线迁到 v4.75 口径(B228 下半截,2026-11-22)。
+# 为什么:v4.75 起 ctrl+z 由 tmux 根表绑定拦(reference/tmux-ctrl-z.conf),line-hold 不再轮询;但已经在跑的旧 line-hold 进程里看守还在,
+#   每条线每秒约 12 个新进程,不重开线就不会停。重开十个区的线代价大 ⇒ 本脚本只做两件事:给窗格补 @cs_claude 标记,再停掉看守子壳。
+# 默认干跑:列出每个旧 line-hold → 版本 · claude pid · tmux 窗格 · 看守 pid · 会话名;认不准的列「跳过 + 原因」。--apply 才动手。
+# 只认(任一条不符 ⇒ 跳过并报出,绝不猜):
+#   主壳 P:bash,fd 255 = 某份 line-hold 脚本,该脚本含旧看守循环(`while kill -0`);P 名下恰一个 claude 子进程;
+#   看守 W:P 的子进程,exe 与 P 相同、cmdline 与 P 逐字节相同、stdin = /dev/null、没有 fd 255,且恰一个;
+#   窗格:claude 环境里的 TMUX / TMUX_PANE;socket 必须 = --socket(缺省主服务器:$CS_TMUX_SOCKET > ${TMUX_TMPDIR:-/tmp}/tmux-$UID/default),
+#   且该窗格的 pane_pid = P(dispatch / lines-layout 都是 `exec line-hold`)。别的服务器上的线只列不动。
+# --apply 每条线按序:① tmux set-option -p @cs_claude 1 ② 读回确认 ③ 把当下会话号写进旧 line-hold 的会话号文件 ④ kill 看守 W(及它当下的 sleep 子进程)
+#   ⑤ 核 P 与 claude 仍在、W 不在。任何一步不成 ⇒ 这条线停手并报出,接着做下一条。顺序固定「先标记、核到再停看守」:中间没有 ctrl+z 无人兜底的一瞬。
+# 闸:目标服务器 list-keys -T root C-z 里没有 @cs_claude 绑定 ⇒ 整体拒(退出 3),什么都不做。幂等:看守已不在且标记在 ⇒「已迁,跳过」。
+# 迁移后旧 line-hold 的两处残留(新 line-hold 没有):
+#   · claude 退出后 @cs_claude 不会被清 ⇒ 持位提示窗格的 ctrl+z 也被 tmux 吞(持位里 ctrl+z 本来就无效,无害)。
+#   · 持位提示的会话号来自 ${XDG_RUNTIME_DIR}/line-hold.<P>,看守停了就没人更新:迁移时 ③ 写入当下的号;之后经 line-clear 清线,line-clear 会追写新号(v4.76);
+#     用户在线里手打 /clear 不经 line-clear ⇒ 提示里可能是旧号(按 claude --resume 列表接回)。
+# 看板 restart.py 起的 launch-*.sh 同款循环不归本脚本(看板 #174):只列为「不归本脚本」。仅 Linux(/proc)。
+# 退出码:0 完成(或干跑)· 2 用法 · 3 闸拒(绑定没加载 / 非 Linux)· 4 --apply 有线没迁成(见输出)
+set -u
+case ${1:-} in -h|--help) sed -n '2,21p' "$(readlink -f "${BASH_SOURCE[0]}")" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+APPLY=0; SOCK=${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}
+while (( $# )); do case $1 in --apply) APPLY=1 ;; --socket) SOCK=${2:?--socket 要一个路径}; shift ;; *) echo "line-hold-migrate: 不认识的参数 $1" >&2; exit 2 ;; esac; shift; done
+[[ -d /proc/self ]] || { echo "line-hold-migrate: 只支持 Linux(/proc)" >&2; exit 3; }
+TM=/usr/bin/tmux; [[ -x $TM ]] || TM=$(type -P tmux)
+T() { "$TM" -S "$SOCK" "$@"; }
+envof() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -1; }
+comm() { cat "/proc/$1/comm" 2>/dev/null; }
+kids() { pgrep -P "$1" 2>/dev/null; }
+alive() { [[ -d /proc/$1 ]]; }
+
+if ! T list-keys -T root C-z 2>/dev/null | grep -q '@cs_claude'; then
+  echo "line-hold-migrate: 拒 —— $SOCK 上没有加载 ctrl+z 绑定(list-keys -T root C-z 里没有 @cs_claude)。停了看守而没有绑定,误按 ctrl+z 就没人兜底。" >&2
+  echo "  先在 ~/.tmux.conf 加 source-file -q ~/.claude/skills/controller-staff/reference/tmux-ctrl-z.conf 并 tmux source-file ~/.tmux.conf。什么都没做。" >&2
+  exit 3; fi
+
+if (( APPLY )); then mode=真跑; else mode='干跑(--apply 才动手)'; fi
+echo "line-hold-migrate: $mode · 服务器 $SOCK · $(date '+%F %T')"
+ok=0 done_=0 skip=0 fail=0 new=0 other=0 held=0
+for P in $( { pgrep -x line-hold; pgrep -x bash; } | sort -un); do
+  scr=$(readlink "/proc/$P/fd/255" 2>/dev/null) || continue
+  [[ $(basename "$scr") == line-hold ]] || continue
+  ver=$(sed -n 's#.*/releases/\(v[0-9.]*\)/bin/line-hold$#\1#p' <<<"$scr"); ver=${ver:-live}
+  if ! grep -q 'while kill -0' "/proc/$P/fd/255" 2>/dev/null; then new=$((new+1)); echo "  新版  P=$P $ver —— 无看守(v4.75 起),不用迁"; continue; fi
+  C=""; nc=0; W=""; nw=0
+  for k in $(kids "$P"); do
+    if [[ $(comm "$k") == claude ]]; then C=$k; nc=$((nc+1)); continue; fi
+    if [[ $(readlink "/proc/$k/exe") == "$(readlink "/proc/$P/exe")" ]] && cmp -s "/proc/$k/cmdline" "/proc/$P/cmdline" \
+       && [[ $(readlink "/proc/$k/fd/0") == /dev/null && ! -e /proc/$k/fd/255 ]]; then W=$k; nw=$((nw+1)); fi
+  done
+  sk() { skip=$((skip+1)); echo "  跳过  P=$P $ver —— $*"; }
+  (( nc == 0 && nw == 0 )) && { held=$((held+1)); echo "  持位  P=$P $ver —— claude 已退,看守已随退出停掉,不用迁"; continue; }
+  (( nc == 1 )) || { sk "claude 子进程 $nc 个(要恰 1 个)"; continue; }
+  (( nw <= 1 )) || { sk "像看守的子壳 $nw 个(要 ≤1 个),认不准"; continue; }
+  tm=$(envof "$C" TMUX); pane=$(envof "$C" TMUX_PANE)
+  [[ -n $tm && $pane == %* ]] || { sk "claude $C 环境里没有 TMUX / TMUX_PANE"; continue; }
+  if [[ ${tm%%,*} != "$SOCK" ]]; then other=$((other+1)); echo "  别服  P=$P $ver —— 在别的 tmux 服务器 ${tm%%,*},本次只管 $SOCK"; continue; fi
+  pp=$(T display -p -t "$pane" '#{pane_pid}' 2>/dev/null); sess=$(T list-panes -a -F '#{pane_id} #{session_name}' 2>/dev/null | awk -v p="$pane" '$1==p{print $2}' | grep -v '^view-' | head -1)   # 组会话 view-* 共享窗格,报本名
+  [[ $pp == "$P" ]] || { sk "窗格 $pane 的 pane_pid=$pp ≠ $P,核不上"; continue; }
+  mark=$(T show -pv -t "$pane" @cs_claude 2>/dev/null)
+  if [[ -z $W ]]; then
+    if [[ -n $mark ]]; then done_=$((done_+1)); echo "  已迁  P=$P $ver · claude $C · $pane · $sess —— 看守不在、标记在,跳过"; continue; fi
+    sk "看守不在但窗格没标记(不是本脚本迁的),只报不动"; continue; fi
+  line="P=$P $ver · claude $C · $pane · 会话 $sess · 看守 $W$( [[ -n $mark ]] && echo '(标记已在)')"
+  if (( ! APPLY )); then ok=$((ok+1)); echo "  要迁  $line"; continue; fi
+  bad() { fail=$((fail+1)); echo "  失败  $line —— $*(这条线停手)"; }
+  T set-option -p -t "$pane" @cs_claude 1 2>/dev/null || { bad "① set-option 失败"; continue; }
+  [[ $(T show -pv -t "$pane" @cs_claude 2>/dev/null) == 1 ]] || { bad "② 读回标记不是 1"; continue; }
+  sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$C.json" 2>/dev/null)
+  rd=$(envof "$P" XDG_RUNTIME_DIR); f="${rd:-/tmp}/line-hold.$P"
+  [[ -n $sid ]] && printf '%s\n' "$sid" > "$f" 2>/dev/null
+  # ④ 再核一次 W 仍是那个看守(pid 复用防护),再停;它当下的 sleep 子进程一并停
+  cmp -s "/proc/$W/cmdline" "/proc/$P/cmdline" && [[ $(ps -o ppid= -p "$W" | tr -d ' ') == "$P" ]] || { bad "④ 停之前复核看守 $W 已变"; continue; }
+  ws=$(for s in $(kids "$W"); do [[ $(comm "$s") == sleep ]] && echo "$s"; done)
+  kill -TERM "$W" 2>/dev/null; [[ -n $ws ]] && kill -TERM $ws 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do alive "$W" || break; sleep 0.2; done
+  alive "$W" && { bad "④ 看守 $W 收到 TERM 后 2 s 还在"; continue; }
+  alive "$P" && alive "$C" && [[ $(comm "$C") == claude ]] || { bad "⑤ 停看守后 line-hold 或 claude 不在了 ⇒ 立即报总控"; continue; }
+  ok=$((ok+1)); echo "  已迁  $line —— 标记在、看守停、line-hold 与 claude 都在$( [[ -n $sid ]] && echo "、会话号 ${sid:0:8} 已写入")"
+done
+for L in $(pgrep -f 'launch-[^ ]*\.sh'); do echo "  不归本脚本  pid $L —— $(ps -o args= -p "$L" | cut -c1-90)(看板 restart.py 的 launch-*.sh,归看板 #174)"; done
+if (( APPLY )); then sum="已迁 $ok · 失败 $fail"; else sum="要迁 $ok"; fi
+echo "line-hold-migrate: $sum · 已迁过 $done_ · 新版 $new · 持位 $held · 别的服务器 $other · 跳过 $skip"
+(( APPLY && fail )) && exit 4; exit 0

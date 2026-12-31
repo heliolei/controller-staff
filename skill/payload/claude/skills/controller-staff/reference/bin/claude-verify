@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# claude-verify — 对装机的 Claude Code 版本复验 sessions-here 依赖的私有语义;过了才把版本登记进「已验证清单」数据文件(B197,2026-11-18)。
+# 为什么:Claude Code 自动升级,而「验证」原是人工一次性动作(B172 → B197 同类两次)⇒ 每升一版所有区每次 sessions-here 多一行「未验证」。
+# 核什么(= B119 / B172 人工核的那几项,只读,不给任何会话发消息、不写任何会话的文件):
+#   ① 注册表 ~/.claude/sessions/<pid>.json:当前版本的活条目带齐 cwd/sessionId/name/kind/procStart/messagingSocketPath/version/pid/status,pid 与文件名一致
+#   ② socket:messagingSocketPath = <平台 socket 目录>/<pid>.sock,且是活 socket(sessions-here 的 sock_of 兜底就是这个形状)
+#   ③ 枚举:status ∈ {idle, busy, shell}(花名册 state 列;shell = 会话正在跑 shell 命令,B271);kind ∈ {interactive, bg}(sessions-here 判 bg)
+#   ④ transcript:~/.claude/projects/<cwd 里非字母数字换 -> /<sessionId>.jsonl 至少一份对得上(slug 规则,推不中按 sid 找;B270)
+#   ⑤ 活性:procStart 对得上 /proc(防 pid 复用;与 sessions-here 同一个 plat_proc_same)
+#   SendMessage 投递与 --addr = 来信 from 这两项需要真会话往返,本命令不做(禁区:不探别人);发版前 release-smoke / 人工派工照常覆盖。
+# 用法:
+#   claude-verify                 只判不登记;打印一行结论
+#   claude-verify --register      过了就登记(已在清单 ⇒ 直接 ok,不重复跑)
+#   claude-verify --json <file>   另把结果写成 json(ws-sweep 写 notes/health/claude-verify.json)
+#   claude-verify --force         已在清单也照核(只判;配 --register 不会重复登记)
+#   claude-verify --path          打印数据文件路径后退出
+# 数据文件(sessions-here 读它,与脚本内置 KNOWN_GOOD 取并集;脚本内置留作兜底):
+#   ${CS_CLAUDE_VERIFIED:-~/.local/state/controller-staff/claude-verified.tsv},每行 `版本<TAB>日期<TAB>依据`,# 开头为注释。
+#   放本机状态目录而不放 skill 树:验证是「本机装的这版」的事实;不进 releases 钉版副本(登记不用发版);丢了下一小时自动补回。
+# 退出码:0 已验(本次通过或早在清单)· 1 不通过(语义变了,不登记)· 3 没有当前版本的活会话可验(保持未验)· 5 复验命令自身出错(不登记,不报已验)
+# 测试钩子:CLAUDE_VERIFY_VER(代替 claude --version)· CLAUDE_VERIFY_REG(代替 ~/.claude/sessions)· CLAUDE_VERIFY_PROJECTS(代替 ~/.claude/projects)
+#   · CLAUDE_VERIFY_SOCKS(代替平台 socket 目录)· CS_CLAUDE_VERIFIED(数据文件)· CLAUDE_VERIFY_SKIP_PROC=1(沙箱假样本不核 /proc)
+set -uo pipefail
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+BIN=$(cd "$(dirname "$_me")" && pwd -P)
+
+DATA=${CS_CLAUDE_VERIFIED:-$HOME/.local/state/controller-staff/claude-verified.tsv}
+REG=${CLAUDE_VERIFY_REG:-$HOME/.claude/sessions}
+PROJ=${CLAUDE_VERIFY_PROJECTS:-$HOME/.claude/projects}
+REGISTER=0 FORCE=0 JSON=""
+while [[ $# -gt 0 ]]; do case $1 in
+  --register) REGISTER=1; shift ;; --force) FORCE=1; shift ;; --json) JSON=$2; shift 2 ;;
+  --path) echo "$DATA"; exit 0 ;;
+  -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | cut -c3-; exit 0 ;;
+  *) echo "claude-verify: 未知参数 $1" >&2; exit 5 ;; esac; done
+
+TS=$(date +%Y-%m-%dT%H:%M:%S%z | sed 's/\(..\)$/:\1/'); VER=""; SAMPLES=0; DETAIL=()
+emit() {  # <status> <rc> <一行结论>   status: ok | registered | pending | fail | error
+  trap - ERR; local st=$1 rc=$2 msg=$3 warn=0 who="" why="" todo=""
+  case $st in
+    fail)  warn=1; who="Claude Code $VER(装机版)"; why="注册表 / socket / 枚举与 sessions-here 的假设不一致,花名册与 --addr 可能给错地址"
+           todo="先别信 sessions-here 的花名册;交 fix 线对照 detail 改 sessions-here(私有语义变了),改完跑 claude-verify --register" ;;
+    error) warn=1; who="claude-verify 自身"; why="复验命令出错,本版没验也没登记(不是 Claude Code 语义变了)"
+           todo="看 detail 里的报错修复验命令或环境(jq / claude 可执行 / 注册表目录);修好后跑 claude-verify --register" ;;
+  esac
+  echo "claude-verify: $st · Claude Code ${VER:-?} · $msg"
+  if [[ -n $JSON ]]; then
+    local d; d=$(printf '%s\n' "${DETAIL[@]+"${DETAIL[@]}"}" | jq -R . 2>/dev/null | jq -s . 2>/dev/null) || d='[]'
+    mkdir -p "$(dirname "$JSON")" && jq -n --arg ts "$TS" --arg v "$VER" --arg st "$st" --arg msg "$msg" --argjson warn $warn \
+      --argjson n "$SAMPLES" --argjson detail "${d:-[]}" --arg data "$DATA" --arg who "$who" --arg why "$why" --arg todo "$todo" \
+      '{ts:$ts, version:$v, status:$st, warn:$warn, summary:$msg, samples:$n, data_file:$data, detail:$detail}
+       + (if $warn == 1 then {who:$who, why:$why, todo:$todo} else {} end)' >"$JSON.tmp" 2>/dev/null && mv -f "$JSON.tmp" "$JSON" \
+      || { rm -f "$JSON.tmp"; printf '{"ts":"%s","status":"error","warn":1,"summary":"claude-verify 写 json 失败"}\n' "$TS" >"$JSON" 2>/dev/null; }
+  fi
+  exit "$rc"
+}
+trap 'DETAIL+=("意外出错:第 $LINENO 行 rc=$?"); emit error 5 "复验命令自身出错,未登记"' ERR
+set -E
+
+command -v jq >/dev/null || { DETAIL+=("缺 jq"); JSON=""; emit error 5 "缺 jq,未登记"; }
+. "$BIN/_platform.sh" || { DETAIL+=("缺 $BIN/_platform.sh"); emit error 5 "缺平台小层,未登记"; }
+SOCKS=${CLAUDE_VERIFY_SOCKS:-$(plat_socks_default)}
+
+# ---- 装机版本 ----
+if [[ -n ${CLAUDE_VERIFY_VER:-} ]]; then VER=$CLAUDE_VERIFY_VER
+else CL=$(command -v claude || true); [[ -n $CL ]] || { [[ -x $HOME/.local/bin/claude ]] && CL=$HOME/.local/bin/claude; }   # systemd 的 PATH 没有 ~/.local/bin
+  [[ -n ${CL:-} ]] || { DETAIL+=("找不到 claude 可执行(PATH 与 ~/.local/bin)"); emit error 5 "拿不到装机版本,未登记"; }
+  VER=$("$CL" --version 2>/dev/null | awk 'NR==1{print $1}') || true; fi
+[[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { DETAIL+=("claude --version 输出不是 x.y.z:'$VER'"); emit error 5 "版本号读不出,未登记"; }
+
+# ---- 已在清单? ----
+builtin=$(grep -m1 '^KNOWN_GOOD=' "$BIN/sessions-here" 2>/dev/null | cut -d'"' -f2) || builtin=""
+listed() { [[ " $builtin " == *" $VER "* ]] && return 0; [[ -f $DATA ]] && awk -F'\t' -v v="$VER" '$1==v{f=1} END{exit !f}' "$DATA"; }
+if listed && (( ! FORCE )); then emit ok 0 "已在已验证清单(内置或 $DATA)"; fi
+
+# ---- 复验 ----
+[[ -d $REG ]] || { DETAIL+=("注册表目录不存在 $REG"); emit fail 1 "注册表目录不见了 —— 内部布局变了"; }
+need=(cwd sessionId name kind procStart messagingSocketPath version pid status)
+bad=0 tx=0
+for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue
+  v=$(jq -r '.version // ""' "$f" 2>/dev/null) || continue        # 正被改写的条目读不出 ⇒ 跳过,不当失败
+  [[ $v == "$VER" ]] || continue
+  [[ $(jq -r '.spare // false' "$f") == true ]] && continue
+  pid=$(basename "$f" .json)
+  kill -0 "$pid" 2>/dev/null || [[ ${CLAUDE_VERIFY_SKIP_PROC:-} == 1 ]] || continue   # 死条目不算样本
+  SAMPLES=$((SAMPLES+1)); why=()
+  for k in "${need[@]}"; do [[ -n $(jq -r --arg k "$k" '.[$k] // "" | tostring' "$f") ]] || why+=("缺键 $k"); done
+  [[ $(jq -r '.pid // "" | tostring' "$f") == "$pid" ]] || why+=("pid 字段≠文件名")
+  s=$(jq -r '.messagingSocketPath // ""' "$f")
+  [[ $s == "$SOCKS/$pid.sock" ]] || why+=("socket 路径形态变了:$s(期望 $SOCKS/$pid.sock)")
+  [[ -S $s ]] || why+=("socket 不是活 socket:$s")
+  st=$(jq -r '.status // ""' "$f"); [[ $st == idle || $st == busy || $st == shell ]] || why+=("status 新枚举:'$st'(已知 idle/busy/shell)")
+  kd=$(jq -r '.kind // ""' "$f"); [[ $kd == interactive || $kd == bg ]] || why+=("kind 新枚举:'$kd'(已知 interactive/bg)")
+  if [[ ${CLAUDE_VERIFY_SKIP_PROC:-} != 1 ]]; then
+    plat_proc_same "$pid" "$(jq -r '.procStart // ""' "$f")" "$(jq -r '.pidDomain // ""' "$f")" || why+=("procStart 与 /proc 对不上"); fi
+  cwd=$(jq -r '.cwd // ""' "$f"); sid=$(jq -r '.sessionId // ""' "$f")
+  [[ -f $(cs_transcript_of "$cwd" "$sid" "$PROJ") ]] && tx=$((tx+1))   # B270
+  if (( ${#why[@]} )); then bad=$((bad+1)); DETAIL+=("pid $pid:$(IFS='; '; echo "${why[*]}")"); else DETAIL+=("pid $pid:ok"); fi
+done
+
+(( SAMPLES > 0 )) || { DETAIL+=("注册表里没有 $VER 的活会话"); emit pending 3 "没有本版本的活会话可验,保持未验(开一个新会话后下一小时自动再验)"; }
+(( bad == 0 )) || emit fail 1 "$bad/$SAMPLES 份样本与 sessions-here 的假设不一致,未登记"
+(( tx > 0 )) || { DETAIL+=("$SAMPLES 份样本都找不到 transcript(slug 规则 / projects 目录可能变了)"); emit fail 1 "transcript 路径规则对不上,未登记"; }
+
+if (( REGISTER )) && ! listed; then
+  mkdir -p "$(dirname "$DATA")"
+  { [[ -f $DATA ]] && cat "$DATA" || printf '# claude-verify 登记的已验证 Claude Code 版本(B197);sessions-here 与其内置 KNOWN_GOOD 取并集。版本<TAB>日期<TAB>依据\n'
+    printf '%s\t%s\t%s\n' "$VER" "$TS" "claude-verify:${SAMPLES} 份活注册表 键/pid/socket/status/kind/procStart 全过,transcript ${tx} 份对上"; } >"$DATA.tmp.$$"
+  mv -f "$DATA.tmp.$$" "$DATA"
+  emit registered 0 "$SAMPLES 份样本全过,已登记进 $DATA"
+fi
+emit ok 0 "$SAMPLES 份样本全过$( (( REGISTER )) || echo '(未登记:没带 --register)')"

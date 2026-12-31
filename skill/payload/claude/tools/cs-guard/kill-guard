@@ -1,0 +1,109 @@
+#!/bin/bash
+# kill-guard (B75, 2026-10-23) — PATH-front wrapper for kill / pkill (cs-guard/bin/kill, cs-guard/bin/pkill link here;
+# unset-tmux-for-bash also turns the bash builtin off with `enable -n kill`, so a bare `kill` in Claude's Bash lands here).
+# Refuses (rc 97) to signal a process that belongs to something running on its own (10-23 16:33: the controller judged the
+# board's csb-refresh collector a "leftover loop" by its command line and killed it; board.json froze for 25 min):
+#   a) its cgroup is a systemd *.service / *.scope other than the caller's own (systemctl --user status <pid> names it)
+#   b) comm is claude / tmux: server / node / electron / ttyd
+#   c) line-hold or another session's claude is in its parent chain and it is not the caller's own descendant
+#      (all tmux lines share one cgroup, so a) alone does not protect another line's children — 10-23 test hit one)
+# One line per refused pid, unit first: "<unit> · pid · comm · ppid/etime · why". CS_GUARD_ALLOW=1 lets it through.
+# No hit ⇒ exec the real binary unchanged (also for -l / -L, job specs, nonexistent pids — the real kill reports those).
+# pkill: candidates = pgrep with the same selection args (signal / -e / --queue stripped), minus the guard; a candidate that
+# is one of the guard's callers (pkill -f matching its own bash -c) is refused too, since the real pkill would kill it.
+# Refusals are logged to ~/.local/state/tmux-guard.log (same log as tmux-guard).
+CMD=$(basename "$0")
+REAL=${KILL_GUARD_REAL:-/usr/bin/$CMD}
+LOG=${TMUX_GUARD_LOG:-$HOME/.local/state/tmux-guard.log}
+[[ $CMD == kill || $CMD == pkill ]] || { echo "kill-guard: call me as kill or pkill" >&2; exit 2; }
+[[ ${CS_GUARD_ALLOW:-0} == 1 ]] && exec "$REAL" "$@"
+
+# B98 (2026-10-27): a process (or any thread) in D state cannot be killed at all; say so and how a FUSE wait is released.
+stat_is_d() { local x=${1##*)}; x=${x# }; [[ ${x%% *} == D ]]; }   # <one /proc/<pid>/stat line> → true if state is D
+in_d() { local f; for f in /proc/$1/stat /proc/$1/task/*/stat; do stat_is_d "$(cat "$f" 2>/dev/null)" && return 0; done; return 1; }
+D_HINT=" · state D: kill cannot work; if wchan is fuse (request_wait_answer) the only release is root: echo 1 > /sys/fs/fuse/connections/<N>/abort (see /sys/fs/fuse/connections/*/waiting)"
+[[ -n ${KILL_GUARD_STAT_TEST:-} ]] && { stat_is_d "$KILL_GUARD_STAT_TEST" && echo D || echo not-D; exit 0; }   # unit test of stat_is_d
+
+cg() { sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null; }
+ppid_of() { awk '/^PPid/{print $2}' "/proc/$1/status" 2>/dev/null; }
+# the caller = this guard's parent chain; its own claude (nearest) bounds "own work"
+callers=" $$ "; own_claude=""; p=$PPID
+while [[ -n $p && $p -gt 1 ]]; do
+  callers+="$p "
+  [[ -z $own_claude && $(cat /proc/$p/comm 2>/dev/null) == claude ]] && own_claude=$p
+  p=$(ppid_of "$p")
+done
+own_cg=$(cg $$)
+
+why=()   # one line per refused pid
+check() {  # <pid>
+  local pid=$1 comm unit u r="" p a own=0 hold=0 other="" cgp
+  [[ -d /proc/$pid ]] || return 0
+  comm=$(cat /proc/$pid/comm 2>/dev/null)
+  cgp=$(cg "$pid"); u=${cgp##*/}
+  # ancestors: is it under line-hold, is it our own descendant?
+  p=$pid
+  while [[ -n $p && $p -gt 1 ]]; do
+    [[ -n $own_claude && $p == "$own_claude" && $pid != "$own_claude" ]] && own=1
+    a=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+    [[ $a == *line-hold* ]] && hold=1
+    [[ -z $other && $p != "$pid" && $p != "$own_claude" && $(cat /proc/$p/comm 2>/dev/null) == claude ]] && other=$p
+    p=$(ppid_of "$p")
+  done
+  if [[ $cgp != "$own_cg" && $u =~ \.(service|scope)$ ]]; then r="belongs to systemd unit $u"; fi
+  case $comm in claude|"tmux: server"|node|electron|ttyd) r="${r:+$r; }is a $comm process";; esac
+  (( hold && ! own )) && r="${r:+$r; }runs under line-hold (a controller-staff line)"
+  [[ -n $other ]] && (( ! own )) && r="${r:+$r; }child of another Claude session (claude pid $other)"
+  [[ -z $r ]] && return 0
+  [[ $u =~ \.(service|scope)$ ]] || u="-"
+  why+=("$u · pid $pid · $comm · ppid $(ppid_of "$pid") etime $(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ') · $r$(in_d "$pid" && echo "$D_HINT")")
+}
+
+targets=()
+if [[ $CMD == kill ]]; then
+  opts=1; skip=0
+  for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    if (( opts )); then
+      case $a in
+        -l|-L|--list|--table|-l*|--list=*) exec "$REAL" "$@";;
+        --) opts=0; continue;;
+        -s|-n|--signal|-q|--queue) skip=1; continue;;
+        --*|-[A-Za-z]*) continue;;
+        -[0-9]*) [[ ${#targets[@]} -eq 0 && $a == "$1" ]] && continue;;   # first arg -N = signal number
+      esac
+    fi
+    if [[ $a =~ ^[0-9]+$ ]]; then targets+=("$a")
+    elif [[ $a =~ ^-[0-9]+$ ]]; then targets+=($(pgrep -g "${a#-}" 2>/dev/null))   # process group
+    fi
+  done
+else
+  sel=(); skip=0
+  for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    case $a in
+      --signal|-q|--queue) skip=1;;
+      --signal=*|--queue=*|-e|--echo|-[0-9]*) ;;
+      -[A-Z][A-Z0-9]*) ;;            # -TERM, -HUP …
+      *) sel+=("$a");;
+    esac
+  done
+  for c in $(pgrep "${sel[@]}" 2>/dev/null); do
+    if [[ $callers != *" $c "* ]]; then targets+=("$c")
+    elif [[ $c != $$ ]]; then   # the real pkill would hit the caller itself (pkill -f matching its own bash -c, 10-22)
+      why+=("- · pid $c · $(cat /proc/$c/comm 2>/dev/null) · your own caller · the pattern matches the shell / claude that runs this pkill; use pkill -P \$\$ or a narrower pattern")
+    fi
+  done
+fi
+
+for t in "${targets[@]}"; do check "$t"; done
+if (( ${#why[@]} )); then
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null
+  for w in "${why[@]}"; do
+    echo "kill-guard: refused — $w" >&2
+    printf '%s pid=%s ppid=%s cwd=%s REFUSED(kill-guard): %s %s · %s\n' "$(date '+%F %T')" $$ $PPID "$PWD" "$CMD" "$*" "$w" >>"$LOG" 2>/dev/null
+  done
+  echo "kill-guard: list its owner first (systemctl --user status <pid> · ps -o ppid,etime · grep the name in the canonical scripts); if it really must go, CS_GUARD_ALLOW=1 $CMD …  See B75." >&2
+  exit 97
+fi
+exec "$REAL" "$@"

@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# guard-claim 固定回归件(v4.104,B223 · B246 · B273;12-11 fix1 冒烟 48 坑 + fix2 复测 11 条回归 + N2;
+#   12-11 守卫第二批 B276 · B277 · B278 加 X-*(拦)· Y-*(放)两组)。
+# 用法:run [<被测 guard-claim>] [-v]      缺省被测 = 本 skill 的 reference/bin/guard-claim
+# 只喂 PreToolUse JSON、不真写任何文件;冻结清单用本 skill 真的(CS_HOOK_TEST=1 CS_GUARD_SKILL=<skill>)。
+# 沙箱工作区建在临时目录(controller.md 的 claims 块 + 四张工单),跑完删。want = 拦 / 放;不合 ⇒ 退出 1。
+# 耗时判据(B282):只比同一批里新旧两版交替跑的配对差 —— 「新 − 旧」中位 ≤ X ms、单条最大 < 2 s;⛔ 不拿另一天的绝对值当基线(机器忙闲一变就误判)。
+# 加坑:往 cases.json 追一条(路径用占位符 {HOME} {SKILL} {WS} {TMP});改守卫前后各跑一遍。
+import json, os, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SKILL = os.path.realpath(os.path.join(HERE, "..", "..", ".."))
+args = [a for a in sys.argv[1:] if a != "-v"]
+GUARD = os.path.realpath(args[0]) if args else os.path.join(SKILL, "reference", "bin", "guard-claim")
+VERBOSE = "-v" in sys.argv[1:]
+
+
+def setup(ws):
+    for d in ("_beacons/fix9", "_beacons/fix8", "_beacons/fix7", "_beacons/fix6", "_beacons/csb9", "_beacons/fix5", "_beacons/fix4", "_beacons/archive",
+              "fix9", "fix8", "fix7", "fix6", "csb9", "fix5", "fix4", "notes/attachments", "plans"):
+        os.makedirs(os.path.join(ws, d), exist_ok=True)
+    w = lambda p, t: open(os.path.join(ws, p), "w", encoding="utf-8").write(t)
+    w("_beacons/controller.md", "# c\n```claims\ncsb9: notes/attachments/b229-* plans/backlog.md\nfix5: notes/\nfix4: *\n```\n")   # v4.108 第三轮:claims 各式的线改自己工单 state
+    w("_beacons/fix9/assignment.md", "state: assigned\n")
+    w("_beacons/fix8/assignment.md", "state: assigned\nfrozen-ok: reference/bin/boot-cost(只改 X 段)\n")
+    w("_beacons/fix7/assignment.md", "state: assigned\nfrozen-ok: reference/bin/boot-cost(含 reference/bin/guard-claim 不改)\n")
+    w("_beacons/csb9/assignment.md", "state: assigned\n")
+    w("_beacons/fix6/assignment.md", "state: assigned\nfrozen-ok: reference/bin/boot-cost(见 (B246) reference/bin/guard-claim )\n")   # B278 G4:嵌套括注
+    w("_beacons/fix5/assignment.md", "state: assigned 2026-12-11\ntitle: t\n")
+    w("_beacons/fix4/assignment.md", "state: assigned 2026-12-11\ntitle: t\n")
+    w("plans/backlog.md", "x\n")
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="guard-claim-regress.")
+    ws = os.path.join(tmp, "ws")
+    try:
+        setup(ws)
+        err = os.path.join(tmp, "hook-err.log")
+        env = dict(os.environ, CS_HOOK_TEST="1", CS_GUARD_SKILL=SKILL, CS_HOOK_ERRLOG=err)
+        sub = {"{HOME}": os.path.expanduser("~"), "{SKILL}": SKILL, "{WS}": ws, "{TMP}": tmp}
+        bad = 0
+        cases = json.load(open(os.path.join(HERE, "cases.json"), encoding="utf-8"))
+        for c in cases:
+            s = json.dumps({k: c[k] for k in ("tool_name", "tool_input", "cwd")}, ensure_ascii=False)
+            for k, v in sub.items():
+                s = s.replace(k, v)
+            t0 = time.perf_counter()
+            p = subprocess.run([sys.executable, GUARD], input=s, capture_output=True, text=True, env=dict(env, **c.get("env", {})), timeout=60)
+            ms = (time.perf_counter() - t0) * 1000
+            got = "拦" if p.stdout.strip() else "放"
+            ok = got == c["want"] and ms <= c.get("max_ms", 1e9) and (not c.get("why") or c["why"] in p.stdout)   # v4.108 第三轮:耗时坑 · 理由坑
+            bad += not ok
+            if VERBOSE or not ok:
+                print(f"{'ok  ' if ok else 'FAIL'} {c['id']:8s} 要{c['want']} 得{got} {ms:.0f} ms · {c['desc'][:60]}")
+        e = open(err).read().strip() if os.path.exists(err) else ""
+        if e:
+            bad += 1
+            print("FAIL hook 异常日志非空:" + e[:400])
+        print(f"{'OK' if not bad else 'FAIL'} · guard-claim 回归 {len(cases)} 坑 · 不合 {bad} · 被测 {GUARD}")
+        return 1 if bad else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+sys.exit(main())

@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="500" viewBox="0 0 1040 500" font-family="Inter, Helvetica Neue, Helvetica, Arial, DejaVu Sans, sans-serif">
+  <defs>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3"/>
+      <feOffset dy="2" result="b"/>
+      <feFlood flood-color="#0f172a" flood-opacity="0.12"/>
+      <feComposite in2="b" operator="in"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f2937"/>
+      <stop offset="1" stop-color="#111827"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1040" height="500" fill="#ffffff"/>
+
+  <!-- report lines: you <- controllers -->
+  <g stroke="#64748b" stroke-width="2" fill="none" stroke-linecap="round">
+    <path d="M520 104 V140"/>
+    <path d="M210 176 V152 Q210 140 222 140 H818 Q830 140 830 152 V176"/>
+    <path d="M520 140 V176"/>
+  </g>
+  <text x="536" y="130" font-size="12.5" fill="#64748b">each controller reports straight to you</text>
+
+  <!-- you -->
+  <g filter="url(#sh)">
+    <rect x="375" y="24" width="290" height="80" rx="16" fill="url(#top)"/>
+  </g>
+  <circle cx="424" cy="52" r="11" fill="#e2e8f0"/>
+  <path d="M402 88 Q402 68 424 68 Q446 68 446 88 Z" fill="#e2e8f0"/>
+  <text x="466" y="60" font-size="24" font-weight="700" fill="#ffffff">You</text>
+  <text x="466" y="83" font-size="13" fill="#cbd5e1">hear reports · make the calls</text>
+
+  <!-- controllers -->
+  <g filter="url(#sh)">
+    <rect x="85" y="176" width="250" height="92" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+    <rect x="395" y="176" width="250" height="92" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+    <rect x="705" y="176" width="250" height="92" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  </g>
+  <g fill="#3b5bdb">
+    <rect x="85" y="176" width="7" height="92" rx="3"/>
+    <rect x="395" y="176" width="7" height="92" rx="3"/>
+    <rect x="705" y="176" width="7" height="92" rx="3"/>
+  </g>
+  <g font-size="11.5" fill="#3b5bdb" font-weight="700" letter-spacing="0.6">
+    <text x="108" y="200">CONTROLLER</text>
+    <text x="418" y="200">CONTROLLER</text>
+    <text x="728" y="200">CONTROLLER</text>
+  </g>
+  <g font-size="18" font-weight="700" fill="#0f172a">
+    <text x="108" y="225">Web app</text>
+    <text x="418" y="225">Paper draft</text>
+    <text x="728" y="225">Data pipeline</text>
+  </g>
+  <g font-size="12.5" fill="#64748b">
+    <text x="108" y="250">plans, delegates, reports to you</text>
+    <text x="418" y="250">plans, delegates, reports to you</text>
+    <text x="728" y="250">plans, delegates, reports to you</text>
+  </g>
+  <!-- decisions-waiting badges -->
+  <rect x="208" y="186" width="122" height="22" rx="11" fill="#fef3c7" stroke="#f59e0b"/>
+  <text x="269" y="201" font-size="11.5" fill="#92400e" text-anchor="middle">2 decisions waiting</text>
+  <rect x="530" y="186" width="102" height="22" rx="11" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="581" y="201" font-size="11.5" fill="#64748b" text-anchor="middle">nothing waiting</text>
+  <rect x="828" y="186" width="122" height="22" rx="11" fill="#fef3c7" stroke="#f59e0b"/>
+  <text x="889" y="201" font-size="11.5" fill="#92400e" text-anchor="middle">1 decision waiting</text>
+
+  <!-- staff -->
+  <g stroke="#94a3b8" stroke-width="1.5" fill="none">
+    <path d="M210 268 V292 M130 308 V298 Q130 292 136 292 H284 Q290 292 290 298 V308 M210 292 V308"/>
+    <path d="M520 268 V292 M440 308 V298 Q440 292 446 292 H594 Q600 292 600 298 V308 M520 292 V308"/>
+    <path d="M830 268 V292 M750 308 V298 Q750 292 756 292 H904 Q910 292 910 298 V308 M830 292 V308"/>
+  </g>
+  <g fill="#f8fafc" stroke="#cbd5e1">
+    <rect x="93" y="308" width="74" height="30" rx="15"/><rect x="173" y="308" width="74" height="30" rx="15"/><rect x="253" y="308" width="74" height="30" rx="15"/>
+    <rect x="403" y="308" width="74" height="30" rx="15"/><rect x="483" y="308" width="74" height="30" rx="15"/><rect x="563" y="308" width="74" height="30" rx="15"/>
+    <rect x="713" y="308" width="74" height="30" rx="15"/><rect x="793" y="308" width="74" height="30" rx="15"/><rect x="873" y="308" width="74" height="30" rx="15"/>
+  </g>
+  <g font-size="12.5" fill="#475569" text-anchor="middle">
+    <text x="130" y="328">bug fix</text><text x="210" y="328">tests</text><text x="290" y="328">docs</text>
+    <text x="440" y="328">survey</text><text x="520" y="328">writing</text><text x="600" y="328">figures</text>
+    <text x="750" y="328">ingest</text><text x="830" y="328">analysis</text><text x="910" y="328">report</text>
+  </g>
+  <text x="520" y="364" font-size="12.5" fill="#64748b" text-anchor="middle">staff sessions: one task each, opened by their controller, running side by side</text>
+
+  <!-- files on disk -->
+  <rect x="85" y="394" width="870" height="76" rx="14" fill="#eef3ff" stroke="#c5d3fb"/>
+  <g transform="translate(116 412)">
+    <path d="M0 0 H22 L32 10 V40 H0 Z" fill="#ffffff" stroke="#3b5bdb" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M22 0 V10 H32" fill="none" stroke="#3b5bdb" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M7 19 H25 M7 26 H25 M7 33 H18" stroke="#3b5bdb" stroke-width="1.6" stroke-linecap="round"/>
+  </g>
+  <text x="170" y="427" font-size="15" font-weight="700" fill="#1e3a8a">The work is recorded in plain Markdown files in each project folder</text>
+  <text x="170" y="450" font-size="13" fill="#475569">Work orders, notes and decisions waiting for you live on disk. Close everything, reboot; /boot brings the controller back.</text>
+</svg>

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# line-reopen <角色> --chrome [--dry-run] [--root <dir>] [--beacons <dir>] —— 已开着的线带上一项能力原地接回(v4.78 B236,用户 11-24 裁「B」)。
+# 为什么:Chrome 插件(Claude in Chrome)不全局开,只给点名的线开,而 --chrome 只能在起 claude 时给;会话里 /chrome 开不了。
+#         以前只能手工 kill-session + new-session + resume,tmux 名、窗格、降优先级都要自己凑。
+# 做什么(同一窗格、同一会话号、原启动参数照搬 + 能力参数):
+#   1 定位:sessions-here --pid <角色>(两活 ⇒ 退出 3)· 注册表 session_id / name / state · claude 所在 tmux 窗格
+#   2 核(任一条不符 ⇒ 零动作,退出 3 / 4):交互线、在 tmux 窗格里、窗格根进程是 line-hold(经 dispatch 开的线)、线闲、输入框空;
+#     已带该参数 ⇒ 退出 0 不动。
+#   3 新命令行 = 原 /proc/<pid>/cmdline 去掉 --resume/-r/--continue/-c/--session-id/--fork-session/--no-chrome 与旧 --name,
+#     加 --name <注册表里的现名>(/rename 过的照现名)--resume <注册表 session_id> 与能力参数;前缀照 dispatch(systemd-run scope + nice)。
+#   4 往输入框打 /exit(打完核对输入框正好是它才回车)→ 等 ≤30 s claude 退出(line-hold 进持位)→ `tmux respawn-pane -k` 在原窗格起新命令
+#     (被 -k 换掉的只是持位的 line-hold 壳,claude 已退出)→ 等 ≤45 s 线回到花名册,读回会话号与命令行。
+#   --dry-run 只做 1–3,打印新命令行,零动作。
+# 能力白名单与 dispatch 工单「能力」格同一张(现只有 chrome);不做任意参数透传,白名单里永远不放与权限模式有关的参数。
+# ⛔ 不替用户清输入框、不往忙线打字;这会关掉再接回一个会话 —— 用户正在直聊的线先问用户。
+# 退出码:0 成 / 已带 / --dry-run · 3 两活 / 线忙 / 输入框有字 / /exit 后没退出 · 4 用法 / 白名单外 / 不是 line-hold 窗格 · 5 接回后没进花名册 · 6 接回了但读回不符
+set -euo pipefail
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+ME=$(cd "$(dirname "$_me")" && pwd -P); SH=$ME/sessions-here
+. "$ME/_platform.sh" || { echo "line-reopen: 缺平台小层 _platform.sh" >&2; exit 5; }
+die() { local c=$1; shift; echo "line-reopen: $*" >&2; exit "$c"; }
+usage() { sed -n '2,/^set -euo/p' "$_me" | grep '^#' | cut -c3-; }
+ROLE=""; CAP=""; DRY=0; SHARGS=()
+while [[ $# -gt 0 ]]; do case $1 in
+  -h|--help) usage; exit 0 ;;
+  --dry-run) DRY=1; shift ;;
+  --root|--beacons) SHARGS+=("$1" "$2"); shift 2 ;;
+  --chrome) CAP=chrome; shift ;;
+  --*) die 4 "白名单外的开关「$1」(能力只认 --chrome;B236 不做任意参数透传)" ;;
+  *) [[ -z $ROLE ]] || die 4 "多给了参数「$1」"; ROLE=$1; shift ;;
+esac; done
+[[ -n $ROLE && -n $CAP ]] || { usage >&2; exit 4; }
+cap_arg() { case $1 in chrome) echo --chrome ;; *) return 1 ;; esac; }
+CA=$(cap_arg "$CAP")
+SOCK=${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}
+T() { "$(plat_tmux_bin)" -S "$SOCK" "$@"; }
+SHX() { "$SH" ${SHARGS[@]+"${SHARGS[@]}"} "$@"; }
+
+# ---- 1 定位 ----
+set +e; PID=$(SHX --pid "$ROLE" 2>&1); rc=$?; set -e
+case $rc in 0) ;; 3) die 3 "角色 $ROLE 两个活会话 ⇒ 停,报用户:$PID" ;; *) die 4 "找不到 $ROLE 的活会话(rc=$rc):$PID" ;; esac
+J=$(SHX --json "$ROLE"); SID=$(jq -r '.session_id // empty' <<<"$J"); NM=$(jq -r '.name // empty' <<<"$J")
+KIND=$(jq -r '.kind // "?"' <<<"$J"); B=$(jq -r '.beacons // empty' <<<"$J"); CWD=$(jq -r '.cwd // empty' <<<"$J")
+[[ $KIND == interactive ]] || die 4 "线 $ROLE 是 $KIND 会话,不是窗格里的交互线 ⇒ 没法原地接回"
+[[ -n $SID && -d $CWD ]] || die 4 "注册表里读不到 $ROLE 的会话号 / 目录($J)"
+mapfile -d '' ARGV < "/proc/$PID/cmdline" || die 4 "读不到 /proc/$PID/cmdline"
+case ${ARGV[0]##*/} in bash|sh|node|env) ARGV=("${ARGV[@]:1}") ;; esac   # 经解释器起的(脚本形 claude)⇒ 再去一格,ARGV[0] 总是 claude 本身
+for a in "${ARGV[@]:1}"; do [[ $a == "$CA" ]] && { echo "line-reopen: $ROLE(pid $PID)启动时已带 $CA ⇒ 不动"; exit 0; }; done
+PANE=""; PANE_PID=""
+while read -r pp pid_; do p=$PID; n=0
+  while [[ $p =~ ^[0-9]+$ ]] && (( p > 1 && n++ < 64 )); do [[ $p == "$pp" ]] && { PANE=$pid_; PANE_PID=$pp; break 2; }; p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); done
+done < <(T list-panes -a -F '#{pane_pid} #{pane_id}' 2>/dev/null)
+[[ -n $PANE ]] || die 4 "线 $ROLE(pid $PID)不在 tmux 窗格里($SOCK)⇒ 照手工步骤:用户在该线 /exit,再 cd $(printf %q "$CWD") && claude --resume $SID $CA <原参数>"
+grep -qa 'line-hold' "/proc/$PANE_PID/cmdline" 2>/dev/null || die 4 "窗格 $PANE 的根进程不是 line-hold(不是 dispatch 开的线)⇒ /exit 后窗格会关或落到 shell,不替你接;照手工步骤:/exit → cd $(printf %q "$CWD") && claude --resume $SID $CA <原参数>"
+
+# ---- 2 核 ----
+ST=$(jq -r '.state // "?"' <<<"$J"); [[ $ST == idle ]] || die 3 "线 $ROLE 正忙(state=$ST)⇒ 不往忙线里打字;等它闲下来重跑"
+input_state() {  # empty | typed:<字> | none;判法同 line-clear(B83):剔掉暗色段再看剩字,「半句草稿 + 暗色补全」不当空(B187)
+  local l; l=$(T capture-pane -p -e -t "$1" 2>/dev/null | grep -a $'^\(\e\[[0-9;]*m\)*❯' | tail -1) || true
+  [[ -n $l ]] || { echo none; return; }
+  l=$(perl -CSD -pe 's/\e\[(?:2|90)m.*?(?=\e\[[0-9;]*m|$)//g; s/\e\[[0-9;]*m//g; s/\x{a0}/ /g; s/^\s+|\s+$//g' <<<"${l#*❯}")
+  if [[ -z $l ]]; then echo empty; else echo "typed:${l:0:40}"; fi; }
+input_text() { T capture-pane -p -t "$1" 2>/dev/null | awk '/^❯/{buf=""; on=1} on && /^─/{on=0; last=buf} on{sub(/^❯/,""); buf=buf $0} END{print (on?buf:last)}' | sed 's/\xc2\xa0//g' | tr -d '[:space:]'; }
+IS=$(input_state "$PANE"); [[ $IS == empty ]] || die 3 "线 $ROLE 输入框不空($IS)⇒ 可能有人正在打字,不混键;报用户"
+
+# ---- 3 新命令行 ----
+NEW=(); skip=0
+for a in "${ARGV[@]:1}"; do
+  if (( skip )); then skip=0; continue; fi
+  case $a in
+    --resume|-r|--session-id|--name|-n) skip=1 ;;
+    --resume=*|--session-id=*|--name=*|--continue|-c|--fork-session|--no-chrome) ;;
+    *) NEW+=("$a") ;;
+  esac
+done
+NEW+=(--name "${NM:-$ROLE}" --resume "$SID" "$CA")
+CPU_W=${DISPATCH_CPU_WEIGHT:-20}; CPU_N=${DISPATCH_NICE:-10}
+pre() { if systemd-run --user --scope -q -p CPUWeight="$CPU_W" true >/dev/null 2>&1; then
+    printf 'systemd-run --user --scope -q -p CPUWeight=%q --unit=%q nice -n %q ' "$CPU_W" "cs-staff-$(systemd-escape -- "${NM:-$ROLE}" 2>/dev/null || echo x)-$$-r" "$CPU_N"
+  else printf 'nice -n %q ' "$CPU_N"; fi; }
+inner="command tmux -S $(printf %q "$SOCK") set-option -p -t \"\$TMUX_PANE\" remain-on-exit on 2>/dev/null; umask 0002; unset CLAUDECODE \$(compgen -v CLAUDE_); exec $(printf %q "$ME/line-hold") $(pre)claude$(printf ' %q' "${NEW[@]}")"
+echo "line-reopen: $ROLE pid=$PID pane=$PANE session=$SID name=${NM:--} cwd=$CWD"
+echo "  新命令行:claude$(printf ' %q' "${NEW[@]}")"
+(( !DRY )) || { echo "  --dry-run ⇒ 零动作"; exit 0; }
+
+# ---- 4 /exit → 持位 → 原窗格接回 ----
+T send-keys -t "$PANE" -l "/exit"; sleep 1
+[[ $(input_text "$PANE") == "/exit" ]] || die 3 "输入框内容对不上 /exit(有人同时在打字?)⇒ 没回车,字原样留着;报用户"
+T send-keys -t "$PANE" Enter
+for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+kill -0 "$PID" 2>/dev/null && die 3 "打了 /exit,30 s 内 claude(pid $PID)没退出(多半停在确认框)⇒ 去窗格 $PANE 看一眼;线还在,没接回"
+[[ $(T display-message -p -t "$PANE" '#{pane_pid}' 2>/dev/null) == "$PANE_PID" ]] || die 5 "claude 已退出,但窗格 $PANE 不在 / 根进程变了 ⇒ 手工接回:cd $(printf %q "$CWD") && claude$(printf ' %q' "${NEW[@]}")"
+env -u CLAUDECODE $(env | grep -oE '^CLAUDE[A-Z_0-9]*' | sed 's/^/-u /') "$(plat_tmux_bin)" -S "$SOCK" respawn-pane -k -t "$PANE" -c "$(cs_tmux_fmt "$CWD")" "bash -c $(printf %q "$inner")"
+NP=""; for _ in $(seq 1 45); do NP=$(SHX --pid "$ROLE" 2>/dev/null) && [[ -n $NP && $NP != "$PID" ]] && break; NP=""; sleep 1; done
+[[ -n $NP ]] || die 5 "已在窗格 $PANE 起新命令,45 s 内没回花名册 ⇒ tmux attach 看一眼(多半卡在对话框);别重复开"
+NSID=$(SHX --json "$ROLE" | jq -r '.session_id // empty'); NCL=$(tr '\0' ' ' < "/proc/$NP/cmdline" 2>/dev/null || true)
+LOG=${B:+$B/log-$(date +%F).md}
+[[ -z $LOG || ! -f $LOG ]] || printf -- '- %s · 原地接回(line-reopen,B236)· %s · 加 %s · 会话 %s → %s · pid %s → %s\n' "$(date +%H:%M)" "$ROLE" "$CA" "$SID" "${NSID:-?}" "$PID" "$NP" >> "$LOG"
+echo "  接回:pid $PID → $NP · 会话 $SID → ${NSID:-?}"
+echo "  命令行:$NCL"
+[[ " $NCL " == *" $CA "* ]] || die 6 "新进程命令行里没有 $CA ⇒ 核窗格 $PANE"
+[[ $NSID == "$SID" ]] || die 6 "会话号变了($SID → ${NSID:-?})⇒ 对话内容在原会话号下;报用户"
+echo "line-reopen: ok"

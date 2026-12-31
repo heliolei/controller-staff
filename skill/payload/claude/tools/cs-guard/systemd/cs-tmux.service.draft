@@ -1,0 +1,27 @@
+# NOT INSTALLED (user ruling 10-18: stays a draft). Its ExecStopPost path is the one alert this directory ships.
+# DRAFT 2026-10-18 B46 (revised after review, see note §8 Q4) — ~/.config/systemd/user/cs-tmux.service : the main tmux server as a permanent unit
+# (today it is a transient unit from systemd-run, whose definition vanishes when it stops: journal 23:34 "Failed to open
+#  /run/user/1000/systemd/transient/tmux-claude-192828.service").
+# kill-server makes tmux exit 0 => systemd sees Result=success (measured 10-18 on an isolated unit), so OnFailure= never fires;
+# ExecStopPost= runs on every stop, Restart=always brings an empty server back in 3 s, ExecStartPost= refills it.
+[Unit]
+Description=Main tmux server for Claude sessions (controller-staff)
+StartLimitIntervalSec=600
+StartLimitBurst=3
+After=graphical-session.target
+
+[Service]
+Type=forking
+# no-op if a main server already exists (an accidental start must not alert or restart anything)
+ExecCondition=/bin/sh -c '! /usr/bin/tmux -S /tmp/tmux-%U/default has-session 2>/dev/null'
+UnsetEnvironment=TMUX TMUX_PANE
+ExecStart=/usr/bin/tmux new-session -d -s _keep
+ExecStopPost=%h/.claude/tools/cs-guard/cs-outage-alert
+# no ExecStartPost restore: recovery stays a manual command (note §8 Q3)
+Restart=always
+RestartSec=3
+# the panes live in their own tmux-spawn-*.scope units, so stopping this unit does not kill them directly;
+# they die from the server closing their ptys (SIGHUP), same as kill-server.
+
+[Install]
+WantedBy=graphical-session.target

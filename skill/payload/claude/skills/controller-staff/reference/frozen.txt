@@ -1,0 +1,35 @@
+# 冻结清单(B140 F-0,2026-11-07,用户 11-07 裁)—— 自改(自派单)永不许碰的文件。
+# release-smoke 每次核这里每条的 sha256(对照 reference/frozen.sha256);变了 ⇒ 拒发版。
+# 要改其中任何一条 ⇒ 停,报总控。只有用户点名、工单里写了 `frozen-ok:` 的单能改(guard-claim 对所有员工线拦其余,B140-b);
+# ws-sweep 每小时独立核一次(notes/health/frozen.json),冻结件 / frozen.sha256 / 已发布版 / current / freeze 行有变就亮 WARN。
+# 格式:每行一条;相对 skill 根,或 ~/ 开头;目录 = 整目录;「文件@段名」= 文件里 `# >>> frozen:段名` 到 `# <<< frozen:段名` 那一段;
+#       「文件@^段名」= 第 1 行到 `# <<< frozen:段名`(B140-b:跳板前的行也冻住)。
+# 为什么是这些:B139 冒烟 §1(开发头直跑、钉版挡不住)+ §2(量具 / 阈值一行就能刷好指标)。
+
+# 开机 / 收尾行为(从开发头直跑,release/rollback 覆盖不到)
+~/.claude/skills/boot/SKILL.md
+~/.claude/skills/save/SKILL.md
+reference/bin/boot-report@^trampoline
+reference/bin/reanchor
+reference/bin/compact-mark
+reference/bin/verify-delivery
+reference/bin/story-mine
+reference/bin/guard-claim
+reference/templates/project-settings.json
+reference/templates/_beacons/staff-settings.json
+
+# 发版机制本身
+reference/bin/release
+reference/bin/upgrade
+reference/bin/rollback
+reference/bin/release-smoke
+reference/frozen.txt
+
+# 量具与阈值(指标靠它们量;改了等于改尺子)
+reference/bin/beacon-size
+reference/bin/boot-cost
+reference/bin/line-metrics
+reference/bin/metrics
+reference/metrics.txt
+reference/smoke
+~/platform-ws/tools/ws-sweep@sweep

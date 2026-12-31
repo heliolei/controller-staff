@@ -1,0 +1,21 @@
+# release-smoke 夹具期望值(B140 F-0,2026-11-07)。本文件 + fixture/ + order.md 都在冻结清单里:改它 = 改量具,只许用户点名的单。
+# 期望值写死在这里,不从被测脚本推(B139 §1:静默坏版 rc=0 但读数错)。
+pending=2
+lint_level=🟢
+lint_dead=0
+lint_paths_checked_min=10
+dispatch_check=check: role=fix class=B
+# boot-report --no-inline 必须出现的「== 键」(13 段)
+key=身份
+key=环境
+key=等你
+key=最新 handoff
+key=故事线
+key=花名册
+key=各线工单状态
+key=各线 origin
+key=ws-sweep 上次全量真跑(清理)
+key=待裁决
+key=各线待裁决
+key=最近 3 天改动
+key=体积 / 指针

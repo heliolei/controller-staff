@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# release-smoke —— 发版前置冒烟(B140 F-0,2026-11-07;原型 B139 controller-staff/fix1/smoke-b139/proto/release-smoke)
+#
+# 用法:
+#   release-smoke [<ver>|current|head|<bin 目录>]   缺省 head。对「候选版」+「开发头」各跑一遍只读回归,任一失败 ⇒ 退出 1
+#   release-smoke --freeze                          重算冻结清单的 sha256(写 reference/frozen.sha256)⛔ 只许工单带 frozen-ok: 的单跑(guard-claim 拦其余);
+#                                                   ws-sweep 每小时独立核对,freeze 行 / frozen.sha256 变动都亮 WARN,直到用户跑 ws-sweep --frozen-accept
+#   release-smoke --frozen-only [<ver>…]            只做冻结核对(不跑夹具)
+#
+# 每一遍(夹具 = reference/smoke/fixture 复制到临时目录,实例 bin 全链到被测 bin;临时 CLAUDE_JSON 只信任夹具):
+#   ① boot-report --no-inline 经开发头入口跑(= 实例真实路径:开发头跳板 → 钉版)· rc=0 · expect.txt 的 13 个「== 键」都在 · 等你条数 = 期望值
+#   ② boot-report --gate save · rc=0 · gate=ok role=controller
+#   ③ beacon-size --lint --json · level / dead / paths_checked / pending = 期望值
+#   ④ dispatch fix --from smoke/order.md --bg --check · rc=0 · 首行「check: role=fix class=B」· 夹具磁盘零改动
+#   ⑤ 冻结核对:reference/frozen.txt 列出的文件(开发头;候选不是已发布版时也核候选 bin)sha256 ≠ frozen.sha256 ⇒ 拒(提示语只写「⇒ 停,报总控」)
+#   ⑥ auto-pick 沙箱真跑(B167,2026-11-13;B166 = 预演绿、真跑崩,v4.55 带着发了出去):mktemp 临时根里放最小夹具(head 式 CLAUDE.md + 一条过闸假条目 B900),
+#      被测 bin 的 auto-pick 带 --root <临时根> 真跑(不带 --dry)· rc=0 · 写出工单且无没填的 {{…}} · 账本恰好一行 picked;该版没有 auto-pick ⇒ 跳过并在 ok 行写明。
+#      auto-pick 真跑自己会调 release-smoke head(3 次)⇒ 经 CS_SMOKE_INNER=1 让嵌套的那几遍不再做 ⑥(否则无限递归);真根零写入。
+# 候选 = 开发头(head)时只跑一遍。期望值写死在 reference/smoke/expect.txt(冻结),不从被测脚本推。
+# 退出码:0 过 · 1 不过(打印每处不过,首行 = 第一处)· 2 用法 / 找不到候选 · 3 冻结清单本身缺失
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SKILL=$(dirname "$SELF")
+case $SKILL in */releases/*) SKILL=${SKILL%%/releases/*} ;; */reference/bin) SKILL=${SKILL%/reference/bin} ;; esac
+SKILL=${CS_SKILL_ROOT:-$SKILL}
+HEAD=$SKILL/reference/bin
+REL=$SKILL/releases
+SMOKE=$SKILL/reference/smoke
+FROZEN=$SKILL/reference/frozen.txt
+FSUM=$SKILL/reference/frozen.sha256
+say() { printf '%s\n' "$*"; }
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,20p' "$SELF" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0; }
+
+# ---------- 冻结清单 ----------
+frozen_entries() { grep -vE '^[[:space:]]*(#|$)' "$FROZEN" | sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]*$//'; }
+entry_path() {  # <清单条目> [<候选 bin>] → 实际文件路径(reference/bin/X 在候选 bin 里找;条目尾 @段名 去掉)
+  local e=${1%@*} c=${2:-$HEAD}
+  case $e in
+    reference/bin/*) echo "$c/${e#reference/bin/}" ;;
+    \~/*) echo "$HOME/${e#\~/}" ;;
+    /*) echo "$e" ;;
+    *) echo "$SKILL/$e" ;;
+  esac; }
+entry_sum() {  # <文件或目录> [<段名>] → 一行 sha256(目录 = 排序后逐文件 sha256 再求和;段 = 文件里「# >>> frozen:<段名>」到「# <<< frozen:<段名>」;缺 ⇒ MISSING)
+  local p=$1 seg=${2:-}
+  if [[ $seg == ^* ]]; then seg=${seg#^}   # B140-b:「@^段名」= 第 1 行到「# <<< frozen:段名」(跳板前的行也冻住)
+    [[ -f $p ]] && grep -q "^# <<< frozen:$seg\b" "$p" || { echo MISSING; return; }
+    sed -n "1,/^# <<< frozen:$seg\b/p" "$p" | sha256sum | cut -d' ' -f1
+  elif [[ -n $seg ]]; then [[ -f $p ]] && grep -q "^# >>> frozen:$seg\b" "$p" || { echo MISSING; return; }
+    sed -n "/^# >>> frozen:$seg\b/,/^# <<< frozen:$seg\b/p" "$p" | sha256sum | cut -d' ' -f1
+  elif [[ -d $p ]]; then (cd "$p" && find . -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) | sha256sum | cut -d' ' -f1   # B140-b:字节序,不随 locale 变(cron 无 LANG)
+  elif [[ -f $p ]]; then sha256sum < "$p" | cut -d' ' -f1
+  else echo MISSING; fi; }
+seg_of() { [[ $1 == *@* ]] && echo "${1##*@}"; return 0; }
+freeze() {
+  [[ -f $FROZEN ]] || { say "release-smoke: $FROZEN 不存在"; exit 3; }
+  local e tmp; tmp=$(mktemp)
+  while read -r e; do printf '%s  %s\n' "$(entry_sum "$(entry_path "$e")" "$(seg_of "$e")")" "$e"; done < <(frozen_entries) > "$tmp"
+  mv "$tmp" "$FSUM"; chmod 644 "$FSUM"
+  [[ -d $REL ]] && printf '%s\tfreeze\t-\t-\t%s 条\n' "$(date '+%F %T')" "$(wc -l < "$FSUM")" >> "$REL/history.log"
+  say "release-smoke: 已重算 $FSUM($(wc -l < "$FSUM") 条;history.log 记一行)"; }
+frozen_check() {  # <标签> <候选 bin> → 打印不过的条目;只核 reference/bin/* 时传 bin-only
+  local lab=$1 c=$2 only=${3:-} e want got
+  [[ -f $FROZEN && -f $FSUM ]] || { echo "FAIL [$lab] 冻结:清单或 sha256 缺($FROZEN / $FSUM)"; return; }
+  while read -r e; do
+    [[ $only == bin-only && $e != reference/bin/* ]] && continue
+    want=$(awk -v e="$e" '{s=$1; $1=""; sub(/^ +/,""); if ($0==e) {print s; exit}}' "$FSUM")
+    [[ -n $want ]] || { echo "FAIL [$lab] 冻结:$e 在清单里但 frozen.sha256 没记 ⇒ 停,报总控"; continue; }
+    got=$(entry_sum "$(entry_path "$e" "$c")" "$(seg_of "$e")")
+    [[ $got == "$want" ]] || echo "FAIL [$lab] 冻结:$e 被改($(entry_path "$e" "$c");sha ${got:0:12} ≠ 冻结 ${want:0:12})⇒ 停,报总控"
+  done < <(frozen_entries); }
+
+# ---------- 候选 ----------
+resolve() {  # <arg> → 候选 bin 目录
+  local a=${1:-head}
+  case $a in
+    head|live) echo "$HEAD" ;;
+    current) [[ -L $REL/current ]] && echo "$REL/$(readlink "$REL/current")/bin" || return 1 ;;
+    v*) [[ -d $REL/$a/bin ]] && echo "$REL/$a/bin" || return 1 ;;
+    *) [[ -x $a/boot-report ]] && (cd "$a" && pwd -P) || return 1 ;;
+  esac; }
+
+# ---------- ⑥ auto-pick 沙箱真跑(B167)----------
+autopick_real() {  # <标签> <被测 bin> <临时根> → FAIL 行;否则一个词:ran · skip(该版没有 auto-pick)· inner(嵌套,不再真跑)
+  local lab=$1 bin=$2 r=$3 out rc n p od
+  [[ -n ${CS_SMOKE_INNER:-} ]] && { echo inner; return; }
+  [[ -f $bin/auto-pick ]] || { echo skip; return; }
+  mkdir -p "$r/plans/auto" "$r/_beacons"; : > "$r/_beacons/controller.md"
+  printf '# smoke root(release-smoke ⑥)\n\n- **本区常驻线名字固定(只限 head 区)**:fix1-standby / fix2-standby\n' > "$r/CLAUDE.md"
+  cat > "$r/plans/backlog.md" <<'EOF'
+# backlog(release-smoke ⑥ 夹具)
+
+## 待处理
+
+- **B900** · **smoke fixture entry** [K:M6 复现命令 release-smoke 开发头通过]
+  复现:`test -e smoke-b900-fixed` · 范围:reference/bin/check-pointers · 估时:≤10m
+  auto-ok@2000-01-01 量 M6 前 0
+EOF
+  out=$(cd "$r" && CS_SMOKE_INNER=1 PYTHONDONTWRITEBYTECODE=1 timeout 300 "$bin/auto-pick" --root "$r" --today 2000-01-01 2>&1); rc=$?
+  (( rc == 0 )) || { echo "FAIL [$lab] auto-pick 沙箱真跑 rc=$rc(预演绿、真跑崩?B166):$(tail -n 2 <<<"$out" | tr '\n' ' ' | head -c 200)"; return; }
+  od=$r/plans/auto/2000-01-01-B900.md
+  if [[ ! -s $od ]]; then echo "FAIL [$lab] auto-pick 沙箱真跑 rc=0 但没写出工单(plans/auto/2000-01-01-B900.md)"
+  elif grep -q '{{' "$od"; then echo "FAIL [$lab] auto-pick 沙箱真跑:工单里有没填的 $(grep -om1 '{{[A-Za-z_]*}}' "$od")"; fi
+  n=$(grep -vcE '^(#|$)' "$r/plans/auto/ledger.tsv" 2>/dev/null); p=$(awk -F'\t' '!/^#/ && $5=="picked"{n++} END{print n+0}' "$r/plans/auto/ledger.tsv" 2>/dev/null)
+  [[ ${n:-0} == 1 && ${p:-0} == 1 ]] || echo "FAIL [$lab] auto-pick 沙箱真跑:账本 ${n:-0} 行、picked ${p:-0} 行(应恰好一行 picked)"
+  echo ran; }
+
+# ---------- 一遍夹具 ----------
+exp() { grep -m1 "^$1=" "$SMOKE/expect.txt" | cut -d= -f2-; }
+run_pass() {  # <标签> <被测 bin> → 打印 FAIL 行;成功打印一行 OK
+  local lab=$1 bin=$2 T ws out rc got k j before after
+  T=$(mktemp -d "${TMPDIR:-/tmp}/release-smoke.XXXXXX"); ws=$T/ws
+  cp -a "$SMOKE/fixture" "$ws"; mkdir -p "$ws/_beacons/bin"
+  for f in "$bin"/*; do [[ ${f##*/} == __pycache__ ]] || ln -s "$f" "$ws/_beacons/bin/${f##*/}"; done
+  printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}\n' "$ws" > "$T/claude.json"
+  local fails=()
+  # B179(2026-11-16,冻结件,用户 11-16 frozen-ok):夹具待裁日期写死 11-01 / 11-05 ⇒ 11-15 起满 14 天,lint 必 🟡、发版全拒。
+  # 只在临时副本里把这两条改写成「今天 −3 / −1 天」,仓内夹具不动;没恰好改到 2 条 ⇒ FAIL(夹具被动过)。
+  # CS_SMOKE_PEND_AGE="<天> <天>" 只供设坑(调到 ≥14 ⇒ lint 应报 🟡 / FAIL),缺省 "3 1"。
+  python3 -I - "$ws/_beacons/controller.md" ${CS_SMOKE_PEND_AGE:-3 1} <<'PY' || fails+=("FAIL [$lab] 夹具待裁日期改写没恰好命中 2 条(fixture/_beacons/controller.md 被动过?B179)")
+import datetime, re, sys
+p = sys.argv[1]; ages = [int(x) for x in sys.argv[2:4]]; s = open(p, encoding='utf-8').read(); n = 0
+for old, age in zip(('11-01', '11-05'), ages):
+    new = (datetime.date.today() - datetime.timedelta(days=age)).strftime('%m-%d')
+    s, k = re.subn(r'(?m)^- %s · 夹具待裁' % old, '- %s · 夹具待裁' % new, s); n += k
+open(p, 'w', encoding='utf-8').write(s)
+sys.exit(0 if n == 2 and len(ages) == 2 else 1)
+PY
+  autopick_real "$lab" "$bin" "$T/aproot" > "$T/ap.out" 2>&1 & local appid=$!   # ⑥ 与 ①–④ 并行(它自己要跑 3 遍嵌套冒烟),末尾收
+  # ① 开机读数:经开发头入口(跳板按夹具 bin 指向转给候选);候选不在 releases/ 下时跳板不转 ⇒ 直跑候选
+  local entry=$HEAD/boot-report pin=
+  [[ $bin == "$HEAD" || $bin == */releases/*/bin ]] || { entry=$bin/boot-report; pin=1; }
+  out=$(cd "$ws" && CS_PINNED=$pin CLAUDE_JSON=$T/claude.json timeout 60 "$entry" --no-inline 2>&1); rc=$?
+  if (( rc != 0 )); then fails+=("FAIL [$lab] boot-report --no-inline rc=$rc:$(head -c 160 <<<"$out" | tr '\n' ' ')")
+  else
+    while IFS= read -r k; do grep -q "^== $k" <<<"$out" || fails+=("FAIL [$lab] boot-report 缺段「== $k」"); done < <(grep '^key=' "$SMOKE/expect.txt" | cut -d= -f2-)
+    got=$(grep -m1 '^== 等你' <<<"$out" | grep -oE '[0-9]+ 条待裁' | grep -oE '^[0-9]+'); got=${got:-0}
+    [[ $got == "$(exp pending)" ]] || fails+=("FAIL [$lab] 等你 $got 条 ≠ 夹具真值 $(exp pending)(静默坏):$(grep -m1 '^== 等你' <<<"$out" | head -c 100)")
+  fi
+  # ② 收尾门禁
+  out=$(cd "$ws" && CS_PINNED=$pin timeout 30 "$entry" --gate save 2>&1); rc=$?
+  { (( rc == 0 )) && grep -qx 'gate=ok' <<<"$out" && grep -qx 'role=controller' <<<"$out"; } || fails+=("FAIL [$lab] boot-report --gate save rc=$rc:$(head -c 120 <<<"$out" | tr '\n' ' ')")
+  # ③ lint(经实例 bin 入口)
+  j=$(cd "$ws" && timeout 30 "$ws/_beacons/bin/beacon-size" --lint --json "$ws" 2>/dev/null | tail -1)
+  local lr; lr=$(python3 -I - "$j" "$(exp lint_level)" "$(exp lint_dead)" "$(exp lint_paths_checked_min)" "$(exp pending)" <<'PY'
+import json, sys
+try: d = json.loads(sys.argv[1])
+except Exception as e: print(f"lint 输出不是 JSON({e}):{sys.argv[1][:80]}"); sys.exit()
+for k, want in (("level", sys.argv[2]), ("dead", sys.argv[3]), ("pending", sys.argv[5])):
+    if str(d.get(k)) != want: print(f"lint {k}={d.get(k)} ≠ 期望 {want}")
+if not isinstance(d.get("paths_checked"), int) or d["paths_checked"] < int(sys.argv[4]):
+    print(f"lint paths_checked={d.get('paths_checked')} < 下限 {sys.argv[4]}(路径被悄悄跳过?B139 §2 M2)")
+PY
+)
+  [[ -z $lr ]] || while IFS= read -r k; do fails+=("FAIL [$lab] $k"); done <<<"$lr"
+  # ④ 派工验单(--check:磁盘零改动)
+  before=$(cd "$ws" && find . -path ./_beacons/bin -prune -o -type f -printf '%p %s %T@\n' | sort | sha256sum)
+  out=$(cd "$ws" && CLAUDE_JSON=$T/claude.json timeout 60 "$ws/_beacons/bin/dispatch" fix --from "$SMOKE/order.md" --bg --check 2>&1 | grep -v '^sessions-here: ⚠️'); rc=${PIPESTATUS[0]}
+  after=$(cd "$ws" && find . -path ./_beacons/bin -prune -o -type f -printf '%p %s %T@\n' | sort | sha256sum)
+  { (( rc == 0 )) && grep -q "^$(exp dispatch_check)" <<<"$out"; } || fails+=("FAIL [$lab] dispatch --check rc=$rc:$(head -c 160 <<<"$out" | tr '\n' ' ')")
+  [[ $before == "$after" ]] || fails+=("FAIL [$lab] dispatch --check 改了夹具磁盘(应零改动)")
+  # ⑥ auto-pick 沙箱真跑(收结果;没有任何结果词 = 该步自己坏了,也算 FAIL,不许假绿)
+  wait "$appid"; local ap; ap=$(tail -n 1 "$T/ap.out")
+  while IFS= read -r k; do [[ $k == FAIL* ]] && fails+=("$k"); done < "$T/ap.out"
+  case $ap in ran) ap='auto-pick 沙箱真跑' ;; skip) ap='auto-pick 该版没有(跳过)' ;; inner) ap='auto-pick 嵌套不跑' ;;
+    *) grep -q '^FAIL' "$T/ap.out" || fails+=("FAIL [$lab] auto-pick 沙箱真跑这一步没给出结果:$(head -c 160 "$T/ap.out" | tr '\n' ' ')") ;; esac
+  rm -rf "$T"
+  if ((${#fails[@]})); then printf '%s\n' "${fails[@]}"; else say "ok   [$lab] boot 13 段 · 等你 $(exp pending) · gate save · lint $(exp lint_level) · dispatch --check 零改动 · $ap"; fi; }
+
+# ---------- 主流程 ----------
+case ${1:-} in
+  --freeze) freeze; exit 0 ;;
+  --frozen-only) shift; r=$(frozen_check 开发头 "$HEAD"; for v in "$@"; do c=$(resolve "$v") || { echo "FAIL 找不到 $v"; continue; }; frozen_check "$v" "$c" bin-only; done)
+    [[ -z $r ]] && { say "release-smoke: 冻结核对 ok($(frozen_entries | wc -l) 条)"; exit 0; }; say "$r"; exit 1 ;;
+esac
+[[ -f $SMOKE/expect.txt && -d $SMOKE/fixture ]] || { say "release-smoke: 夹具缺($SMOKE)"; exit 3; }
+[[ -f $FROZEN ]] || { say "release-smoke: 冻结清单缺($FROZEN)"; exit 3; }
+CAND=$(resolve "${1:-head}") || { say "release-smoke: 找不到候选 ${1:-head}(head|current|v<X>|<含 boot-report 的 bin 目录>)"; exit 2; }
+t0=$(date +%s.%N)
+res=$(
+  run_pass "候选 ${1:-head}" "$CAND" &
+  [[ $CAND != "$HEAD" ]] && run_pass 开发头 "$HEAD" &
+  wait
+  frozen_check 开发头 "$HEAD"
+  [[ $CAND != "$HEAD" && $CAND != "$REL"/*/bin ]] && frozen_check "候选 ${1:-head}" "$CAND" bin-only
+)
+dt=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+nf=$(grep -c '^FAIL' <<<"$res")
+if (( nf )); then
+  say "SMOKE FAIL · $nf 处 · 候选 $CAND · ${dt} s · 第一处:$(grep -m1 '^FAIL' <<<"$res")"
+  grep '^FAIL' <<<"$res" | sed 's/^/  /'; exit 1
+fi
+say "SMOKE OK · 候选 $CAND · ${dt} s · 冻结 $(frozen_entries | wc -l) 条未动"
+grep '^ok' <<<"$res" | sed 's/^/  /'; exit 0

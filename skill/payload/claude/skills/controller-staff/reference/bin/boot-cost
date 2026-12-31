@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# boot-cost —— 开机成本:一个角色在读到第一条消息之前已经载入多少字节(只读;学 dsh(B58),v4.19 2026-10-20 立)。
+# dsh 用 185 行规则文件管住一个大仓,靠的是「规则有字数上限」;我们先把数量出来,后面每版才有东西可砍。
+#
+# 用法:
+#   boot-cost [<角色目录>]       分项明细(缺省 = cwd):CLAUDE.md 链(全局 → 根 → 各级目录)· memory 分区 MEMORY.md · boot-report 输出 · 合计
+#   boot-cost --all [<目录>]     该目录所在工作区的每个角色一行(roles.tsv 表式按表;相对式 = 根 + 每个 _beacons/<x>/ 且 <根>/<x>/ 存在)
+#   boot-cost --budget [<目录>]  同 --all,再与 _beacons/controller.md 的 `boot_budget` 节比:有角色超 ⇒ 打 OVER、退出 1
+#                                (controller.json 用键 "boot_budget";测试可用 BOOT_BUDGET_FILE=<文件> 指别的 md/json)
+# boot_budget 节写法(只许降不许涨;值 = 上次 `boot-cost --all` 的现状):
+#   ## boot_budget(开机前载入字节上限;只许降不许涨 → B58)
+#   - controller: 40000
+#   - *: 38000              ← 没单列的角色用它;没有 `*` 又没单列 ⇒ 该角色不查
+# 退出码:0 · 1 有 OVER · 2 找不到工作区 / 用法错。没写 boot_budget ⇒ --budget 打一行「未设」、退出 0。
+#
+# 计的是什么(与 Claude Code 实际加载对齐的近似;不计系统提示、工具与 skill 清单、SessionStart hook 输出):
+#   CLAUDE.md 链  = ~/.claude/CLAUDE.md + 从角色目录到 / 每一级的 CLAUDE.md、CLAUDE.local.md、.claude/CLAUDE.md
+#   MEMORY.md     = ~/.claude/projects/<slug>/memory/MEMORY.md,slug 取角色目录所在 git 仓的主根(不在仓里 = 角色目录本身),非字母数字换 -
+#   boot-report   = 在角色目录跑一次同目录 boot-report 的 stdout 字节(钉版实例由它自己的前导转给那一版)
+set -uo pipefail
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+MODE=one
+# B173 第 1 期 e(2026-11-14,冻结件,用户 11-14 frozen-ok):文件大小走平台小层(macOS 的 stat 没有 -c ⇒ claude.md / MEMORY 列恒 0);预算表由 declare -A 改平行数组(macOS 只有 bash 3.2)。
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+. "$(cd "$(dirname "$_me")" && pwd -P)/_platform.sh" || { echo "boot-cost: 缺平台小层 _platform.sh(应与本脚本正本同目录)" >&2; exit 5; }
+case ${1:-} in --all) MODE=all; shift ;; --budget) MODE=budget; shift ;; -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | cut -c3-; exit 0 ;; -*) echo "boot-cost: 未知参数 $1" >&2; exit 2 ;; esac
+DIR=$(cd "${1:-.}" 2>/dev/null && pwd -P) || { echo "boot-cost: 目录不存在 ${1:-}" >&2; exit 2; }
+
+sz() { [[ -f $1 ]] && plat_stat_size "$1" || echo 0; }
+chain() {  # <角色目录> → 每行「字节<TAB>路径」,全局在前、离角色目录最近的在后
+  local d=$1 f out=()
+  while :; do
+    for f in "$d/CLAUDE.md" "$d/CLAUDE.local.md" "$d/.claude/CLAUDE.md"; do [[ -f $f && $f != "$HOME/.claude/CLAUDE.md" ]] && out=("$f" ${out[@]+"${out[@]}"}); done   # ~/.claude/CLAUDE.md 是全局那份,下面单独放最前
+    [[ $d == / ]] && break; d=$(dirname "$d"); done
+  [[ -f $HOME/.claude/CLAUDE.md ]] && out=("$HOME/.claude/CLAUDE.md" ${out[@]+"${out[@]}"})
+  for f in ${out[@]+"${out[@]}"}; do printf '%s\t%s\n' "$(sz "$f")" "$f"; done; }
+memfile() {  # <角色目录> → MEMORY.md 路径(可能不存在)
+  local top common
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && top=${common%/.git}
+  [[ -n ${top:-} && $top != "$common" ]] || top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || top=$1
+  echo "$HOME/.claude/projects/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$top")/memory/MEMORY.md"; }
+br() { (cd "$1" && nice -n 19 "$BIN/boot-report" 2>/dev/null | wc -c); }
+
+# ---- 找工作区与角色(同 boot-report 层 1:往上找 _beacons/,到 $HOME 为止)----
+ROOT=; d=$DIR
+while :; do [[ -d $d/_beacons ]] && { ROOT=$d; break; }; [[ $d == "$HOME" || $d == / ]] && break; d=$(dirname "$d"); done
+roles() {  # → 每行「角色<TAB>目录」
+  local found=$ROOT r p x
+  [[ -n $found ]] || return 1
+  if [[ -f $found/_beacons/roles.tsv ]]; then
+    # B214 第二步(2026-11-20,frozen-ok):lines 布局的表不写总控行 ⇒ 这里补一行「controller = 根」,否则 --all 与总控的开机预算检查量不到总控;量法 / 阈值 / 输出格式不动
+    grep -qE $'^controller\t' "$found/_beacons/roles.tsv" || printf 'controller\t%s\n' "$(cd "$found" && pwd -P)"
+    # 11-27(frozen-ok,用户同意):表里死登记(目录不存在)只 warn 跳过;原先末行死登记让循环体 `[[ -d ]] &&` 返回 1,
+    # 经 pipefail 变成 roles() 失败,被误报成「往上找不到 _beacons/」(11-22–11-27 head 开机载入不出数,源头 _lines/fix3 已关)
+    while IFS=$'\t' read -r r p; do [[ -z $r || $r == \#* ]] && continue; p=${p/#\~/$HOME}
+      if [[ -d $p ]]; then printf '%s\t%s\n' "$r" "$(cd "$p" && pwd -P)"
+      else echo "boot-cost: warn roles.tsv 死登记 $r → ${p/#"$HOME"/\~}(目录不存在,跳过)" >&2; fi; done < "$found/_beacons/roles.tsv" | awk -F'\t' '$1=="controller"{print; next} {rest=rest $0 "\n"} END{printf "%s", rest}'
+  else
+    printf 'controller\t%s\n' "$found"
+    for p in "$found"/_beacons/*/; do x=$(basename "$p")
+      [[ $x == _* || $x == archive || $x == bin || $x == story ]] && continue
+      [[ -d $found/$x ]] && printf '%s\t%s\n' "$x" "$found/$x"; done; true
+  fi; }
+
+if [[ $MODE == one ]]; then
+  echo "== 开机成本:$DIR · $(date '+%F %H:%M')(字节;学 dsh(B58))"
+  t=0; c=0
+  while IFS=$'\t' read -r n f; do printf '  %7d  %s\n' "$n" "${f/#"$HOME"/\~}"; (( c += n )); done < <(chain "$DIR")
+  printf '  %7d  ← CLAUDE.md 链小计\n' "$c"
+  m=$(memfile "$DIR"); mn=$(sz "$m"); printf '  %7d  %s%s\n' "$mn" "${m/#"$HOME"/\~}" "$( [[ -f $m ]] || echo '(不存在)')"
+  b=$(br "$DIR"); printf '  %7d  boot-report 输出\n' "$b"
+  printf '  %7d  合计\n' $(( c + mn + b )); exit 0
+fi
+
+R=$(roles) || { echo "boot-cost: $DIR 不在总控员工工作区里(往上找不到 _beacons/)" >&2; exit 2; }
+# 预算表:角色 → 上限
+LIM_K=(); LIM_V=()
+limof() { local i r=; for (( i = 0; i < ${#LIM_K[@]}; i++ )); do [[ ${LIM_K[i]} == "$1" ]] && r=${LIM_V[i]}; done; echo "$r"; }   # 同键多行取最后一行(同原 declare -A 的覆盖)
+if [[ $MODE == budget ]]; then
+  bf=${BOOT_BUDGET_FILE:-}; [[ -n $bf ]] || { bf=$ROOT/_beacons/controller.md; [[ -f $bf ]] || bf=$ROOT/_beacons/controller.json; }
+  while IFS=$'\t' read -r k v; do [[ -n $k ]] && { LIM_K+=("$k"); LIM_V+=("$v"); }; done < <(
+    if [[ $bf == *.json ]]; then python3 -c 'import json,sys
+d=json.load(open(sys.argv[1])).get("boot_budget") or {}
+[print(f"{k}\t{int(str(v).replace(",","").replace("_",""))}") for k,v in d.items() if str(v).replace(",","").replace("_","").isdigit()]' "$bf" 2>/dev/null
+    elif [[ -f $bf ]]; then awk '/^#+ .*boot_budget/{on=1; next} on&&/^#/{on=0} on' "$bf" \
+      | sed -nE 's/^[-*[:space:]]*`?([A-Za-z0-9_*.-]+|默认)`?[[:space:]]*[:：][[:space:]]*([0-9][0-9,_]*).*/\1\t\2/p' | sed -E 's/[,_]//g; s/^默认\t/*\t/'; fi)
+  (( ${#LIM_K[@]} )) || { echo "boot-cost: ${bf/#"$HOME"/\~} 未设 boot_budget(--budget 不查,退出 0)"; MODE=all; }
+fi
+
+W=$(awk -F'\t' '{if(length($1)>w)w=length($1)} END{print (w>10?w:10)}' <<<"$R")
+printf "%-${W}s %8s %8s %8s %8s%s\n" role claude.md MEMORY boot-rep total "$( [[ $MODE == budget ]] && echo '   上限')"
+rc=0
+while IFS=$'\t' read -r role d; do
+  c=$(chain "$d" | awk -F'\t' '{s+=$1} END{print s+0}'); mn=$(sz "$(memfile "$d")"); b=$(br "$d"); t=$(( c + mn + b ))
+  line=$(printf "%-${W}s %8d %8d %8d %8d" "$role" "$c" "$mn" "$b" "$t")
+  if [[ $MODE == budget ]]; then l=$(limof "$role"); [[ -n $l ]] || l=$(limof "*")
+    if [[ -z $l ]]; then echo "$line        -"
+    elif (( t > l )); then echo "$line $(printf '%8d' "$l")  OVER +$(( t - l ))"; rc=1
+    else echo "$line $(printf '%8d' "$l")"; fi
+  else echo "$line"; fi
+done <<<"$R"
+exit $rc

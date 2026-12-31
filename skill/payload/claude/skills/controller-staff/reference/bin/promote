@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# promote —— 把一个普通目录升格成总控员工工作区:只做「机械的一半」(B182 续,2026-11-16)
+#
+# 用法:promote [--apply] [--json] [--role <角色>]… [--layout lines|root] [--allow-nested] <目录> [<工作区名>]
+#   缺省 = 预演:只打印「将建哪些文件、将挂哪些链接、将登记什么名」,磁盘零改动。加 --apply 才写。
+#   <工作区名> 可省;给了就必须等于登记名(= `regname <目录>`,由路径决定,通常就是目录名)—— 当确认用,防止指错目录。
+#   --role <角色>  可重复;缺省只建总控(单 session 两文件骨架),一条线都不开。给了才加多 session 的那一套。
+#   --layout lines|root  目录布局(B218,2026-11-20)。缺省 lines:出生即有 _beacons/roles.tsv(首行 `# layout: lines`,不写 controller 行);容器目录 _lines/(B222;钉的版本不认表头 lines-dir 时退回 lines/)到第一次开线才建(带 --role 时现在就建),
+#                  员工线工位在 <目录>/_lines/<角色>/(以后新开的线、分支线也落那里;说明 reference/workspace-layout.md)。root = 老布局:工位在 <目录>/<角色>/,不建表。
+#   --allow-nested 目标在另一个工作区之内时默认拒;确有意为之(或沙箱冒烟)才带。
+#   --json         给程序(看板)用(B190-①):stdout 只印一个 JSON 对象,原来的文字全部改走 stderr、一字不变;不带时输出与以前逐字相同。
+#                  键:ok · rc · mode(dry-run|apply)· stage(precheck|planned|applied)· reason(退出原因)· root · name · version · roles · layout ·
+#                  dirs / files[{path,fill}] / links(预演 = 将建,apply 成功 = 已建)· kept(已有没动的)· settings(create|merge)·
+#                  register{name,root,registry} · created(真建成了没有)· rolled_back(null|clean|dirty)· left(撤不干净剩下的)· todo_placeholders。
+#                  预检就被拒时还没算出来的键为 null、列表为空。
+#
+# 它做的(只加不改):
+#   建   CLAUDE.md(目录里已有 ⇒ 不动,留给 Claude 合并)· _beacons/{README,controller,handoff-<今天>}.md · archive/ · bin/
+#        第一份 handoff 取模板 handoff-first-run.md(首次开机清单:总控先问「这里要做什么」再填占位,B190-①b);该模板不在 ⇒ 退回 handoff-YYYY-MM-DD.md
+#        lines 布局(缺省)再加 _beacons/roles.tsv(不带 --role 时不建 _lines/:只有总控的区根上不多目录)
+#        带 --role 再加 _beacons/{PROTOCOL,staff-common}.md · staff-settings.json · log-<今天>.md · _beacons/<角色>/beacon.md · _lines/<角色>/(启动目录;--layout root ⇒ <角色>/)
+#        模板里只填三种格:<区名>、日期、<角色>;其余 <…> 原样留着 —— 那是判断的一半,归 Claude(SKILL.md 六问)。
+#   挂   _beacons/bin/ 里指向正本的工具链接,再调 `upgrade` 钉到 current,并由它把 hooks 合并进 .claude/settings.json(幂等,不覆盖已有内容)
+#   登记 releases/instances.tsv 追加一行「登记名<TAB>根」
+#   核   boot-report --gate 在根(与每个角色目录)过闸;不过 ⇒ 当失败处理
+# 它不做的:不建目标目录本身 · 不改 / 不移 / 不删目录里任何已有文件(含 .gitignore、已有 CLAUDE.md)· 不 git init / add / commit ·
+#   不启动 Claude、不开 tmux · 不填六问 · 不写工单(线的 assignment.md 由第一次 dispatch 生成)· 不碰已有的 _beacons/(拒,见下)。
+# 拒(退出 3,零写入):目录不存在 / 不是目录 / 不可写 / 路径含空白 / 目录名当不了登记名(空格、中文、特殊字符)/ 已有 _beacons/ /
+#   在另一个工作区之内 / 路径或登记名已在登记处 / .claude/settings.json 不是合法 JSON / 角色名不合规或与已有目录撞名 / 还没有 current 版。
+# 失败能撤:--apply 中途任何一步出错 ⇒ 只删本次新建的东西(文件核 sha256、链接核指向、目录只删空的),settings.json 还原成跑之前的字节,
+#   登记行删掉;核不上的留着并点名。退出 6 = 已撤干净;7 = 撤不干净(列出剩下的)。
+# 环境:CS_SKILL_ROOT 换 skill 根(登记处 / 模板 / 版本都跟着换,冒烟用)· CS_PROMOTE_FAIL_AT=files|links|upgrade|register|verify 在该步后注入失败(只供冒烟)。
+# 退出码:0 ok · 2 用法 · 3 拒 · 6 失败已撤回 · 7 失败且撤不干净
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SKILL=$(dirname "$SELF")
+case $SKILL in */releases/*) SKILL=${SKILL%%/releases/*} ;; */reference/bin) SKILL=${SKILL%/reference/bin} ;; esac
+SKILL=${CS_SKILL_ROOT:-$SKILL}
+HEAD=$SKILL/reference/bin
+REL=$SKILL/releases
+REG=$REL/instances.tsv
+HIST=$REL/history.log
+. "$(dirname "$SELF")/_lines.sh" || { printf 'promote: 缺 _lines.sh(容器目录名;应与本脚本同目录)\n' >&2; exit 5; }   # B222
+TPL=$SKILL/reference/templates
+
+say() { printf '%s\n' "$*"; }
+die() { local c=$1; shift; REASON=$*; printf 'promote: %s\n' "$*" >&2; exit "$c"; }
+usage() { sed -n '2,/^set -uo/p' "$SELF" | grep '^#' | sed 's/^# \{0,1\}//'; }
+ascii_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+# --json(B190-①):文字改走 stderr;退出时(任何出口)往原 stdout 印一个 JSON 对象
+JSON=0; for _a in "$@"; do [[ $_a == --json ]] && JSON=1; done
+REASON= STAGE=precheck J_ROLLED= J_LEFT= TODO_N= ROOT= REGN= CUR= SKIPPED= SET_EXISTED=0 DIRS=() PLAN=() LINKS=()
+emit_json() { local rc=$?; trap - EXIT; (( JSON )) || return 0
+  P_RC=$rc P_APPLY=${APPLY:-0} P_STAGE=$STAGE P_REASON=$REASON P_ROOT=$ROOT P_NAME=$REGN P_CUR=$CUR P_SKIPPED=$SKIPPED P_SET=$SET_EXISTED \
+  P_ROLLED=$J_ROLLED P_LEFT=$J_LEFT P_TODO=$TODO_N P_REG=$REG P_LAYOUT=${LAYOUT:-} P_CONT=${CONT:-} \
+  P_ROLES=$(printf '%s\n' "${ROLES[@]+"${ROLES[@]}"}") P_DIRS=$(printf '%s\n' "${DIRS[@]+"${DIRS[@]}"}") \
+  P_PLAN=$(printf '%s\n' "${PLAN[@]+"${PLAN[@]}"}") P_LINKS=$(printf '%s\n' "${LINKS[@]+"${LINKS[@]}"}") python3 -c '
+import json, os
+e = os.environ.get
+L = lambda k: [x for x in e(k, "").split("\n") if x]
+rc = int(e("P_RC")); planned = e("P_STAGE") != "precheck"; name = e("P_NAME") or None
+files = []
+for p in L("P_PLAN"):
+    src, dst, kind = p.split("\t")
+    files.append({"path": dst, "fill": None if kind == "none" else ("<区名>=" + (name or "")) if kind == "name" else kind})
+print(json.dumps({
+    "ok": rc == 0, "rc": rc, "mode": "apply" if e("P_APPLY") == "1" else "dry-run", "stage": e("P_STAGE"), "reason": e("P_REASON") or None,
+    "root": e("P_ROOT") or None, "name": name, "version": e("P_CUR") or None, "roles": L("P_ROLES"), "layout": e("P_LAYOUT") or None, "lines_dir": e("P_CONT") or None,
+    "dirs": L("P_DIRS") if planned else [], "files": files if planned else [], "links": L("P_LINKS") if planned else [],
+    "kept": L("P_SKIPPED") if planned else [], "settings": ("merge" if e("P_SET") == "1" else "create") if planned else None,
+    "register": {"name": name, "root": e("P_ROOT"), "registry": e("P_REG")} if planned else None,
+    "created": e("P_STAGE") == "applied" and rc == 0,
+    "rolled_back": e("P_ROLLED") or None, "left": L("P_LEFT"),
+    "todo_placeholders": int(e("P_TODO")) if e("P_TODO") else None}, ensure_ascii=False))' >&3; }
+if (( JSON )); then exec 3>&1 1>&2; trap emit_json EXIT; fi
+
+APPLY=0 NESTED=0 DIR= NAME= ROLES=() LAYOUT=lines
+while (($#)); do case $1 in
+  --apply) APPLY=1; shift ;;
+  --allow-nested) NESTED=1; shift ;;
+  --json) shift ;;
+  --role) [[ -n ${2:-} ]] || die 2 "--role 要一个角色名"; ROLES+=("$2"); shift 2 ;;
+  --layout) [[ ${2:-} == lines || ${2:-} == root ]] || die 2 "--layout 只收 lines 或 root(缺省 lines)"; LAYOUT=$2; shift 2 ;;
+  -h|--help) usage; REASON=help; exit 0 ;;
+  -*) die 2 "未知参数 $1(--help 看用法)" ;;
+  *) if [[ -z $DIR ]]; then DIR=$1; elif [[ -z $NAME ]]; then NAME=$1; else die 2 "多了一个参数:$1(只收 <目录> [<工作区名>])"; fi; shift ;;
+esac; done
+[[ -n $DIR ]] || { usage | sed -n '1,3p' >&2; REASON="用法:缺 <目录>"; exit 2; }
+
+# ---------- 预检(全部在第一次写之前) ----------
+[[ -e $DIR || -L $DIR ]] || die 3 "目录不存在:$DIR(本命令不建目录;先 mkdir 再来)"
+[[ -d $DIR ]] || die 3 "不是目录:$DIR(是文件或别的东西)"
+ROOT=$(cd "$DIR" 2>/dev/null && pwd -P) || die 3 "进不去:$DIR(没有进入权限)"
+[[ $ROOT =~ [[:space:]] ]] && die 3 "路径含空白字符:「$ROOT」(登记处是 TSV、会话名取自路径,空白会被切断;换一个不含空格的位置或改名)"
+[[ $ROOT == / || $ROOT == "$HOME" ]] && die 3 "不能把 $ROOT 整个升格成工作区"
+case $ROOT/ in "$HOME"/.claude/*|"$(cd "$SKILL" 2>/dev/null && pwd -P)"/*) die 3 "不能在 skill / ~/.claude 里面建工作区:$ROOT" ;; esac
+[[ -w $ROOT && -x $ROOT ]] || die 3 "目录不可写:$ROOT(无写权限,什么都没动)"
+[[ -x $HEAD/regname && -x $HEAD/upgrade && -x $HEAD/boot-report ]] || die 3 "skill 不完整:$HEAD 缺 regname / upgrade / boot-report"
+REGN=$("$HEAD/regname" "$ROOT") || die 3 "regname 失败:$ROOT"
+if [[ -n $NAME ]]; then
+  ascii_name "$NAME" || die 3 "工作区名「$NAME」不合规:只许 ASCII 字母数字和 . _ -(它同时是 tmux 会话名和登记表的一格,空格 / 中文会坏)。按规则这个目录的登记名是「$REGN」"
+fi
+ascii_name "$REGN" || die 3 "目录名「${ROOT##*/}」当不了登记名:含空格 / 中文 / 特殊字符(登记名由路径决定,见 regname)。先把目录改成 ASCII 名再来"
+[[ -z $NAME || $NAME == "$REGN" ]] || die 3 "工作区名「$NAME」≠ 按路径算出的登记名「$REGN」(登记名只有一个出处:regname <目录>)。确认没指错目录;要叫别的名字就先改目录名"
+if [[ -e $ROOT/_beacons || -L $ROOT/_beacons ]]; then
+  die 3 "$ROOT 已有 _beacons/ ⇒ 拒,什么都没动。已是工作区:cd 进去开 Claude 打 /boot;要换版本:$HEAD/upgrade $ROOT;是半个旧的 / 别处搬来的:让 Claude 读 $SKILL/SKILL.md「Migrating an instance」处理,本命令不合并"
+fi
+d=$(dirname "$ROOT"); OUTER=
+while :; do [[ -d $d/_beacons ]] && { OUTER=$d; break; }; [[ $d == "$HOME" || $d == / ]] && break; d=$(dirname "$d"); done
+[[ -z $OUTER || $NESTED -eq 1 ]] || die 3 "$ROOT 在另一个工作区 $OUTER 之内 ⇒ 拒(工作区不套工作区;那里的总控在 $OUTER)。确有意为之加 --allow-nested"
+[[ -f $REG ]] || die 3 "登记处不存在:$REG"
+hit=$(awk -F'\t' -v p="$ROOT" -v n="$REGN" -v h="$HOME" '/^#/||!NF{next} {q=$2; sub(/^~/,h,q); sub(/\/$/,"",q)} q==p{print "路径已登记为 " $1; exit} $1==n{print "登记名 " n " 已被 " $2 " 占用"; exit}' "$REG")
+[[ -z $hit ]] || die 3 "$hit($REG)⇒ 拒。同名不同目录要先改其中一个的目录名"
+[[ -L $REL/current ]] || die 3 "还没有 current 版($REL/current),先 release"
+CUR=$(basename "$(readlink "$REL/current")"); [[ -d $REL/$CUR/bin ]] || die 3 "current 指向的版本不存在:$REL/$CUR/bin"
+SET=$ROOT/.claude/settings.json; SET_EXISTED=0; DOTCLAUDE_EXISTED=0
+if [[ -e $ROOT/.claude || -L $ROOT/.claude ]]; then DOTCLAUDE_EXISTED=1
+  [[ -d $ROOT/.claude ]] || die 3 "$ROOT/.claude 存在但不是目录 ⇒ 拒"
+  if [[ -e $SET ]]; then SET_EXISTED=1
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict)' "$SET" 2>/dev/null || die 3 "$SET 不是合法 JSON 对象 ⇒ 拒(不猜、不覆盖;修好后再来)"
+    [[ -w $SET && -w $ROOT/.claude ]] || die 3 "$SET 不可写 ⇒ 拒"
+  fi
+fi
+# B218:lines 布局 ⇒ 角色的启动目录在 <根>/<容器>/ 下。已有真目录 <容器>/ 就沿用(同 lines-layout --enable);是别的东西 ⇒ 拒
+# B222(2026-11-21):容器名 = _lines.sh 的 CS_LINES_NEW(_lines),表头写 `# lines-dir: _lines`;
+#   要钉的那一版($CUR)不认这行 ⇒ 退回老名 lines、不写这行(否则该区工具会静默去 lines/ 找工位)。
+WS_PRE=; KEPT_LINES=0; CONT=; CONT_NOTE=
+if [[ $LAYOUT == lines ]]; then CONT=$CS_LINES_NEW
+  cs_lines_probe "$REL/$CUR/bin/sessions-here" || { CONT=$CS_LINES_OLD; CONT_NOTE="要钉的 $CUR 不认表头「# lines-dir:」(v4.71 起才认)⇒ 容器仍叫 $CS_LINES_OLD/;$CUR 之后的版本发了再建的区才是 $CS_LINES_NEW/"; }
+  WS_PRE=$CONT/
+  if [[ -e $ROOT/$CONT || -L $ROOT/$CONT ]]; then
+    [[ -d $ROOT/$CONT && ! -L $ROOT/$CONT ]] || die 3 "$ROOT/$CONT 已存在且不是真目录 ⇒ 拒(缺省布局要用它放员工线工位;改名后再来,或加 --layout root 建老布局)"
+    KEPT_LINES=1; fi
+fi
+declare -A seen=()
+for r in "${ROLES[@]+"${ROLES[@]}"}"; do
+  why=$(cs_role_ok "$r") || die 3 "$why"   # B219-②:规矩与 lines-layout --add 共用 _lines.sh 的 cs_role_ok(以 line 开头的许)
+  [[ -z ${seen[$r]:-} ]] || die 3 "角色名「$r」重复"; seen[$r]=1
+  [[ ! -e $ROOT/$WS_PRE$r && ! -L $ROOT/$WS_PRE$r ]] || die 3 "$ROOT/$WS_PRE$r 已存在 ⇒ 拒(角色的启动目录必须是新建的;本命令不认领已有目录,换个角色名)"
+done
+TODAY=$(date +%F)
+MULTI=${#ROLES[@]}
+
+# ---------- 计划 ----------
+# 每项:模板相对路径 <TAB> 目标相对路径 <TAB> 替换种类(name|date|role:<r>|none)
+PLAN=(); SKIPPED=
+if [[ -e $ROOT/CLAUDE.md || -L $ROOT/CLAUDE.md ]]; then SKIPPED="CLAUDE.md"; else PLAN+=("CLAUDE.md"$'\t'"CLAUDE.md"$'\t'"name"); fi
+PLAN+=("_beacons/README.md"$'\t'"_beacons/README.md"$'\t'"none"
+       "_beacons/controller.md"$'\t'"_beacons/controller.md"$'\t'"name"
+       "_beacons/handoff-$( [[ -f $TPL/_beacons/handoff-first-run.md ]] && echo first-run || echo YYYY-MM-DD ).md"$'\t'"_beacons/handoff-$TODAY.md"$'\t'"date"
+       "_beacons/archive/.gitkeep"$'\t'"_beacons/archive/.gitkeep"$'\t'"none"
+       "_beacons/bin/README.md"$'\t'"_beacons/bin/README.md"$'\t'"none")
+DIRS=("_beacons" "_beacons/archive" "_beacons/bin")
+if [[ $LAYOUT == lines ]]; then PLAN+=("_beacons/roles.tsv.lines"$'\t'"_beacons/roles.tsv"$'\t'"layout"); (( KEPT_LINES || ! MULTI )) || DIRS+=("$CONT"); fi
+LINKS=(beacon-size check-pointers)
+if (( MULTI )); then
+  PLAN+=("_beacons/PROTOCOL.md"$'\t'"_beacons/PROTOCOL.md"$'\t'"none"
+         "_beacons/staff-common.md"$'\t'"_beacons/staff-common.md"$'\t'"none"
+         "_beacons/staff-settings.json"$'\t'"_beacons/staff-settings.json"$'\t'"none"
+         "_beacons/log-YYYY-MM-DD.md"$'\t'"_beacons/log-$TODAY.md"$'\t'"date")
+  LINKS+=(sessions-here dispatch line-clear line-close verify-delivery origin-of)
+  for r in "${ROLES[@]}"; do
+    DIRS+=("_beacons/$r" "$WS_PRE$r")
+    PLAN+=("_beacons/_role-template/beacon.md"$'\t'"_beacons/$r/beacon.md"$'\t'"role:$r")
+  done
+fi
+for p in "${PLAN[@]}"; do [[ -f $TPL/${p%%$'\t'*} ]] || die 3 "模板缺 $TPL/${p%%$'\t'*}"; done
+for n in "${LINKS[@]}"; do [[ -e $HEAD/$n && -e $REL/$CUR/bin/$n ]] || die 3 "工具缺 $n(开发头或 $CUR 里没有)"; done
+
+STAGE=planned
+say "promote: $ROOT → 工作区「$REGN」($( ((MULTI)) && echo "总控 + ${MULTI} 条线:${ROLES[*]}" || echo "只建总控,单 session 骨架")) · 布局 $LAYOUT$( [[ $LAYOUT == lines ]] && echo "(员工线工位在 $CONT/<角色>/)" || echo "(老布局:工位在根下第一级)") · $( ((APPLY)) && echo "--apply 真做" || echo "预演,磁盘零改动")"
+(( ! KEPT_LINES )) || say "  已有 $CONT/ ⇒ 沿用,不新建(里面原有的东西不动)"
+[[ -z $CONT_NOTE ]] || say "  ⚠️ $CONT_NOTE"
+say "  将建目录 ${#DIRS[@]} 个:${DIRS[*]}"
+say "  将建文件 ${#PLAN[@]} 个:"
+for p in "${PLAN[@]}"; do IFS=$'\t' read -r _s _d _k <<<"$p"; say "    + $_d$( [[ $_k == none ]] || echo "  (填 ${_k/name/<区名>=$REGN})")"; done
+[[ -z $SKIPPED ]] || say "  不动:已有 $SKIPPED ⇒ 保留原样;把 $TPL/CLAUDE.md 的「开机与收尾」「⛔ 铁则」几节合进去是 Claude 的活"
+say "  将挂链接 ${#LINKS[@]} 个 → _beacons/bin/:${LINKS[*]}(先指开发头,再由 upgrade 钉到 $CUR 并补依赖)"
+if (( SET_EXISTED )); then say "  .claude/settings.json 已有 ⇒ 只由 upgrade 把 reanchor + compact-mark 两个 hook 合并进去(幂等;你的其它键与 hook 原样保留)"
+else say "  将建 .claude/settings.json(只含 reanchor + compact-mark 两个 hook;由 upgrade 写)"; fi
+say "  将登记:$REGN<TAB>$ROOT → $REG"
+if (( ! APPLY )); then say "预演结束,什么都没写。确认无误后加 --apply。"; REASON="预演结束,什么都没写"; exit 0; fi
+
+# ---------- 真做(带流水,失败按流水撤) ----------
+J_DIRS=(); J_FILES=(); J_SHA=(); J_REG=0; J_UPG=0; J_REG_NL=0; SET_BAK=; DOTCLAUDE_MADE=0
+REGLINE="$REGN"$'\t'"$ROOT"
+sha() { sha256sum < "$1" | cut -d' ' -f1; }
+inject() { [[ ${CS_PROMOTE_FAIL_AT:-} == "$1" ]] && { say "  (CS_PROMOTE_FAIL_AT=$1:注入失败)"; return 1; }; return 0; }
+ours_link() { local t; [[ -L $1 ]] || return 1; t=$(readlink "$1"); [[ $t == "$HEAD"/* || $t == "$REL"/*/bin/* ]]; }
+
+rollback() {
+  local left=() i f l
+  say "promote: 出错 ⇒ 撤回本次新建的东西(只删自己建的,逐个核)"
+  if (( J_REG )); then
+    if [[ $(grep -cxF -- "$REGLINE" "$REG") == 1 ]]; then
+      # B190-②b:grep -v 在「删完一行不剩」时退出 1(登记处原本为空 / 只有本行)⇒ 原来的 `&&` 短路,行没删却报已删。退出 ≤1 都算成功;删完再数一遍,数到 0 才说已删
+      grep -vxF -- "$REGLINE" "$REG" > "$REG.promote.tmp"; (( $? <= 1 )) && { if (( J_REG_NL )); then printf '%s' "$(cat "$REG.promote.tmp")" > "$REG"; else cat "$REG.promote.tmp" > "$REG"; fi; }
+      rm -f "$REG.promote.tmp"
+      if [[ $(grep -cxF -- "$REGLINE" "$REG") == 0 ]]; then say "  - 登记行已删"; else left+=("$REG 里的登记行(没删掉)"); fi
+    else left+=("$REG 里的登记行(不是恰好一行,没敢动)"); fi
+  fi
+  if (( SET_EXISTED )); then
+    if [[ -n $SET_BAK && -f $SET_BAK ]]; then
+      [[ $(sha "$SET" 2>/dev/null) == "$(sha "$SET_BAK")" ]] || { cat "$SET_BAK" > "$SET" && say "  - .claude/settings.json 已还原成跑之前的字节"; }
+      rm -f "$SET_BAK"; fi
+  elif [[ -e $SET ]]; then
+    if python3 -c 'import json,sys; sys.exit(0 if list(json.load(open(sys.argv[1])))==["hooks"] else 1)' "$SET" 2>/dev/null; then rm -f "$SET" && say "  - .claude/settings.json(本次新建)已删"
+    else left+=("$SET(不像本次 upgrade 写的,没敢删)"); fi
+  fi
+  rm -f "$SET.tmp" 2>/dev/null
+  (( DOTCLAUDE_EXISTED )) || { [[ -d $ROOT/.claude ]] && { rmdir "$ROOT/.claude" 2>/dev/null || left+=("$ROOT/.claude(非空)"); }; }
+  if [[ -d $ROOT/_beacons/bin ]]; then
+    for l in "$ROOT"/_beacons/bin/*; do [[ -L $l ]] || continue
+      if ours_link "$l"; then rm -f "$l"; else left+=("$l(指向别处的链接)"); fi; done; fi
+  for (( i=${#J_FILES[@]}-1; i>=0; i-- )); do f=${J_FILES[i]}
+    [[ -e $f ]] || continue
+    if [[ $(sha "$f") == "${J_SHA[i]}" ]]; then rm -f "$f"; else left+=("$f(建后被改过,没敢删)"); fi; done
+  for (( i=${#J_DIRS[@]}-1; i>=0; i-- )); do [[ -d ${J_DIRS[i]} ]] && { rmdir "${J_DIRS[i]}" 2>/dev/null || left+=("${J_DIRS[i]}(非空)"); }; done
+  (( J_UPG )) && printf '%s\tpromote-rollback\t%s\t%s\t-\n' "$(date '+%F %T')" "$ROOT" "$CUR" >> "$HIST"
+  if ((${#left[@]})); then say "promote: ⚠️ 撤不干净,剩下这些请人看:"; printf '  ! %s\n' "${left[@]}"; J_ROLLED=dirty; J_LEFT=$(printf '%s\n' "${left[@]}"); exit 7; fi
+  say "promote: 已撤干净,$ROOT 回到跑之前的样子。"; J_ROLLED=clean; exit 6; }
+bail() { REASON=$*; say "promote: ✗ $*"; rollback; }
+trap 'bail "被中断"' INT TERM
+
+for dd in "${DIRS[@]}"; do [[ -d $ROOT/$dd ]] && continue; mkdir "$ROOT/$dd" || bail "建目录失败:$dd"; J_DIRS+=("$ROOT/$dd"); done
+for p in "${PLAN[@]}"; do IFS=$'\t' read -r src dst kind <<<"$p"
+  [[ ! -e $ROOT/$dst && ! -L $ROOT/$dst ]] || bail "$dst 突然出现了(预检时还没有)⇒ 不覆盖"
+  case $kind in
+    name)   sed "s/<区名>/$REGN/g" "$TPL/$src" > "$ROOT/$dst" ;;
+    date)   sed "s/YYYY-MM-DD/$TODAY/g" "$TPL/$src" > "$ROOT/$dst" ;;
+    role:*) sed -e "s/<角色>/${kind#role:}/g" -e "s/起于 <日期>/起于 $TODAY/" "$TPL/$src" > "$ROOT/$dst" ;;
+    layout) { cat "$TPL/$src" && { [[ $CONT == "$CS_LINES_OLD" ]] || printf '# lines-dir: %s\n' "$CONT"; } && for r in "${ROLES[@]+"${ROLES[@]}"}"; do printf '%s\t%s\n' "$r" "$ROOT/$CONT/$r"; done; } > "$ROOT/$dst" ;;   # B218:表里只登记员工线,不写 controller 行;B222:容器名写表头
+    *)      cat "$TPL/$src" > "$ROOT/$dst" ;;
+  esac || bail "写文件失败:$dst"
+  J_FILES+=("$ROOT/$dst"); J_SHA+=("$(sha "$ROOT/$dst")")
+done
+inject files || bail "建文件一步失败"
+for n in "${LINKS[@]}"; do ln -s "$HEAD/$n" "$ROOT/_beacons/bin/$n" || bail "挂链接失败:$n"; done
+inject links || bail "挂链接一步失败"
+
+if (( SET_EXISTED )); then SET_BAK=$(mktemp "${TMPDIR:-/tmp}/promote-settings.XXXXXX") && cat "$SET" > "$SET_BAK" || bail "备份 settings.json 失败"; fi
+[[ -d $ROOT/.claude ]] || DOTCLAUDE_MADE=1
+J_UPG=1
+out=$("$HEAD/upgrade" "$ROOT" "$CUR" 2>&1); rc=$?
+(( MULTI )) || out=$(grep -v 'staff-settings.json' <<<"$out")   # 单 session 区不需要员工线守卫,这条 WARN 只会误导
+sed 's/^/  | /' <<<"$out"
+(( rc == 0 )) || bail "upgrade 失败(rc=$rc)"
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))["hooks"]' "$SET" 2>/dev/null || bail "upgrade 后 $SET 里没有 hooks(合并没成)"
+inject upgrade || bail "upgrade 一步失败"
+
+[[ -z $(tail -c1 "$REG") ]] || { printf '\n' >> "$REG"; J_REG_NL=1; }
+printf '%s\n' "$REGLINE" >> "$REG" || bail "写登记处失败"; J_REG=1
+inject register || bail "登记一步失败"
+
+g=$(cd "$ROOT" && "$HEAD/boot-report" --gate boot 2>&1); rc=$?
+[[ $rc -eq 0 && $g == *"role=controller"* ]] || bail "根过不了闸(boot-report --gate rc=$rc:$(head -1 <<<"$g"))"
+for r in "${ROLES[@]+"${ROLES[@]}"}"; do
+  g=$(cd "$ROOT/$WS_PRE$r" && "$HEAD/boot-report" --gate boot 2>&1); rc=$?
+  [[ $rc -eq 0 && $g == *"role=$r"* ]] || bail "角色目录 $r 过不了闸(rc=$rc:$(head -1 <<<"$g"))"
+done
+inject verify || bail "核对一步失败"
+trap - INT TERM
+[[ -n $SET_BAK ]] && rm -f "$SET_BAK"
+printf '%s\tpromote\t%s\t-\t%s\n' "$(date '+%F %T')" "$ROOT" "$CUR" >> "$HIST"
+
+todo=$(cd "$ROOT" && grep -oE '<[^<>`|]{1,40}>' $( [[ -z $SKIPPED ]] && echo CLAUDE.md ) _beacons/controller.md _beacons/handoff-"$TODAY".md 2>/dev/null | wc -l)
+STAGE=applied; TODO_N=$todo; REASON="ok:已建,钉在 $CUR,过闸"
+say "promote: ok · 「$REGN」已建 · 钉在 $CUR · 根$( ((MULTI)) && echo "与 ${MULTI} 个角色目录")过闸"
+grep -qsE 'tmux-ctrl-z\.conf|@cs_claude' "$HOME/.tmux.conf" || say "  ⚠️ 本机 ~/.tmux.conf 没带 ctrl+z 绑定(v4.75 B228):员工线误按 ctrl+z 会停在「suspended」。加一行 source-file -q ~/.claude/skills/controller-staff/reference/tmux-ctrl-z.conf,再 tmux source-file ~/.tmux.conf"
+say "  还没做的(判断的一半,归 Claude):CLAUDE.md 与 _beacons/controller.md 里约 $todo 处 <…> 要填:第一次 /boot 时总控先问「这里要做什么」,再按回答填、没问到的删(清单 _beacons/handoff-$TODAY.md;六问全文 $SKILL/SKILL.md「Tailoring」)"
+[[ -z $SKIPPED ]] || say "  已有的 CLAUDE.md 没动:把模板 $TPL/CLAUDE.md 的开机 / 收尾 / 铁则几节合进去"
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+  say "  这是 git 仓:本命令没动 .gitignore 也没 git add。_beacons/bin/ 是指向本机 skill 的软链,别入仓 —— 自己执行:echo '/_beacons/bin/' >> $ROOT/.gitignore"
+fi
+[[ $LAYOUT != lines ]] || say "  目录布局 lines:以后开线先 $HEAD/lines-layout --add $ROOT <角色>(工位建在 $CONT/<角色>/ 并登记进 _beacons/roles.tsv;$CONT/ 不在就顺手建),分支线由 branch-line 自己落 $CONT/;说明 $SKILL/reference/workspace-layout.md"
+say "  要撤:rm -r $ROOT/_beacons$( ((MULTI)) && printf ' %s' "${ROLES[@]/#/$ROOT/$WS_PRE}")$( [[ $LAYOUT == lines && $KEPT_LINES == 0 && $MULTI -gt 0 ]] && echo ";rmdir $ROOT/$CONT")$( [[ -z $SKIPPED ]] && echo ";rm $ROOT/CLAUDE.md");删 $REG 里「$REGN」那一行;.claude/settings.json 里的两个 hook 留着无害"
+say "下一步:在这个目录开 Claude 并打 /boot(cd $ROOT && claude)。"

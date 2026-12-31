@@ -1,0 +1,17 @@
+#!/bin/sh
+# The board's server, refresh, ttyd and window run as transient systemd --user units of each user who started them.
+# dpkg runs as root and never sees them, so on remove/upgrade they would keep running from deleted files under /opt
+# (found 11-03: ttyd "(deleted)" still serving 7681 after purge). Stop them in every running user manager.
+set -e
+case "$1" in remove|upgrade|deconfigure)
+  for d in /run/user/*; do
+    uid="${d##*/}"; [ -S "$d/systemd/private" ] || continue
+    user="$(getent passwd "$uid" | cut -d: -f1)"; [ -n "$user" ] || continue
+    units="$(systemctl --machine="$user@.host" --user list-units --no-legend --plain 'csb-*' 2>/dev/null | awk '{print $1}')"
+    [ -n "$units" ] || continue
+    echo "controller-staff-board: stopping $user's board units: $(echo $units)"
+    systemctl --machine="$user@.host" --user stop $units 2>/dev/null || true
+    systemctl --machine="$user@.host" --user reset-failed $units 2>/dev/null || true
+  done;;
+esac
+exit 0

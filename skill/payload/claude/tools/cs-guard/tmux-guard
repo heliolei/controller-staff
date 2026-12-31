@@ -1,0 +1,88 @@
+#!/bin/bash
+# tmux-guard (B46, 2026-10-18; NOT on PATH until cs-guard/bin/tmux links here — see README) — PATH-front wrapper for tmux, only on the PATH of claude processes.
+# Blocks the commands that can take down many sessions at once; everything else is passed to the real tmux unchanged.
+#   always refused : kill-server (any spelling / abbreviation, any socket, also inside run-shell / new-window strings)
+#                    kill-session|kill-window|kill-pane with -a ; set exit-unattached / destroy-unattached / exit-empty off->on games
+#   refused unless TMUX_GUARD_ALLOW=1 : kill-session / kill-window / kill-pane / respawn-pane / respawn-window
+#                    on the MAIN server (the one $TMUX points at, or the default socket), and kill-session without an exact =target
+#   always refused on the MAIN server (B70, 2026-10-23; TMUX_GUARD_ALLOW does NOT lift it): send-keys / send whose -t is missing
+#                    or is neither %<pane id> nor =<non-empty name>[:win][.pane] — an empty or loose target makes tmux type into
+#                    whatever window is active (10-22 22:44: -t "=$T:" with T empty = "=:" sent /clear to the user's line)
+# Real binary: $TMUX_GUARD_REAL (default /usr/bin/tmux). Refusals are logged to ~/.local/state/tmux-guard.log.
+REAL=${TMUX_GUARD_REAL:-/usr/bin/tmux}
+LOG=${TMUX_GUARD_LOG:-$HOME/.local/state/tmux-guard.log}
+deny() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null
+  printf '%s pid=%s ppid=%s cwd=%s REFUSED(%s): tmux %s\n' "$(date '+%F %T')" $$ $PPID "$PWD" "$1" "$*" >>"$LOG" 2>/dev/null
+  [[ $1 == send-keys* ]] && { echo "tmux-guard: refused ($1). To clear a line use line-clear; otherwise target the pane id (%N) or an exact =session[:win]. See B70." >&2; exit 97; }
+  echo "tmux-guard: refused ($1). This command can take down other Claude sessions. Use 'tmux -L <your own name>' for tests and end them with kill-session on your own last session; never kill-server. See B46." >&2
+  exit 97
+}
+all="$*"
+# 1. kill-server in any form, anywhere in the argv (catches run-shell 'tmux kill-server', new-window '…kill-server', abbreviations kill-ser…)
+[[ $all =~ (^|[^[:alnum:]-])kill-ser(v(e(r)?)?)?($|[^[:alnum:]-]) ]] && deny "kill-server"
+# parse global flags to learn the target server
+sock_explicit=""; i=1; args=("$@")
+while (( i <= $# )); do
+  a=${!i}
+  case $a in
+    -L|-S|-f|-c|-T) j=$((i+1)); [[ $a == -L || $a == -S ]] && sock_explicit="$a ${!j}"; i=$((i+2));;
+    -L*|-S*) sock_explicit="${a:0:2} ${a:2}"; i=$((i+1));;
+    --) i=$((i+1)); break;;
+    -*) i=$((i+1));;
+    *) break;;
+  esac
+done
+# effective socket, resolved the way tmux does: -S > -L (TMUX_TMPDIR/tmux-UID/name) > $TMUX > TMUX_TMPDIR/tmux-UID/default
+MAIN=${TMUX_GUARD_MAIN:-${CS_TMUX_SOCKET:-/tmp/tmux-$(id -u)/default}}   # the main server's socket (CS_TMUX_SOCKET from unset-tmux-for-bash)
+dir="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"
+case $sock_explicit in
+  "-S "*) eff=${sock_explicit#-S };;
+  "-L "*) eff="$dir/${sock_explicit#-L }";;
+  *) if [[ -n $TMUX ]]; then eff=${TMUX%%,*}; else eff="$dir/default"; fi;;
+esac
+main=0; [[ $(realpath -m -- "$eff") == $(realpath -m -- "$MAIN") ]] && main=1
+# send-keys target check (B70): called at the end of each send-keys command with the -t value it saw ("" = none)
+sk_check() {
+  (( main )) || return 0
+  (( sk_has )) || deny "send-keys without -t (types into the active window)"
+  [[ $sk_t =~ ^%[0-9]+$ || $sk_t =~ ^=[^:.=]+(:[^.]*)?(\.[^.]+)?$ ]] || deny "send-keys -t '$sk_t' is not %<pane id> or =<non-empty name> (loose target can land on another line; use line-clear / pane id)"
+}
+# 2. walk each command of the (possibly ';'-chained) command list
+cmd=""; prev=""; sk=0
+for (( k=i; k<=$#; k++ )); do
+  a=${!k}
+  if [[ -z $cmd ]]; then
+    cmd=$a; prev=""
+    sk=0; [[ $cmd == send || $cmd == send-k* ]] && { sk=1; sk_has=0; sk_t=""; sk_opts=1; sk_want=""; }
+    case $cmd in
+      kill-session|kill-ses*|kill-window|killw|kill-win*|kill-pane|killp|kill-pan*|respawn-pane|respawnp|respawn-window|respawnw)
+        (( main )) && [[ ${TMUX_GUARD_ALLOW:-0} != 1 ]] && deny "$cmd on the main server";;
+    esac
+    continue
+  fi
+  if [[ $a == ";" || $a == '\;' ]]; then (( sk )) && sk_check; cmd=""; sk=0; continue; fi
+  if (( sk )); then   # getopt-style: flags F H K l M R X, values c N t (attached or next argv); first non-flag = keys
+    if [[ -n $sk_want ]]; then [[ $sk_want == t ]] && { sk_has=1; sk_t=$a; }; sk_want=""
+    elif (( sk_opts )) && [[ $a == -- ]]; then sk_opts=0
+    elif (( sk_opts )) && [[ $a == -?* ]]; then
+      for (( q=1; q<${#a}; q++ )); do c=${a:q:1}
+        if [[ $c == [cNt] ]]; then r=${a:q+1}; if [[ -n $r ]]; then [[ $c == t ]] && { sk_has=1; sk_t=$r; }; else sk_want=$c; fi; break; fi
+      done
+    else sk_opts=0; fi
+  fi
+  case $cmd in
+    kill-session|kill-ses*|kill-window|killw|kill-win*|kill-pane|killp|kill-pan*)
+      [[ $a == -*a* && $a != -t* ]] && deny "$cmd -a (kills everything else)"
+      [[ $prev == -t && $cmd == kill-ses* && $a != =* ]] && deny "kill-session -t without exact =name ($a can prefix-match another session)";;
+    set|set-option|setw|set-window-option)
+      [[ $a =~ ^(exit-unattached|destroy-unattached|exit-empty)$ ]] && (( main )) && deny "set $a on the main server";;
+  esac
+  prev=$a
+done
+(( sk )) && sk_check
+# B327: a bare `tmux` from a claude process looks at an isolated, empty socket directory on purpose (B46); say how to reach the real one
+if [[ -z $sock_explicit && ! -S $eff ]]; then
+  case ${!i:-} in new|new-s*|start*|-V|"") ;; *) echo "tmux-guard: no tmux server at $eff (bare tmux is isolated on purpose, B46). For the main server write: tmux -S \"\$CS_TMUX_SOCKET\" ${!i} ... ; for tests: tmux -L <your own name> ..." >&2 ;; esac
+fi
+exec "$REAL" "$@"

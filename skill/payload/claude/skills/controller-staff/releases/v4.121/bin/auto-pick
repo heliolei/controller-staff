@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""auto-pick —— 自动挡「医生」:从 plans/backlog.md 挑 ≤1 条可自派的小活,生成自派单(B143 F-a,2026-11-07)
+
+用法(总控 /boot 报完盘面后,在工作区根跑):
+  auto-pick [--dry] [--root <根>] [--today YYYY-MM-DD] [--line <fix 线,缺省 fix1>]
+    --dry   只打印候选与否决理由,不写任何文件、不跑复现命令
+    --line  打算派给哪条线(B148):head 区(根 CLAUDE.md 有「常驻线名字固定」节)工单 name 填该线固定名(fix1-standby),
+            任务名只进 title;实例区 name 照旧 auto-<b号>-<MMDD>
+    否则    选中 ⇒ 改前 tar 开发头 bin → metrics 存改前值 → 写 plans/auto/<日>-<B号>.md(+ .meta.json .before.json .repro)
+            → ledger.tsv 追一行 picked。⛔ 本脚本不派工、不发消息:派仍由总控按 dispatch_gate 做(多一跳换留痕)。
+退出码:0 选中一条(非 --dry)或 --dry 跑完 · 3 无候选 · 2 用法 / 找不到根 · 4 开发头本来就不过冒烟(不自派,报总控)
+
+backlog 条目要被候选,同一条(`- **B<N>**` 起到下一个顶格 `- ` 为止,只看「## 待处理」节)里必须有:
+  [K:M1|M4|M6 <量法> <守恒量>]   指标立单时写死;首版只认 M1 · M4 · M6
+  复现:`<命令>`                   M6 = 修好才退出 0 的命令(第一个反引号段);其它指标也要写怎么看到的
+  范围:reference/bin/<文件>[,…]   只许 reference/bin/ 下、且不在 reference/frozen.txt 里
+  估时:≤<N>m | ≤<N>h             ≤60 分钟
+  auto-ok@YYYY-MM-DD              只由 monitor 打,同行带「量 M? 前值」(不硬拦,缺了 warn)
+并且:不含「口味」· 不含 ✅ · ledger 里没有它的 rollback(= 试过无效)/ ok / 待验 picked ·
+      没被 reject 过(改前量被拒:复现修前不是 0 等;monitor 改好条目后重打更晚的 auto-ok@ 即解)。
+ledger 结果:picked(出单)· ok · rollback · none(单没动过,不算 rollback,次日可再选)· reject · halt · resume。
+全局闸:今天 plans/auto/ 已有单 ⇒ 不选;ledger 自动挡 halt(未 resume)⇒ 不选;上两次决定性结果都是 rollback ⇒ 不选。
+"""
+import json, os, re, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import auto_common as C
+
+BLOCK_START = re.compile(r'^- \*\*(B\d+)\*\*')
+
+
+def blocks(backlog):
+    sec, cur, out = None, None, []
+    for l in open(backlog, encoding='utf-8'):
+        l = l.rstrip('\n')
+        if l.startswith('## '):
+            sec = l[3:].strip(); cur = None; continue
+        if not sec or not sec.startswith('待处理'): continue
+        m = BLOCK_START.match(l)
+        if m: cur = {'B': m[1], 'lines': [l]}; out.append(cur); continue
+        if l.startswith('- ') or (l and not l[0].isspace()): cur = None; continue
+        if cur is not None: cur['lines'].append(l)
+    for b in out: b['text'] = '\n'.join(b['lines'])
+    return out
+
+
+def title_of(text):
+    m = re.search(r'\*\*B\d+\*\*.*?\*\*(.+?)\*\*', text.split('\n')[0])
+    return (m[1] if m else text.split('\n')[0][:80]).strip()
+
+
+def gate(b, rows):
+    """→ (veto 列表, 字段 dict)"""
+    t, veto, f = b['text'], [], {}
+    k = re.search(r'\[K:(M\d+)\s+([^\]]+)\]', t)
+    if not k: veto.append('无 [K:M? <量法> <守恒量>]')
+    else:
+        f['metric'], f['kdesc'] = k[1], k[2].strip()
+        if k[1] not in C.METRICS_OK:
+            veto.append(f'指标 {k[1]} 首版不收(只认 M1·M4·M6' + (';M2 要人审' if k[1] == 'M2' else '') + ')')
+    r = re.search(r'复现[::]\s*(.*)', t)
+    if not r: veto.append('无「复现:」')
+    else:
+        cmd = re.search(r'`([^`]+)`', r[1])
+        f['repro'] = cmd[1] if cmd else ''
+        if f.get('metric') == 'M6' and not f['repro']: veto.append('M6 的「复现:」没有反引号命令')
+    s = re.search(r'范围[::]\s*([^\s·;;,,)]+(?:[,,][^\s·;;,,)]+)*)', t)
+    if not s: veto.append('无「范围:」')
+    else:
+        f['scope'] = [x.strip() for x in re.split(r'[,,]', s[1]) if x.strip()]
+        for p in f['scope']:
+            if not p.startswith('reference/bin/') or '..' in p: veto.append(f'范围 {p} 不在 reference/bin/')
+            elif C.is_frozen(p): veto.append(f'范围 {p} 在 frozen.txt 里(⇒ 停,报总控)')
+    e = re.search(r'估时[::]\s*[≤<=]*\s*(\d+(?:\.\d+)?)\s*(m|min|分钟|分|h|小时)', t)
+    if not e: veto.append('无「估时:」')
+    else:
+        mins = float(e[1]) * (60 if e[2] in ('h', '小时') else 1)
+        f['est'] = f'{e[1]}{e[2]}'
+        if mins > 60: veto.append(f'估时 {f["est"]} > 1 h')
+    if '口味' in t: veto.append('口味类不自动')
+    if '✅' in t: veto.append('已有 ✅(做过 / 部分做过)')
+    ok = re.search(r'auto-ok@(\d{4}-\d{2}-\d{2})([^\n]*)', t)
+    if not ok: veto.append('无 auto-ok@日期(只由 monitor 打)')
+    else:
+        f['auto_ok'] = ok[1]
+        if not re.search(r'量\s*M\d', ok[2]): f['warn'] = 'auto-ok 行没带「量 M? 前值」'
+    last = [x['result'] for x in rows if x['B'] == b['B'] and x['result'] in ('picked', 'ok', 'rollback', 'none')]
+    if 'rollback' in last: veto.append('ledger 有 rollback(试过无效)')
+    elif 'ok' in last: veto.append('ledger 已 ok(等总控在 backlog 标 ✅)')
+    elif last and last[-1] == 'picked': veto.append('已出单待验(auto-verify 还没跑)')
+    rj = [x['date'] for x in rows if x['B'] == b['B'] and x['result'] == 'reject']
+    if rj and not (f.get('auto_ok') and f['auto_ok'] > rj[-1]): veto.append(f'改前量被拒过({rj[-1]} reject;等 monitor 改条目并重打更晚的 auto-ok@)')
+    return veto, f
+
+
+def standby_name(root, line):
+    """B148:根 CLAUDE.md 有「常驻线名字固定」节(head 区)且列了 <line>-standby ⇒ 返回它;否则 None(实例区照旧任务名)。"""
+    try:
+        txt = open(os.path.join(root, 'CLAUDE.md'), encoding='utf-8').read()
+    except OSError:
+        return None
+    for ln in txt.splitlines():
+        if '常驻线名字固定' in ln:
+            m = re.search(r'(?<![\w-])' + re.escape(line) + r'-standby(?![\w-])', ln)
+            if m: return m.group(0)
+    return None
+
+
+def draft_skip(root, line):
+    """B185:问 dispatch --draft-probe(只读)。有草稿 ⇒ 返回原因句;空 / 判不出 / 无活线 / 探针出错 ⇒ None(不因读不到就不派)。"""
+    try:
+        r = subprocess.run([os.path.join(C.BIN, 'dispatch'), line, '--draft-probe', '--root', root],
+                           capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    if r.returncode != 9: return None
+    m = re.search(r'text=(.*)', r.stdout)
+    return '输入框有未发草稿「' + (m.group(1)[:60] if m else '?') + '」'
+
+
+def main(a):
+    dry, root, day, line = False, None, None, 'fix1'
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x in ('-h', '--help'): print(__doc__); return 0
+        if x == '--dry': dry = True; i += 1; continue
+        if x in ('--root', '--today', '--line') and i + 1 < len(a):
+            if x == '--root': root = os.path.realpath(os.path.expanduser(a[i + 1]))
+            elif x == '--line': line = a[i + 1]
+            else: day = a[i + 1]
+            i += 2; continue
+        print(f'auto-pick: 未知参数 {x}', file=sys.stderr); return 2
+    root = root or C.find_root()
+    if not root: print('auto-pick: 找不到工作区根(往上没有 _beacons/controller.md;给 --root)', file=sys.stderr); return 2
+    day = C.today(day)
+    backlog = os.path.join(root, 'plans', 'backlog.md')
+    if not os.path.isfile(backlog): print(f'auto-pick: 没有 {backlog}', file=sys.stderr); return 2
+    rows = C.ledger_rows(root)
+    glob = []
+    ad = C.auto_dir(root)
+    done = sorted(n for n in (os.listdir(ad) if os.path.isdir(ad) else []) if n.startswith(day + '-') and n.endswith('.md'))
+    if done: glob.append(f'今天已自派过 {done[0]}(每天 ≤1 条)')
+    halted, dec = C.halt_state(rows)
+    if halted: glob.append(f'自动挡已停(halt {halted["date"]} {halted["B"]}),等用户点名解除(auto-verify --resume "<用户原话>")')
+    elif dec[-2:] == ['rollback', 'rollback']: glob.append('上两次自派连续 rollback')
+    bl = blocks(backlog)
+    cands, near = [], []
+    for b in bl:
+        if not re.search(r'\[K:|auto-ok@|复现[::]', b['text']): continue
+        veto, f = gate(b, rows)
+        near.append((b, veto, f))
+        if not veto: cands.append((b, f))
+    pick = cands[0] if cands and not glob else None
+    print(f'auto-pick · {day} · 根 {root} · 待处理 {len(bl)} 条,带闸字段 {len(near)} 条,过闸 {len(cands)} 条')
+    for g in glob: print(f'  ⛔ 全局:{g}')
+    for b, veto, f in near:
+        tag = '✓ 候选' if not veto else '✗ ' + ';'.join(veto)
+        print(f'  {b["B"]} · {title_of(b["text"])[:60]} · {tag}' + (f' · warn {f["warn"]}' if f.get('warn') else ''))
+    if not pick:
+        print('auto-pick: 无候选' + ('(全局闸)' if glob and cands else '') + ' ⇒ 今日不自派'); return 3
+    # B185(11-16):目标线输入框里有用户没发的草稿 ⇒ 今天不往这条线自派(不写工单、不记账本,只在当日流水记一句);探针读不出 ⇒ 照旧
+    skip = draft_skip(root, line)
+    if skip:
+        print(f'auto-pick: 跳过线 {line}:{skip} ⇒ 今日不自派(草稿清掉后重跑即可)')
+        if not dry:
+            lg = os.path.join(root, '_beacons', f'log-{day}.md')
+            if os.path.isdir(os.path.dirname(lg)):
+                with open(lg, 'a', encoding='utf-8') as fh: fh.write(f'- {time.strftime("%H:%M")} · auto-pick 跳过 {line} · {skip}\n')
+        return 3
+    for b, f in cands[:3]:   # 改前量被拒(reject)⇒ 试下一条;最多 3 条(每条要跑一遍 release-smoke + metrics)
+        print(f'auto-pick: 选 {b["B"]}(指标 {f["metric"]},范围 {",".join(f["scope"])},估时 {f["est"]})')
+        if dry: print('auto-pick: --dry,不写文件(不跑改前量;真跑时复现命令修前不是 0 会被拒)'); return 0
+        rc = make_order(root, day, b, f, line)
+        if rc != 3: return rc
+    print('auto-pick: 候选都在改前量被拒 ⇒ 今日不自派'); return 3
+
+
+def make_order(root, day, b, f, line='fix1'):   # B166:line 由 main 传入(v4.55 B148 漏传 ⇒ 真跑 NameError)
+    B, ad = b['B'], C.auto_dir(root)
+    os.makedirs(ad, exist_ok=True)
+    stem = os.path.join(ad, f'{day}-{B}')
+    order, meta, before, repro = stem + '.md', stem + '.meta.json', stem + '.before.json', stem + '.repro'
+    tar = os.path.join(root, 'notes', 'attachments', f'auto-{day}-{B}-bin.tar.gz')
+    # 1. 开发头本来就要过冒烟,否则改了也分不清谁坏的
+    rc, out = C.sh([os.path.join(C.BIN, 'release-smoke'), 'head'], root)
+    if rc != 0:
+        print(f'auto-pick: ⛔ 开发头 release-smoke head 本来就不过(rc={rc})⇒ 不自派,报总控\n' + out.strip().split('\n')[0]); return 4
+    # 2. 改前值(复现命令写进 .repro,工单与 auto-verify 都从文件读,执行者改不得)
+    with open(repro, 'w', encoding='utf-8') as fh: fh.write(f.get('repro', '') + '\n')
+    only = 'G,' + f['metric']
+    rc, out = C.sh([os.path.join(C.BIN, 'metrics'), '--only', only, '--save', before], root, env={'REPRO': f.get('repro', '')})
+    bj = json.load(open(before)) if os.path.isfile(before) else {}
+    mv = bj.get(f['metric'], {}).get('value')
+    bad = None
+    if rc != 0 or not bj: bad = f'metrics 改前量不出(rc={rc})'
+    elif f['metric'] == 'M6' and mv != 0: bad = f'复现命令修前就不是 0(M6={mv})⇒ 已不复现或命令写错'
+    if bad:
+        for p in (repro, before):
+            if os.path.exists(p): os.remove(p)
+        C.ledger_add(root, date=day, B=B, result='reject', metrics=f'{f["metric"]} 前 {mv}', note=bad)
+        print(f'auto-pick: ⛔ {B} 不自派:{bad}(ledger 记 reject;monitor 改好条目后重打更晚的 auto-ok@ 才再候选)'); return 3
+    # 3. 改前 tar
+    C.tar_bin(tar)
+    # 4. 工单
+    tpl = open(C.TEMPLATE, encoding='utf-8').read()
+    rel = lambda p: os.path.relpath(p, root)
+    subs = {'B': B, 'b': B.lower(), 'DATE': day, 'MMDD': day[5:7] + day[8:10], 'TITLE': title_of(b['text']),
+            'METRIC': f['metric'], 'KDESC': f['kdesc'], 'SCOPE': ', '.join(f['scope']), 'EST': f['est'],
+            'ROOT': root, 'BIN': C.BIN, 'TAR': rel(tar), 'BEFORE': rel(before), 'REPRO_FILE': rel(repro),
+            'ORDER': rel(order), 'ONLY': only, 'AUTO_OK': f.get('auto_ok', ''), 'MV': mv,
+            'NAME': standby_name(root, line) or f'auto-{B.lower()}-{day[5:7]}{day[8:10]}'}   # B148
+    txt = re.sub(r'\{\{(\w+)\}\}', lambda m: str(subs.get(m[1], m[0])), tpl)
+    txt = '\n'.join(l for l in txt.split('\n') if not l.startswith('<!--'))
+    open(order, 'w', encoding='utf-8').write(txt)
+    json.dump({'B': B, 'date': day, 'metric': f['metric'], 'only': only, 'scope': f['scope'], 'tar': tar,
+               'before': before, 'repro': repro, 'order': order, 'skill': C.SKILL}, open(meta, 'w'), ensure_ascii=False, indent=1)
+    C.ledger_add(root, date=day, B=B, order=rel(order), tar=rel(tar), result='picked',
+                 metrics=f'{f["metric"]} 前 {mv} · G 前 {bj.get("G", {}).get("value")}', note=f'范围 {",".join(f["scope"])}')
+    print(f'auto-pick: 已写 {rel(order)}(改前 tar {rel(tar)};改前 {f["metric"]}={mv})')
+    print(f'  ⇒ 总控按 dispatch_gate 派:_beacons/bin/dispatch {line} --from {rel(order)} [--tmux];/save 跑 auto-verify'
+          + (f'(name = 常驻线固定名 {subs["NAME"]};改派别的线 ⇒ 重跑 --line <线>)' if standby_name(root, line) else ''))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

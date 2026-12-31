@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# beacon-size — 信标限容检查(通用版;skill creating-controller-workspaces,2026-09-09 立)。
+# 信标只放目的 / 判据 / 指针。超标 = 状态、流水或数据长进来了 ⇒ 先搬家(叙事→handoff/archive,数据→README/NOTE),再派工。
+# 用法:beacon-size [<_beacons 目录>]   缺省:脚本自身若在 <x>/_beacons/bin/ 下就查 <x>/_beacons;否则从 cwd 向上找最近的 _beacons/。
+# 上限(字节;环境变量可覆盖):controller.md LIM_CONTROLLER=9216 · staff-common.md LIM_COMMON=12288 · handoff-*.md LIM_HANDOFF=6144
+#   · <role>/beacon.md、平铺 <role>.md 或 <role>.json LIM_ROLE=10240 · <role>/assignment.md LIM_ASSIGN=6144(**软限**:超了只 warn,不影响退出码——它整文件替换不累积,v3 2026-09-10);handoff 只查最新一份(旧份该进 archive/);
+#   PROTOCOL / README / 模板 / log / nightwatch / archive / 其余非信标 md 不限。
+# 退出码:0 全过;1 有超标或 JSON 信标坏(BAD:0 字节 / 解析失败,B99)(逐行列出);2 找不到 _beacons。挂进总控 on_boot 与收工;⛔ 派工路径不跑(PROTOCOL §2.0)。
+#
+# 塌缩闸(N9,2026-10-02 A 批;ACE arXiv 2510.04618:整份重写把上下文从 18k token 压成 122,准确率反降):
+#   beacon-size --against <旧版> <新版>   写回信标后与 §3.4 第 1 步的 cp 备份比:净减 >SHRINK_PCT(30)% 字节,或列表条目少 >SHRINK_ITEMS(5) 条
+#                                          ⇒ 打印 SHRINK、退出 3;确属搬家(内容挪到 handoff / archive / notes)⇒ log 记一行后放行。没塌缩 ⇒ ok、退出 0。
+set -euo pipefail
+# B173 第 1 期 e(2026-11-14,冻结件,用户 11-14 frozen-ok):文件大小走平台小层(macOS 的 stat 没有 -c ⇒ 原来读不出数、开机报告照印「全过」)。实例 bin 是逐文件 symlink ⇒ 先解链。
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+. "$(cd "$(dirname "$_me")" && pwd -P)/_platform.sh" || { echo "beacon-size: 缺平台小层 _platform.sh(应与本脚本正本同目录)" >&2; exit 5; }
+if [[ ${1:-} == --against ]]; then
+  [[ $# -eq 3 && -f $2 && -f $3 ]] || { echo "用法:beacon-size --against <旧版> <新版>(两个都要是文件)" >&2; exit 2; }
+  items() { grep -cE '^[[:space:]]*([-*]|[0-9]+[.)])[[:space:]]|^[[:space:]]*"[^"]+"[[:space:]]*:' "$1" || true; }
+  o=$(plat_stat_size "$2"); n=$(plat_stat_size "$3"); oi=$(items "$2"); ni=$(items "$3")
+  pct=$(( o > 0 ? (o - n) * 100 / o : 0 )); di=$(( oi - ni ))
+  if (( pct > ${SHRINK_PCT:-30} || di > ${SHRINK_ITEMS:-5} )); then
+    printf 'SHRINK  %s:%d → %d B(净减 %d%%)· 条目 %d → %d(少 %d)⇒ 疑整份重写丢了内容:对 diff 找回;确属搬家 ⇒ log 记一行「搬到哪」再放行\n' "$3" "$o" "$n" "$pct" "$oi" "$ni" "$di"; exit 3
+  fi
+  printf 'ok      %s:%d → %d B(%+d%%)· 条目 %d → %d\n' "$3" "$o" "$n" "$(( -pct ))" "$oi" "$ni"; exit 0
+fi
+# 噪声 lint(B131 v4.47,判据 = monitor B130 盘点 notes/beacon-noise_2026-11-05.md 五类):
+#   beacon-size --lint [-v] [--json] [<根 或 _beacons 目录>]   只报不拦:退出码同无 --lint 时(0 / 1 / 2)
+#   A 死路径(绝对路径 ~ /home /mnt/data 现已不存在;夹中文 / 截断 / 尾 _- 的单列「疑似」;已交付工单里的单列「历史」;
+#     算例 / 结果类路径 issues/ pilot work_ runs/ cases/ 与含 < * $ 的不检)· B 存值(pid=NNNNN、cc-socks/<pid>.sock;handoff 不计)
+#   · C 挂账(pending_rulings 节下「- MM-DD ·」条目的天数;≥14 d 计数)· D 超预算(本脚本 OVER / BAD 行数)
+#   · E 布局外文件(§3.1 之外:根下非信标文件、线目录里 beacon / assignment / handoff / log 以外的文件;archive/ bin/ story/ 不看)
+#     v4.91:line-sleep 的睡眠书签(<角色>/asleep.json · 根下 controller.asleep.json,B264)算布局内(用户 12-09 点名放行改本冻结件)
+#   · F 流水行(B134 v4.50):controller.md|json、<role>/beacon.md|json、平铺 <role>.md|json 里含 MM-DD / YYYY-MM-DD 日期、所在节(最近的 ^#+ 标题;json 取顶层键)
+#     不是 pending_rulings / standing_orders / hazards / 身份(identity)/ contract 的行 ⇒ 条数 + 字节;-v 逐行「文件:行号:节名:前 80 字」;≥20 行至少 🟡。只报,搬不搬由总控 /save 定。
+#   扫描范围:_beacons/**/*.md|json,不含 archive/ bin/ _role-template/ story/ log-* nightwatch。噪声度 🟢🟡🟠🔴 规则见 lint 体内 level()。
+LINT= LV= LJ=
+if [[ ${1:-} == --lint ]]; then
+  LINT=1; shift; a=()
+  for x in "$@"; do case $x in -v) LV=1;; --json) LJ=1;; *) a+=("$x");; esac; done
+  set -- "${a[@]}"
+  [[ -n ${1:-} && -d $1/_beacons ]] && set -- "$1/_beacons"
+fi
+B=${1:-}
+if [[ -z $B ]]; then
+  me=$(cd "$(dirname "$0")" && pwd); [[ $me == */_beacons/bin ]] && B=${me%/bin}
+  d=$PWD; while [[ -z $B && $d != / ]]; do [[ -d $d/_beacons ]] && B=$d/_beacons; d=$(dirname "$d"); done
+fi
+[[ -n $B && -d $B ]] || { echo "beacon-size: 找不到 _beacons 目录" >&2; exit 2; }
+if [[ -n $LINT ]]; then
+  BS_OVER=$("$0" "$B" 2>/dev/null | grep -aE '^(OVER|BAD) ' || true); export BS_OVER
+  python3 -I - "$B" "$LV" "$LJ" <<'PY'
+import os, re, sys, json, glob, datetime
+B, LV, LJ = os.path.realpath(sys.argv[1]), sys.argv[2], sys.argv[3]
+today = datetime.date.today()
+P = re.compile(r'(?<![\w./-])((?:~|/home/[a-z_][\w-]*|/mnt/data)/[^\s`\'"()<>|,;:*\]\[{}，。、）（」「]+)')
+DV = re.compile(r'(?<![\w./$-])\$\{?([A-Z_][A-Z0-9_]*)\}?(/[^\s`\'"()<>|,;:*\]\[{}，。、）（」「]+)')
+SOCK = re.compile(r'cc-socks/\d+\.sock'); PID = re.compile(r'\bpid\s*[=:：]?\s*\d{5,7}\b')
+SKIP = re.compile(r'issues/|pilot|\.vtk|\.npy|\.h5|\.dat\b|/runs?/|/cases?/')
+CJK = re.compile(r'[　-鿿＀-￯…]')
+PR = re.compile(r'^\s*-\s*(\d\d)-(\d\d)\s*·')
+# B178 待裁写法(PROTOCOL §3.2 五条之 2):`- MM-DD · 问题?建议:X`;问题 ≤24 汉字、建议 ≤12 汉字;不加粗 / 反引号 / 链接 / 路径;只报不拦
+FMT = re.compile(r'^\s*-\s*(?:⏳\d+d\s*)?\d\d-\d\d\s*·\s*([^??]+)[??]\s*建议\s*[::]\s*([^??]+?)\s*$')
+PH = re.compile(r'^\s*-\s*[((]?\s*(空|无)')
+HAN = lambda s: len(re.findall('[\u4e00-\u9fff]', s))
+def badfmt(l):
+    m = FMT.match(l)
+    return bool(not m or HAN(m.group(1)) > 24 or HAN(m.group(2)) > 12 or re.search(r'\*\*|`|\]\(|https?://|(?<![\w.])[~/][\w.-]+/', l))
+DONE = re.compile(r'^\s*"?state"?\s*[:=]\s*"?(delivered|retired|closed|done)', re.I | re.M)
+def scanned(f):
+    r = f[len(B) + 1:]
+    return (re.search(r'\.(md|json)$', r) and not re.search(r'(^|/)(archive|bin|_role-template|story)/', r)
+            and not re.search(r'(^|/)log-20|nightwatch', r))
+files = sorted(f for f in glob.glob(B + '/**/*', recursive=True) if os.path.isfile(f) and scanned(f))
+dead, susp, hist, vals, pend, bad = {}, {}, {}, {}, [], []
+chk = skipped = 0
+def suspect(p):
+    if CJK.search(p) or p.endswith(('_', '-')): return True
+    d, b = os.path.split(os.path.expanduser(p))   # 截断:同目录里有以它开头的名字
+    try: return bool(b) and any(n.startswith(b) for n in os.listdir(d))
+    except OSError: return False
+for f in files:
+    rel = f[len(B) + 1:]
+    t = open(f, errors='replace').read()
+    done = bool(DONE.search(t[:2000]))
+    ps = set(m.rstrip('.)/') for m in P.findall(t))
+    for v, rest in set(DV.findall(t)):   # v4.52 B140:$HOME/… 当 ~/… 检;其它 $VAR/… 判不了 ⇒ 计「跳」(旧版既不检也不计)
+        if v == 'HOME': ps.add('~' + rest.rstrip('.)/'))
+        else: skipped += 1
+    for p in sorted(ps):
+        if SKIP.search(p) or any(c in p for c in '<*$%'): skipped += 1; continue
+        chk += 1
+        if os.path.exists(os.path.expanduser(p)): continue
+        (hist if done else susp if suspect(p) else dead).setdefault(rel, []).append(p)
+    n = len(SOCK.findall(t)) + len(PID.findall(t))
+    if n and 'handoff' not in os.path.basename(rel): vals[rel] = n
+    inp = False
+    for l in t.splitlines():
+        if re.match(r'^#+\s*.*pending_rulings', l) or '"pending_rulings"' in l: inp = True; continue
+        if inp and re.match(r'^#+\s', l): inp = False
+        m = PR.match(l) if inp else None
+        if inp and re.match(r'^\s*-\s', l) and not PH.match(l) and badfmt(l): bad.append((rel, l.strip()[:60]))
+        if m:
+            try:
+                d = datetime.date(today.year, int(m.group(1)), int(m.group(2)))
+                if d > today: d = d.replace(year=today.year - 1)
+                pend.append(((today - d).days, rel))
+            except ValueError: pass
+# E 布局外(§3.1):根下 / 线目录下的非信标文件
+ROOT_OK = re.compile(r'^(controller\.(md|json)|controller\.asleep\.json|staff-common\.md|staff-settings\.json|PROTOCOL\.md|README\.md|roles\.tsv'
+                     r'|(controller-)?handoff-.*\.md|log-.*\.md|\.gitignore)$')
+LINE_OK = re.compile(r'^(beacon\.(md|json)|assignment\.md|asleep\.json|(.*-)?handoff-.*\.md|log-.*\.md|\.gitignore)$')
+NOWALK = {'archive', 'bin', 'story', '_role-template'}
+# B275(v4.104):只免 `_beacons/<线>/_runs/` 这一层里的复验日志(不是 .md / .json、< 256 KB);根下 _runs、更深层的 _runs、
+#   _runs 里的信标格式文件或大文件照算布局外(复测 12-11)
+RUNS_OK = lambda pth, dp, x: (dp == os.path.join(pth, '_runs') and not re.search(r'\.(md|json)$', x)
+                              and os.path.getsize(os.path.join(dp, x)) < 262144)
+layout = []
+dirs = {e for e in os.listdir(B) if os.path.isdir(os.path.join(B, e))}
+for e in sorted(os.listdir(B)):
+    pth = os.path.join(B, e)
+    if os.path.isdir(pth):
+        if e in NOWALK or e.startswith('.'): continue
+        for dp, dn, fn in os.walk(pth):
+            dn[:] = [x for x in dn if x not in NOWALK]
+            for x in fn:
+                r = os.path.relpath(os.path.join(dp, x), B)
+                if not (dp == pth and LINE_OK.match(x)) and not RUNS_OK(pth, dp, x): layout.append(r)
+    elif not (ROOT_OK.match(e) or re.sub(r'\.(md|json)$', '', e) in dirs and re.search(r'\.(md|json)$', e)
+              or re.match(r'^(.+)-handoff-.*\.md$', e) and re.match(r'^(.+)-handoff-', e).group(1) in dirs):
+        layout.append(e)
+# F 流水行(B134):只看 controller / 线信标;assignment、handoff、staff-common 不看
+DATE = re.compile(r'(?<![\w-])(?:20\d\d-)?(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)')
+KEEP = re.compile(r'pending_rulings|standing_orders|hazards|^身份|^identity$|contract', re.I)
+def flowfile(r):
+    return bool(re.match(r'^controller\.(md|json)$', r) or re.match(r'^[^/]+/beacon\.(md|json)$', r)
+                or '/' not in r and re.search(r'\.(md|json)$', r) and re.sub(r'\.(md|json)$', '', r) in dirs)
+flow = []
+for f in files:
+    rel = f[len(B) + 1:]
+    if not flowfile(rel): continue
+    js, sec = rel.endswith('.json'), ''
+    for i, l in enumerate(open(f, errors='replace').read().splitlines(), 1):
+        if js:
+            m = re.match(r'^\s{0,2}"([^"]+)"\s*:', l)
+            if m: sec = m.group(1)
+        elif re.match(r'^#+\s', l): sec = l.lstrip('#').strip(); continue
+        if not l.strip() or KEEP.search(sec) or not DATE.search(l): continue
+        flow.append((rel, i, sec, l.strip()[:80], len(l.encode()) + 1))
+nf, fb = len(flow), sum(x[4] for x in flow)
+fsec = {}
+for r, i, sc, t, b in flow: k = (r, sc); n0, b0 = fsec.get(k, (0, 0)); fsec[k] = (n0 + 1, b0 + b)
+fsec_order = sorted(fsec, key=lambda k: (-fsec[k][1], k))
+fmax = (lambda k: f' · 最大节 {k[0]}:{k[1][:24]} {fsec[k][0]} 行')(fsec_order[0]) if fsec_order else ''
+over = [l for l in os.environ.get('BS_OVER', '').splitlines() if l.strip()]
+nd, ns, nh = (sum(map(len, x.values())) for x in (dead, susp, hist))
+nv, p14 = sum(vals.values()), sum(1 for d, _ in pend if d >= 14)
+oldest = max((d for d, _ in pend), default=0)
+def level():
+    if nd >= 50 or nv >= 20 or len(over) >= 3 or len(layout) >= 10: return '🔴'
+    if nd >= 15 or p14 >= 5: return '🟠'
+    if nd or nv or p14 or over or layout or nf >= 20: return '🟡'
+    return '🟢'
+lv = level()
+res = dict(beacons=B, files=len(files), paths_checked=chk, paths_skipped=skipped, dead=nd, dead_suspect=ns, dead_history=nh,
+           stored_values=nv, pending=len(pend), pending_14d=p14, oldest_pending_d=oldest, pending_badfmt=len(bad), over=len(over),
+           off_layout=len(layout), flow_lines=nf, flow_bytes=fb, level=lv)
+if LJ:
+    if LV: res['detail'] = dict(dead=dead, dead_suspect=susp, dead_history=hist, stored_values=vals,
+                                pending=[dict(days=d, file=r) for d, r in sorted(pend, reverse=True)], over=over, off_layout=layout,
+                                flow=[dict(file=r, line=i, section=sc, text=t) for r, i, sc, t, _ in flow])
+    print(json.dumps(res, ensure_ascii=False)); sys.exit(0)
+print(f'{lv} {B} · 文件 {len(files)} · A 死路径 {nd}(疑似 {ns} · 历史 {nh} · 检 {chk} 跳 {skipped})· B 存值 {nv}'
+      f' · C 挂账 {len(pend)}(≥14d {p14},最老 {oldest}d,写法不合 {len(bad)})· D 超预算 {len(over)} · E 布局外 {len(layout)} · F 流水 {nf} 行 {fb} B{fmax}')
+if LV:
+    for k, d in (('dead', dead), ('susp', susp), ('hist', hist)):
+        for r, v in sorted(d.items(), key=lambda kv: -len(kv[1])): print(f'  {k:5s} {len(v):3d} {r}: ' + ' | '.join(v))
+    for r, n in sorted(vals.items(), key=lambda kv: -kv[1]): print(f'  value {n:3d} {r}')
+    for d, r in sorted(pend, reverse=True): print(f'  pend  {d:3d}d {r}')
+    for r, x in bad: print(f'  pfmt  {r}: {x}')
+    for l in over: print('  ' + l)
+    for r in layout: print(f'  extra {r}')
+    for k in fsec_order:
+        print(f'  flow§ {k[0]} · {k[1][:40] or "(无节)"} · {fsec[k][0]} 行 · {fsec[k][1]} B')
+        for r, i, sc, t, _ in flow:
+            if (r, sc) == k: print(f'  flow  {r}:{i}:{sc[:30]}:{t}')
+PY
+  "$0" "$B" >/dev/null 2>&1; exit $?
+fi
+lim() { case $1 in controller.md) echo "${LIM_CONTROLLER:-9216}";; staff-common.md) echo "${LIM_COMMON:-12288}";;
+  */assignment.md) echo "${LIM_ASSIGN:-6144}";; */beacon.md) echo "${LIM_ROLE:-10240}";;
+  PROTOCOL.md|README.md|_role-template.md|log-*.md|roles.tsv|*handoff*|*nightwatch*|*/archive/*|*/*) echo 0;;
+  *.md|*.json) echo "${LIM_ROLE:-10240}";; *) echo 0;; esac; }
+# handoff 只查最新一份(旧份该进 archive/);其余 md 不是信标就不限
+newest_handoff=$(ls -t "$B"/*handoff*.md 2>/dev/null | head -1 || true)
+rc=0
+for f in "$B"/*.md "$B"/*.json "$B"/*/beacon.md "$B"/*/assignment.md; do [[ -e $f ]] || continue; n=${f#$B/}
+  # B99(v4.35):JSON 信标 0 字节或解析不了 = 被截断 / 写坏 ⇒ BAD 红行、退出 1,先于限额检查(boot-report 透传 BAD 行)
+  if [[ $n == *.json ]] && { [[ ! -s $f ]] || ! python3 -I -c 'import json,sys; json.load(open(sys.argv[1],encoding="utf-8"))' "$f" 2>/dev/null; }; then
+    printf 'BAD   %-30s %6d B / %s ⇒ 从 git HEAD 或备份恢复;写回改用 beacon_write.py set-key / update\n' "$n" "$(plat_stat_size "$f")" "$([[ -s $f ]] && echo 'invalid JSON' || echo 'empty (0 B)')"; rc=1; continue
+  fi
+  l=$(lim "$n"); [[ -n $newest_handoff && $f == "$newest_handoff" ]] && l=${LIM_HANDOFF:-6144}; (( l == 0 )) && continue; s=$(plat_stat_size "$f")
+  if (( s > l )); then
+    case $n in */assignment.md) printf 'warn  %-30s %6d B > %5d B(软限;员工回执里报「工单过长」)%4d%%\n' "$n" "$s" "$l" $(( s * 100 / l )) ;;
+      *) printf 'OVER  %-30s %6d B > %5d B %4d%%\n' "$n" "$s" "$l" $(( s * 100 / l )); rc=1 ;; esac
+  else printf 'ok    %-30s %6d B / %5d B %3d%%%s\n' "$n" "$s" "$l" $(( s * 100 / l )) "$( (( s * 100 >= l * 90 )) && echo ' ≥90% ⇒ /save 压线' )"; fi
+done
+exit $rc

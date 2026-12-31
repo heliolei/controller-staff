@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""story-mine —— 故事线素材抽取(只读原型,2026-10-12)
+
+给模型写「故事线」一章用的骨架:按线、按天列出用户亲口说的话(+ 当轮回答的结论句)、
+线间派工 / 回报、#issue 引用、窗口内的流水与改动文件。不写任何文件。
+
+用法:
+  story-mine <工作区根> [--since 'YYYY-MM-DD[ HH:MM]'] [--days N] [--line L ...] [--dir 启动目录]
+             [--session SID前缀] [--max-msg 240] [--alias 旧根路径 ...] [--no-files] [--count]
+  默认 --days 4;线 = 启动目录相对根的子目录名(根 = controller)。
+  --dir:只看这一个启动目录的 transcript(表式实例的线目录可不在根下;/boot 用)。
+  --session:只取本会话(/save 写章用)。--count:只打印窗口内用户原话句数(/boot 用)。
+退出码:0 正常;2 参数错;3 找不到任何 transcript。
+"""
+import argparse, collections, datetime as dt, glob, json, os, re, sys
+
+PROJ = os.path.expanduser('~/.claude/projects')
+ISSUE = re.compile(r'(?<![\w&/])#(\d{2,4})(?!\d)')
+NOISE = ('<local-command-caveat>', '<local-command-stdout>', '<task-notification>',
+         'This session is being continued from a previous conversation')
+
+
+def enc(p):
+    return re.sub(r'[^A-Za-z0-9]', '-', os.path.abspath(p))
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    out = []
+    for b in content or []:
+        if isinstance(b, dict) and b.get('type') == 'text':
+            out.append(b.get('text', ''))
+        elif isinstance(b, dict) and b.get('type') == 'image':
+            out.append('[图]')
+    return '\n'.join(out)
+
+
+def squash(s, n):
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s if len(s) <= n else s[:n - 1] + '…'
+
+
+def local(ts):
+    return dt.datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone()
+
+
+def classify(d):
+    """返回 (kind, text) 或 None。kind ∈ human / cmd / peer。"""
+    if d.get('type') != 'user' or d.get('isSidechain'):
+        return None
+    origin = (d.get('origin') or {}).get('kind')
+    raw = text_of(d.get('message', {}).get('content'))
+    if not raw or raw.startswith(NOISE):
+        return None
+    if origin == 'peer' or raw.startswith('Another Claude session sent'):
+        m = re.search(r'from-name="([^"]*)"', raw)
+        body = re.sub(r'(?s).*?<cross-session-message[^>]*>', '', raw, count=1)
+        body = re.sub(r'(?s)</cross-session-message>.*', '', body)
+        return 'peer', f'{m.group(1) if m else "?"}: {body}'
+    if origin != 'human' and d.get('isMeta'):
+        return None
+    if origin not in ('human', None):
+        return None
+    c = re.search(r'<command-name>(/[^<]+)</command-name>', raw)
+    if c:
+        a = re.search(r'<command-args>([^<]*)</command-args>', raw)
+        return 'cmd', c.group(1) + (' ' + a.group(1).strip() if a and a.group(1).strip() else '')
+    if origin is None and isinstance(d.get('message', {}).get('content'), list):
+        return None  # tool_result
+    return 'human', raw
+
+
+def scan(root, aliases, since, lines, maxmsg, only_dir=None, session=None):
+    keys = [enc(root)] + [enc(a) for a in aliases]
+    dirs = {}
+    if only_dir:
+        od = os.path.abspath(only_dir)
+        p = os.path.join(PROJ, enc(od))
+        if os.path.isdir(p):
+            dirs[p] = 'controller' if od == root else os.path.relpath(od, root).split('/')[0] if od.startswith(root + '/') else os.path.basename(od)
+        keys = []
+    for k in keys:
+        for d in glob.glob(os.path.join(PROJ, k + '*')):
+            suf = os.path.basename(d)[len(k):]
+            if suf and not suf.startswith('-'):
+                continue  # 别的同前缀目录(如 appsim-dev 之于 appsim)
+            line = suf.lstrip('-') or 'controller'
+            dirs.setdefault(d, line)
+    seen = set()
+    ev = []          # (time, line, sid, kind, text)
+    sess = {}        # sid -> dict
+    issues = collections.Counter()
+    for d, line in dirs.items():
+        if lines and line not in lines:
+            continue
+        for f in glob.glob(os.path.join(d, '*.jsonl')):
+            if os.path.basename(f).startswith('_') or os.path.getmtime(f) < since.timestamp():
+                continue
+            last_ans = None
+            for l in open(f, errors='replace'):
+                try:
+                    r = json.loads(l)
+                except ValueError:
+                    continue
+                sid = r.get('sessionId')
+                if r.get('type') in ('ai-title', 'custom-title') and sid:
+                    s = sess.setdefault(sid, {'line': line})
+                    s[r['type']] = r.get('aiTitle') or r.get('customTitle')
+                    continue
+                ts = r.get('timestamp')
+                if not ts or r.get('uuid') in seen:
+                    continue
+                t = local(ts)
+                if t < since:
+                    continue
+                seen.add(r.get('uuid'))
+                if r.get('type') == 'assistant' and not r.get('isSidechain'):
+                    tx = text_of(r.get('message', {}).get('content'))
+                    if tx.strip():
+                        last_ans = (t, tx)
+                        issues.update(ISSUE.findall(tx))
+                    continue
+                if session and not (sid or '').startswith(session):
+                    continue
+                c = classify(r)
+                if not c:
+                    continue
+                # 上一轮回答的结论句挂到上一条用户消息后面
+                if last_ans and ev and ev[-1][2] == sid and ev[-1][3] in ('human', 'peer'):
+                    ev[-1][5] = squash(last_ans[1].strip().split('\n')[0], 160)
+                last_ans = None
+                kind, tx = c
+                if kind == 'human':
+                    issues.update(ISSUE.findall(tx))
+                s = sess.setdefault(sid, {'line': line})
+                s['first'] = min(s.get('first', t), t)
+                s['last'] = max(s.get('last', t), t)
+                s[kind] = s.get(kind, 0) + 1
+                ev.append([t, line, sid, kind, squash(tx, maxmsg if kind != 'peer' else 160), None])
+            if last_ans and ev and ev[-1][3] in ('human', 'peer') and ev[-1][5] is None:
+                ev[-1][5] = squash(last_ans[1].strip().split('\n')[0], 160)
+    ev.sort(key=lambda e: e[0])
+    keep = []
+    for e in ev:
+        if (keep and e[3] == 'human' and keep[-1][3] == 'human' and keep[-1][1] == e[1]
+                and keep[-1][4][:40] == e[4][:40] and (e[0] - keep[-1][0]).total_seconds() < 900):
+            keep[-1] = e  # 用户重发 / 改口:留后一条
+            continue
+        keep.append(e)
+    ev = keep
+    return dirs, ev, sess, issues
+
+
+def workspace_files(root, since, limit=25):
+    b = os.path.join(root, '_beacons')
+    logs = sorted(p for p in glob.glob(os.path.join(b, 'log-*.md'))
+                  if os.path.getmtime(p) >= since.timestamp())
+    hand = sorted((p for p in glob.glob(os.path.join(b, '**', '*handoff*.md'), recursive=True)
+                   if '/archive/' not in p and os.path.getmtime(p) >= since.timestamp()),
+                  key=os.path.getmtime)
+    changed = []
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [x for x in dn if x not in ('.git', 'build', '__pycache__', 'node_modules', 'archive')
+                 and not x.startswith('.')]
+        for x in fn:
+            p = os.path.join(dp, x)
+            try:
+                m = os.path.getmtime(p)
+            except OSError:
+                continue
+            if m >= since.timestamp() and x.endswith(('.md', '.json', '.py', '.f90', '.F90', '.sh', '.tsv')):
+                changed.append((m, os.path.relpath(p, root)))
+    changed.sort(reverse=True)
+    return logs, hand, changed[:limit]
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument('root')
+    ap.add_argument('--since')
+    ap.add_argument('--days', type=float, default=4)
+    ap.add_argument('--line', nargs='*', default=[])
+    ap.add_argument('--alias', nargs='*', default=[])
+    ap.add_argument('--max-msg', type=int, default=240)
+    ap.add_argument('--no-files', action='store_true')
+    ap.add_argument('--dir')
+    ap.add_argument('--session')
+    ap.add_argument('--count', action='store_true')
+    a = ap.parse_args()
+    root = os.path.abspath(os.path.expanduser(a.root))
+    if not os.path.isdir(root):
+        print(f'story-mine: 没有目录 {root}', file=sys.stderr); return 2
+    now = dt.datetime.now().astimezone()
+    since = (dt.datetime.fromisoformat(a.since).astimezone() if a.since
+             else now - dt.timedelta(days=a.days))
+    dirs, ev, sess, issues = scan(root, a.alias, since, set(a.line), a.max_msg, a.dir, a.session)
+    if a.count:
+        print(sum(1 for e in ev if e[3] == 'human')); return 0
+    if not dirs:
+        print('story-mine: 找不到 transcript 目录', file=sys.stderr); return 3
+
+    print(f'# story-mine · {os.path.basename(root)} · {since:%m-%d %H:%M} → {now:%m-%d %H:%M}')
+    print(f'> 只读素材,不是故事线本身。用户原话 = 骨架;「⇒」= 当轮回答首句;peer = 线间派工/回报。')
+    n = collections.Counter((e[1], e[3]) for e in ev)
+    print('\n## 线 × 量\n\n| 线 | 用户话 | 命令 | 线间消息 | 会话数 |\n|---|---|---|---|---|')
+    for line in sorted({e[1] for e in ev}):
+        ns = sum(1 for s in sess.values() if s['line'] == line and 'first' in s)
+        print(f'| {line} | {n[(line, "human")]} | {n[(line, "cmd")]} | {n[(line, "peer")]} | {ns} |')
+
+    print('\n## 会话\n')
+    for sid, s in sorted(sess.items(), key=lambda kv: kv[1].get('first', now)):
+        if 'first' not in s:
+            continue
+        title = s.get('custom-title') or ''
+        ai = s.get('ai-title') or ''
+        print(f"- {s['first']:%m-%d %H:%M}–{s['last']:%m-%d %H:%M} · {s['line']} · {sid[:8]} · "
+              f"{title}{' / ' if title and ai else ''}{ai} · 用户 {s.get('human', 0)} 句")
+
+    top = [f'#{k}×{v}' for k, v in issues.most_common(30)]
+    print('\n## #issue 引用(用户话 + 回答,频次)\n\n' + (' '.join(top) or '(无)'))
+
+    print('\n## 时间线(按天)')
+    day = None
+    for t, line, sid, kind, tx, ans in ev:
+        if kind == 'cmd' and tx.split()[0] in ('/model', '/clear', '/compact', '/exit', '/rename'):
+            continue
+        if t.date() != day:
+            day = t.date(); print(f'\n### {day:%m-%d %a}\n')
+        tag = {'human': '', 'cmd': '`cmd` ', 'peer': '`peer` '}[kind]
+        print(f'- {t:%H:%M} [{line}] {tag}{tx}')
+        if ans and kind == 'human':
+            print(f'  ⇒ {ans}')
+
+    if not a.no_files:
+        logs, hand, changed = workspace_files(root, since)
+        print('\n## 工作区痕迹\n')
+        print('- 流水:' + (' · '.join(os.path.relpath(p, root) for p in logs) or '(窗口内无)'))
+        print('- 窗口内 handoff:' + (' · '.join(os.path.relpath(p, root) for p in hand) or '(无)'))
+        print('- 窗口内改过的文件(新→旧,前 25):')
+        for m, p in changed:
+            print(f'  - {dt.datetime.fromtimestamp(m):%m-%d %H:%M} {p}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

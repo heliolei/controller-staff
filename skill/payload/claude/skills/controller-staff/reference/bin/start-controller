@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+# start-controller —— 在工作区根起总控:tmux 会话(名 = 登记名)里起 claude(--name = 壳名),输入框就绪后送 /boot(B190-②b)
+#
+# 用法:start-controller [--dry-run] [--json] [--user-trusts] [--wait <秒>] <工作区根>
+#   --dry-run      只查不做:打印将用的 tmux 名 / 会话名 / socket / 命令,不开会话、不送任何键
+#   --json         stdout 只印一个 JSON 对象(ok · rc · stage · code · reason · root · tmux · name · role · socket · mode · cmd · sent · already · lines · trust);文字改走 stderr
+#   --user-trusts  调用方已经问过人、人答了「信任这个目录」:把光标移到含 Yes 的那一行,核对在那行上才回车;移不过去就停(rc=3)
+#                  不带这个参数时,见到 Claude Code 的信任对话框只识别与定位,什么键都不送,返回 stage=trust(rc=10),由调用方去问人
+#   --wait <秒>    等输入框就绪的上限(缺省 25,1–300);到点没等到 ⇒ stage=waiting(rc=11),原样再跑一遍 = 接着等
+#
+# 可重入、无磁盘状态:会话是本脚本开的(tmux 会话选项 @cs_start_controller = 根)⇒ 再跑 = 接着等 / 接着答;/boot 送过(@cs_boot_sent)⇒ 不再送,报 already。
+# 同名 tmux 会话不是本脚本开的 ⇒ 拒,不顶替、不往里打字。只开一个会话、只在它的窗格里送键;不 kill 任何东西。
+# 名字出处只有一个:<根>/_beacons/bin/boot-report --gate boot 的 tmux= 与 name=(协议 §1.3:tmux 名 = 登记名;Claude 会话名 = 壳名,撞名才用登记名)。
+# 权限模式(B210):总控与员工线必须同一类,否则跨会话消息双向被扣、要人逐条批准 ⇒ 现读本脚本旁边 dispatch 的 LAUNCH 行(出处只有那一处),读不出才用 bypassPermissions。
+#   Claude Code 首次用 bypass 的警告框(没设 skipDangerousModePermissionPrompt 的机器才出):只识别,什么键都不送,返回 code=bypass-warning(rc=3),人答完再跑一遍 = 接着等。
+# socket:$CS_TMUX_SOCKET > ${TMUX_TMPDIR:-/tmp}/tmux-$UID/default(与 dispatch 同);测试指到独立服务器:CS_TMUX_SOCKET=/tmp/tmux-$UID/t<N>。
+# 退出码:0 已送 /boot(或 --dry-run 查过可做)· 2 用法 · 3 拒 · 5 tmux 出错 · 10 等用户确认信任 · 11 输入框还没就绪
+import json, os, re, shlex, shutil, subprocess, sys, time
+
+BOOT = "/boot"
+MARK, SENT = "@cs_start_controller", "@cs_boot_sent"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+TRUST = re.compile(r"trust this folder|do you trust|one you trust", re.I)
+BYPASS_WARN = re.compile(r"bypass permissions mode[\s\S]*yes, i accept", re.I)
+
+def perm_mode():
+    """员工线用的权限模式:本脚本旁边 dispatch 的 LAUNCH=(--permission-mode <值> …);读不出 = bypassPermissions"""
+    try: m = re.search(r"^\s*LAUNCH=\(--permission-mode (\S+)", open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "dispatch"), encoding="utf-8").read(), re.M)
+    except OSError: m = None
+    return m.group(1) if m and re.fullmatch(r"[A-Za-z]+", m.group(1)) else "bypassPermissions"
+MODE = perm_mode()
+
+def usage():
+    for l in open(os.path.realpath(__file__), encoding="utf-8").read().splitlines()[1:]:
+        if not l.startswith("#"): break
+        print(l[2:] if l.startswith("# ") else l[1:])
+
+def parse(argv):
+    o = {"dry": False, "json": False, "trusts": False, "wait": 25.0, "root": None}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"): usage(); sys.exit(0)
+        elif a == "--dry-run": o["dry"] = True
+        elif a == "--json": o["json"] = True
+        elif a == "--user-trusts": o["trusts"] = True
+        elif a == "--wait":
+            i += 1
+            try: o["wait"] = float(argv[i])
+            except (IndexError, ValueError): return None
+            if not 1 <= o["wait"] <= 300: return None
+        elif a.startswith("-") or o["root"] is not None: return None
+        else: o["root"] = a
+        i += 1
+    return o if o["root"] else None
+
+O = parse(sys.argv[1:])
+if O is None:
+    print("start-controller: 用法 start-controller [--dry-run] [--json] [--user-trusts] [--wait <秒>] <工作区根>", file=sys.stderr); sys.exit(2)
+OUT = {"ok": False, "rc": None, "stage": None, "code": None, "reason": None, "root": None, "tmux": None, "name": None, "role": "controller",
+       "socket": None, "mode": MODE, "cmd": None, "sent": None, "already": False, "lines": [], "trust": None, "dry_run": O["dry"]}
+
+def say(s): print(s, file=sys.stderr if O["json"] else sys.stdout)
+def done(rc, stage, reason, code=None, **kw):
+    OUT.update(ok=rc == 0, rc=rc, stage=stage, reason=reason, code=code, **kw)
+    say(("start-controller: " if rc in (0, 10, 11) else "start-controller: ✗ ") + reason)
+    if O["json"]: print(json.dumps(OUT, ensure_ascii=False))
+    sys.exit(rc)
+
+def tmux_bin():
+    t = shutil.which("tmux")
+    if t: return t
+    for t in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"):      # ssh 进来的 PATH 里没有 homebrew(同 _platform.sh)
+        if os.access(t, os.X_OK): return t
+    return None
+
+def trusted(d):
+    """~/.claude.json 里这个目录(或它的祖先)已经答过信任:True / False;读不了 = None(同 dispatch 的 trusted)"""
+    try: P = json.load(open(os.environ.get("CLAUDE_JSON") or os.path.expanduser("~/.claude.json"), encoding="utf-8"))["projects"]
+    except Exception: return None
+    for d in dict.fromkeys((d, os.path.realpath(d))):
+        while True:
+            v = P.get(d)
+            if isinstance(v, dict) and v.get("hasTrustDialogAccepted"): return True
+            if d == "/": break
+            d = os.path.dirname(d)
+    return False
+
+def box_empty(raw):
+    """画面里有 Claude Code 的输入框(最后一对横线、其间第一行以 ❯ 开头)且里面没有字(暗色占位提示不算字):True;有字 False;没有输入框 None"""
+    rows = raw.split("\n"); plain = [ANSI.sub("", l) for l in rows]
+    rules = [i for i, l in enumerate(plain) if l.strip().startswith("──") and len(l.strip()) > 20]
+    if len(rules) < 2: return None
+    top, bot = rules[-2], rules[-1]
+    if bot - top < 2 or "❯" not in plain[top + 1]: return None
+    first = rows[top + 1].split("❯", 1)[1]; keep = []; dim = False; pos = 0
+    for m in SGR.finditer(first):
+        if not dim: keep.append(first[pos:m.start()])
+        pos = m.end(); codes = m.group(1).split(";") if m.group(1) else ["0"]
+        if "0" in codes or "22" in codes or "39" in codes: dim = False
+        if "2" in codes[:1] or "90" in codes or "8" in codes or (codes[:2] == ["38", "5"] and len(codes) > 2 and codes[2].isdigit() and 240 <= int(codes[2]) <= 250): dim = True
+    if not dim: keep.append(first[pos:])
+    text = "\n".join([ANSI.sub("", "".join(keep))] + plain[top + 2:bot])
+    return text.replace("\xa0", " ").strip() == ""
+
+def dialog(text):
+    """信任对话框的定位:{'yes': 含 Yes 的那行, 'cursor': 光标(❯)所在行, 'on_yes': 光标是否在 Yes 行};不是信任对话框 = None"""
+    if not TRUST.search(text): return None
+    ls = [l for l in text.splitlines() if l.strip()]
+    cur = [l for l in ls if l.lstrip().startswith("❯")]
+    yes = [l for l in ls if re.search(r"^\s*(❯\s*)?(\d+\.\s*)?yes\b", l, re.I)]
+    return {"yes": yes[0].strip() if yes else None, "cursor": cur[-1].strip() if cur else None,
+            "on_yes": bool(cur) and bool(re.search(r"\byes\b", cur[-1], re.I))}
+
+# ---------- 预检(零写入) ----------
+root = os.path.abspath(os.path.expanduser(O["root"]))
+if not os.path.isdir(root): done(3, "refused", f"不是目录:{root}", "no-dir")
+root = os.path.realpath(root); OUT["root"] = root
+if not os.path.isfile(os.path.join(root, "_beacons", "controller.md")):
+    done(3, "refused", f"{root} 不是工作区(没有 _beacons/controller.md);先 promote", "no-workspace")
+T = tmux_bin()
+if not T: done(3, "refused", "本机没装 tmux:先装(Debian:sudo apt install tmux;Mac:brew install tmux)", "no-tmux")
+C = shutil.which("claude")
+if not C: done(3, "refused", "PATH 里没有 claude:先装 Claude Code 并登录", "no-claude")
+SOCK = os.environ.get("CS_TMUX_SOCKET") or f"{os.environ.get('TMUX_TMPDIR') or '/tmp'}/tmux-{os.getuid()}/default"
+OUT["socket"] = SOCK
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") and k not in ("TMUX", "TMUX_PANE")}
+
+def gate():
+    """(tmux 名, 会话名):问工作区自己的 boot-report(钉在哪版就用哪版),没有再问本脚本旁边那份"""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for br in (os.path.join(root, "_beacons", "bin", "boot-report"), os.path.join(here, "boot-report")):
+        if not os.access(br, os.X_OK): continue
+        try: r = subprocess.run([br, "--gate", "boot"], cwd=root, env=ENV, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError): continue
+        kv = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+        if kv.get("gate") == "ok" and kv.get("role") == "controller" and kv.get("tmux") and kv.get("name"): return kv["tmux"], kv["name"]
+    return None, None
+TN, NAME = gate()
+if not TN: done(3, "refused", f"{root} 过不了开机闸(boot-report --gate boot 没认出 role=controller);先在该目录跑它看原因", "gate")
+# v4.120:名字 = 目录名,撇号、空格、中文、「. , : + @ & ( )」都合法(反例:O'Brien-lab 的总控唤不醒)。同一条规则也在看板 csb/actions.py 的 WS_NAME,改一边就改另一边。
+# 仍拒:#(tmux 把 -s 的值当格式串展开,「#(命令)」会真的执行)、; $ ` " \ | < > * ? 等 shell / 目标语法字符、控制字符、以 - 等非字母数字开头、结尾空格、>80 字。
+NAME_OK = re.compile(r"[^\W_][\w\u0300-\u036f '’.,:+@&()-]{0,79}(?<! )")
+if not all(NAME_OK.fullmatch(x) for x in (TN, NAME, os.path.basename(root))):      # 目录名本身也核:boot-report 按行答,名字里有换行时 TN 只剩前半截
+    done(3, "refused", f"名字当不了 tmux 会话名 / --name:tmux={TN!r} name={NAME!r}", "bad-name")
+TN = re.sub(r"[.:]", "_", TN)      # tmux 自己会把会话名里的 . 和 : 换成 _;不先换,后面按「=名字」就找不到刚开的会话
+OUT.update(tmux=TN, name=NAME, trust=trusted(root))
+
+def tm(*a, t=10):
+    return subprocess.run([T, "-S", SOCK, *a], env=ENV, capture_output=True, text=True, timeout=t)
+def sid():
+    """会话的 $N 号:set-option / show-options 的 -t 不认「=名字」这种精确写法(tmux 3.5a 实测报 no such session),按 $N 才不会按前缀错配到别的会话"""
+    r = tm("display-message", "-p", "-t", "=" + TN + ":", "#{session_id}")
+    s = r.stdout.strip()
+    return s if r.returncode == 0 and re.fullmatch(r"\$\d+", s) else None
+def opt(k):
+    i = sid()
+    if not i: return ""
+    r = tm("show-options", "-qv", "-t", i, k)
+    return r.stdout.strip() if r.returncode == 0 else ""
+def setopt(k, v):
+    i = sid()
+    return bool(i) and tm("set-option", "-t", i, k, v).returncode == 0
+PANE = "=" + TN + ":"
+INNER = f"umask 0002; unset CLAUDECODE $(compgen -v CLAUDE_); {shlex.quote(C)} --permission-mode {MODE} --name {shlex.quote(NAME)}; exec \"${{SHELL:-/bin/bash}}\""
+def tmux_fmt(d):      # 与 _platform.sh 的 cs_tmux_fmt 同规则(v4.121):# 翻倍、紧挨 [ 的不翻、末尾 ; 转义
+    d = re.sub(r"#+(\[?)", lambda m: m[0] if m[1] else m[0] * 2, d)
+    return d[:-1] + "\\;" if d.endswith(";") else d
+NEW = ["new-session", "-d", "-s", TN, "-c", tmux_fmt(root), "-x", "200", "-y", "50", "bash -c " + shlex.quote(INNER)]
+OUT["cmd"] = f"{T} -S {SOCK} " + " ".join(shlex.quote(x) for x in NEW)
+
+try:
+    has = tm("has-session", "-t", "=" + TN).returncode == 0
+    ours = has and opt(MARK) == root
+    if has and not ours:
+        done(3, "refused", f"已有一个叫「{TN}」的 tmux 会话,不是本脚本为这个工作区开的 ⇒ 不顶替、不往里打字。总控已经在里面就直接用;否则先关掉或改名再来", "name-taken")
+    if ours and opt(SENT):
+        done(0, "started", f"总控已经起过,{BOOT} 早已送出(tmux「{TN}」· 会话名「{NAME}」)⇒ 这次什么都没送", "already", already=True, sent=None)
+    if O["dry"]:
+        say(f"  根:{root}\n  tmux 会话名:{TN}(socket {SOCK})· Claude 会话名:{NAME} · 角色:controller")
+        say(f"  将执行:{OUT['cmd']}")
+        say(f"  这个目录{'已经答过信任,不会再问' if OUT['trust'] else '还没答过信任 ⇒ Claude Code 会问,要人确认' if OUT['trust'] is False else '是否答过信任:读不出'};输入框就绪后送 {BOOT}")
+        done(0, "dry-run", ("会话已由本脚本开过,再跑 = 接着等" if ours else "预演结束,什么都没做") + ";去掉 --dry-run 真做", "dry-run")
+    if not has:
+        r = tm("new-session", *NEW[1:])
+        if r.returncode: done(5, "failed", "tmux 开不了会话:" + (r.stderr.strip()[:200] or f"退出 {r.returncode}"), "tmux-failed")
+        if not setopt(MARK, root) or opt(MARK) != root:
+            done(5, "failed", f"会话「{TN}」开了,但记不上「本脚本开的」这个记号 ⇒ 没往里送任何键;claude 已在里面起着,请人接手:tmux -S {SOCK} attach -t {TN}", "tmux-failed")
+        say(f"  已开 tmux 会话「{TN}」,在里面起 claude --permission-mode {MODE} --name {NAME}")
+    end = time.time() + O["wait"]; pressed = False; moves = 0; text = ""
+    while time.time() < end:
+        time.sleep(0.5)
+        raw = tm("capture-pane", "-p", "-e", "-t", PANE).stdout; text = ANSI.sub("", raw)
+        lines = [l[:200] for l in text.splitlines() if l.strip()][-14:]
+        d = dialog(text)
+        if d:
+            if not O["trusts"]:
+                done(10, "trust", "Claude Code 在问是否信任这个目录 ⇒ 没替人答。问过人、人同意后带 --user-trusts 再跑一遍", "trust", lines=lines, dialog=d)
+            if pressed: continue
+            if d["on_yes"]: tm("send-keys", "-t", PANE, "Enter"); pressed = True; time.sleep(1)      # 人答的「是」,只在 Yes 行上回车
+            elif moves < 4: tm("send-keys", "-t", PANE, "Down"); moves += 1
+            else: done(3, "refused", f"光标移不到信任对话框的 Yes 行 ⇒ 没回车。请人在终端里答:tmux -S {SOCK} attach -t {TN},答完再跑一遍", "trust-stuck", lines=lines, dialog=d)
+            continue
+        if BYPASS_WARN.search(text):
+            done(3, "refused", f"Claude Code 在问是否接受 Bypass Permissions 模式 ⇒ 没替人答、没送任何键。请人在终端里答:tmux -S {SOCK} attach -t {TN},答完再跑一遍", "bypass-warning", lines=lines)
+        if box_empty(raw):
+            tm("send-keys", "-t", PANE, "-l", BOOT); time.sleep(1)
+            tm("send-keys", "-t", PANE, "Enter"); setopt(SENT, time.strftime("%F %T"))
+            done(0, "started", f"总控已起:tmux「{TN}」· 会话名「{NAME}」· 已送 {BOOT}", "started", sent=BOOT, lines=[])
+    done(11, "waiting", f"{O['wait']:g} s 内输入框还没就绪 ⇒ 什么都没送;原样再跑一遍 = 接着等", "waiting",
+         lines=[l[:200] for l in text.splitlines() if l.strip()][-14:])
+except (OSError, subprocess.SubprocessError) as e:
+    done(5, "failed", f"tmux 没应答({type(e).__name__})", "tmux-failed")

@@ -1,0 +1,24 @@
+#!/bin/sh
+# SessionStart hook (controller-staff B46, 2026-10-18): this session's later Bash tool calls — and every script they
+# run — can no longer reach the main tmux server by accident. Claude's own process keeps its TMUX (status line etc.).
+#   - CS_TMUX_SOCKET = the real main socket, exported FIRST: dispatch / boot-report / the board / a desktop-restore tool
+#     name the server from it with -S (their fallback reads TMUX_TMPDIR, which is redirected below)
+#   - TMUX / TMUX_PANE unset, TMUX_TMPDIR = an empty per-session dir: a bare `tmux …` finds no server, and test servers
+#     of different sessions cannot see each other
+#   - cs-guard/bin first on PATH only when cs-guard/bin/tmux or bin/kill exists (tmux-guard / kill-guard wrappers);
+#     with bin/kill also `enable -n kill`, so the shell builtin does not bypass kill-guard (B75)
+[ -n "$CLAUDE_ENV_FILE" ] || exit 0
+U=$(id -u)
+main="${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$U/default}"
+id8=$(python3 -c 'import json,sys; print((json.load(sys.stdin).get("session_id") or "")[:8])' 2>/dev/null)
+d="${XDG_RUNTIME_DIR:-/run/user/$U}/at/${id8:-nosid}"; mkdir -p "$d" && chmod 700 "$d"
+G="$HOME/.claude/tools/cs-guard"
+{
+  printf "export CS_TMUX_SOCKET='%s'\n" "$main"
+  printf 'unset TMUX TMUX_PANE\n'
+  printf "export TMUX_TMPDIR='%s'\n" "$d"
+  { [ -x "$G/bin/tmux" ] || [ -x "$G/bin/kill" ]; } && printf 'export PATH="%s/bin:$PATH"\n' "$G"
+  # B75: the kill builtin never looks at PATH; switch it off so a bare `kill` reaches kill-guard (pkill is a binary already)
+  [ -x "$G/bin/kill" ] && printf 'enable -n kill 2>/dev/null\n'
+} >> "$CLAUDE_ENV_FILE"
+exit 0

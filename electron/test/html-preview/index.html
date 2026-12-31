@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Greenhouse log</title>
+<link rel="stylesheet" href="css/side.css">
+<style>
+:root { --bg:#faf8f4; --fg:#26241f; --mute:#7a756b; --card:#fff; --line:#e6e1d6; --a:#c8643c; --b:#3b7d8c }
+@media (prefers-color-scheme: dark) { :root { --bg:#191815; --fg:#ebe7de; --mute:#9a948a; --card:#23211d; --line:#38352f; --a:#e08a5f; --b:#6db3c3 } }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 system-ui,sans-serif } main { max-width:980px; margin:0 auto; padding:28px 24px }
+h1 { font-size:26px; margin:0 0 4px } h2 { font-size:18px; margin:28px 0 8px } .sub, footer { color:var(--mute) }
+.kpi { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:18px 0 } .kpi div, .chart { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px }
+.kpi b { display:block; font-size:22px } nav a { margin-right:14px } a { color:var(--b) } svg text { fill:var(--mute); font-size:11px } #space { height:900px }
+</style>
+</head>
+<body><main>
+<h1>Greenhouse log</h1><div class="sub">Made-up data, drawn by the script in this page</div>
+<nav><a id="toref" href="#ref">References</a><a id="torel" href="other.html">Other page</a><a id="toweb" href="https://example.org/paper?a=1#s2" target="_blank">Paper</a><a id="toplain" href="https://example.org/plain">Same window</a></nav>
+<div class="kpi" id="kpi"></div>
+<h2>Height of each plant (cm)</h2><div class="chart"><svg id="lines" viewBox="0 0 900 260" width="100%"></svg></div>
+<h2>Water per week (litres)</h2><div class="chart"><svg id="bars" viewBox="0 0 900 180" width="100%"></svg></div>
+<p id="sidecss">A style sheet and a picture from this folder: <img id="pic" src="img/red.png" width="16" height="16" alt=""></p>
+<div id="space"></div>
+<h2 id="ref">References</h2><ol><li><a href="https://example.org/ref1">A paper</a></li></ol><footer>end</footer>
+</main>
+<script type="application/json" id="data">{"days":[0,7,14,21,28,35,42,49],"plants":{"basil":[3,5,8,12,17,21,24,26],"tomato":[4,8,15,25,38,52,63,71]},"water":[2,3,3.5,5,6,6.5,8,7]}</script>
+<script>
+const D = JSON.parse(document.getElementById('data').textContent), S = 'http://www.w3.org/2000/svg', $ = id => document.getElementById(id)
+const el = (p, n, a, t) => { const e = document.createElementNS(S, n); for (const k in a) e.setAttribute(k, a[k]); if (t != null) e.textContent = t; p.append(e); return e }
+const x = d => 50 + d / 49 * 820, y = v => 230 - v / 80 * 210
+for (let v = 0; v <= 80; v += 20) { el($('lines'), 'line', { x1: 50, x2: 870, y1: y(v), y2: y(v), stroke: 'var(--line)' }); el($('lines'), 'text', { x: 20, y: y(v) + 4 }, v) }
+for (const d of D.days) el($('lines'), 'text', { x: x(d) - 8, y: 250 }, 'd' + d)
+Object.entries(D.plants).forEach(([n, a], i) => { const c = ['var(--a)', 'var(--b)'][i]
+  el($('lines'), 'polyline', { points: a.map((v, j) => x(D.days[j]) + ',' + y(v)).join(' '), fill: 'none', stroke: c, 'stroke-width': 3 })
+  a.forEach((v, j) => el($('lines'), 'circle', { cx: x(D.days[j]), cy: y(v), r: 4, fill: c })); el($('lines'), 'text', { x: 800, y: y(a[7]) - 10 }, n) })
+D.water.forEach((v, i) => { el($('bars'), 'rect', { x: 60 + i * 102, y: 150 - v * 16, width: 60, height: v * 16, rx: 4, fill: 'var(--b)' }); el($('bars'), 'text', { x: 78 + i * 102, y: 168 }, 'w' + (i + 1)) })
+$('kpi').innerHTML = [['Plants', 2], ['Days', 49], ['Tallest', '71 cm'], ['Water', D.water.reduce((a, b) => a + b) + ' l']].map(([k, v]) => `<div>${k}<b>${v}</b></div>`).join('')
+</script>
+</body></html>

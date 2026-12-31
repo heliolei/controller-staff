@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# release / upgrade / rollback / release-status —— 分级发布(B43,2026-10-16)
+#
+# 一个脚本四个名字(同目录 symlink,按 $0 的名字分派):
+#   release [--check] [--no-current] [<ver>] 把 reference/bin(开发头)冻成 releases/<ver>/bin,current 指向它
+#                                          v4.52 B140:先跑 release-smoke,不过 ⇒ 拒(rc=5);--no-current = 只冻结不挪 current
+#                                          <ver> 缺省 = CHANGELOG 顶上一条「## vX.Y(.Z)」
+#   upgrade [--check] <工作区> [<ver>|live] 实例 _beacons/bin 里指向正本的 symlink 改指 releases/<ver>/bin(缺省 current)
+#                                          live = 回到「symlink 即时同变」(指 reference/bin,v4.7.3 B18 原样)
+#                                          v4.43 B125:同时把 templates/project-settings.json 的 hooks 合并进 <工作区>/.claude/settings.json(总控挂 reanchor + compact-mark;幂等)
+#                                          v4.119 B117:再把 <工作区>/_beacons/staff-settings.json(员工线钩子)对齐模板:有员工线而没这个文件 ⇒ 建;有 ⇒ 补缺的平台条目、
+#                                          换过时的平台路径,本区自加的原样留;要改才写,原件留 _beacons/archive/;坏文件 ⇒ 拒(rc=3),链接也不动。rollback 不碰它
+#   rollback [--check] <工作区> [<ver>|live] 退回上一次 upgrade 之前的版本(history.log 里查);也可直接给版本
+#   release-status                         每个登记实例在哪版;live / vX / mixed(混指)/ ? (不在登记处或缺 bin);「依赖缺」列 = 实例 bin 缺的兄弟脚本(v4.30)
+#   release-status「bin 入仓」列 = 实例根是 git 仓时 `git ls-files _beacons/bin` 的个数(v4.32 B93);upgrade 末尾见 >0 就打印可复制的修法,不自动执行
+#   upgrade / rollback 铺链时补依赖闭包(v4.30 B91):受管脚本里 `$ME/<名>`(及注释 `# deps: <名>…`)递归收集,实例缺的一并链上;目标版缺 ⇒ 拒
+#
+# <工作区> = releases/instances.tsv 里的名字,或路径。
+# 只动实例 _beacons/bin 里「指向正本 reference/bin 或 releases/*/bin」的 symlink;README、本地脚本等一概不碰。
+# --check:只打印要做什么,磁盘零改动。
+# 版本副本只读(chmod a-w);同名版本已存在且内容不同 ⇒ 拒(rc=3),要发新版就先在 CHANGELOG 追一版。
+# 退出码:0 ok · 2 用法 · 3 拒(版本冲突 / 目标缺文件 / 不在登记处) · 4 实例 bin 不存在 · 5 前置冒烟不过(v4.52)
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SKILL=$(dirname "$SELF")
+case $SKILL in */releases/*) SKILL=${SKILL%%/releases/*} ;; */reference/bin) SKILL=${SKILL%/reference/bin} ;; esac   # 从版本副本里跑也落回 skill 根
+SKILL=${CS_SKILL_ROOT:-$SKILL}
+HEAD=$SKILL/reference/bin
+REL=$SKILL/releases
+REG=$REL/instances.tsv
+HIST=$REL/history.log
+CMD=$(basename "$0")
+CHECK=0
+_a=(); for x in "$@"; do [[ $x == --check ]] && CHECK=1 || _a+=("$x"); done; set -- "${_a[@]+"${_a[@]}"}"   # v4.30:--check 放哪都认(放末尾曾被当成实做)
+[[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n '2,23p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0; }
+
+say() { printf '%s\n' "$*"; }
+do_() { if (( CHECK )); then say "  [check] $*"; else "$@"; fi; }
+
+head_ver() { grep -m1 -oE '^## v[0-9]+(\.[0-9]+)+' "$SKILL/CHANGELOG.md" | sed 's/^## //'; }
+cur_ver()  { [[ -L $REL/current ]] && basename "$(readlink "$REL/current")"; }
+files_of() { find "$1" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' | grep -v '^\.' | sort; }
+
+ws_path() {  # <名字|路径> → 打印工作区根(含 _beacons/bin)
+  local a=$1 p
+  if [[ -f $REG ]]; then p=$(awk -F'\t' -v n="$a" '$1==n{print $2; exit}' "$REG"); [[ -n $p ]] && { echo "${p/#\~/$HOME}"; return; }; fi
+  if [[ -f $REG ]]; then local n q; while IFS=$'\t' read -r n q _; do [[ -z $n || $n == \#* ]] && continue; q=${q/#\~/$HOME}   # v4.27:新登记名(regname)也认
+    [[ $(regname_of "$q") == "$a" ]] && { echo "$q"; return; }; done < "$REG"; fi
+  [[ -d $a/_beacons/bin ]] && { (cd "$a" && pwd -P); return; }
+  return 1; }
+regname_of() { "$HEAD/regname" "$1" 2>/dev/null || basename "$1"; }   # v4.27 v5 规则 6:唯一实现在 regname
+name_warn() {  # <登记处名> <根> → 不一致时打印一句(只 warn,不拒;旧名 = 根目录名本版仍认)
+  local new old; new=$(regname_of "$2"); old=$(basename "$2")
+  [[ $1 == "$new" ]] && return 0
+  [[ $1 == "$old" ]] && { echo "旧名,应为 $new(v4.27 起;本版仍认)"; return 0; }
+  echo "⚠️ 登记名 $1 与根不一致,按规则应为 $new"; }
+ws_name() {  # <根> → 登记名(没登记就打印路径)
+  local r=$1
+  [[ -f $REG ]] && awk -F'\t' -v p="$r" -v h="$HOME" '{q=$2; sub(/^~/,h,q)} q==p{print $1; f=1; exit} END{if(!f) print p}' "$REG" || echo "$r"; }
+
+ver_of_link() {  # <symlink> → live | vX | other
+  local t; t=$(readlink -f "$1" 2>/dev/null) || { echo other; return; }
+  case $t in
+    "$HEAD"/*) echo live ;;
+    "$REL"/*/bin/*) t=${t#"$REL"/}; echo "${t%%/*}" ;;
+    *) echo other ;;
+  esac; }
+
+managed_links() {  # <实例 bin> → 打印受管 symlink 名(指向正本或版本副本的)
+  local f v
+  for f in "$1"/*; do [[ -L $f ]] || continue
+    v=$(ver_of_link "$f"); [[ $v == other ]] || echo "${f##*/}"; done; }
+
+ws_ver() {  # <实例 bin> → live | vX | mixed(a,b) | none
+  local vs; vs=$(for n in $(managed_links "$1"); do ver_of_link "$1/$n"; done | sort -u | paste -sd, -)
+  [[ -z $vs ]] && echo none || { [[ $vs == *,* ]] && echo "mixed($vs)" || echo "$vs"; }; }
+
+# v4.30 B91:dispatch 经 `$ME/<兄弟>` 调同目录脚本,$ME 是实例 bin(不解软链)⇒ 实例只链了 dispatch 而没链 line-hold 时 exec 失败、窗格秒关。
+# 依赖 = 脚本里写的 `$ME/<名>` · `${ME}/<名>`(含引号内);`$ME/$var` 这类认不出的,在脚本里写注释 `# deps: <名> <名>` 白名单。
+deps_of() {  # <目录> <名> → 该脚本直接依赖的兄弟名(去掉自己;只列目录里有的 + 缺的都打印,由调用方判)
+  local f=$1/$2; [[ -f $f ]] || return 0
+  { grep -oE '\$\{?ME\}?/[A-Za-z0-9_.-]+' "$f" | sed -E 's#^\$\{?ME\}?/##'
+    grep -E '^[[:space:]]*#[[:space:]]*deps:' "$f" | sed -E 's/^[^:]*:[[:space:]]*//' | tr ' ,' '\n\n'
+  } | grep -vxF -e "$2" -e '' | sort -u; }
+closure() {  # <目录> <名>… → 依赖闭包(不含起点);目录里没有的名字前缀 !
+  local d=$1; shift; local -A seen=(); local q=("$@") n x out=()
+  for n in "$@"; do seen[$n]=1; done
+  while ((${#q[@]})); do n=${q[0]}; q=("${q[@]:1}")
+    for x in $(deps_of "$d" "$n"); do [[ -n ${seen[$x]:-} ]] && continue; seen[$x]=1
+      if [[ -e $d/$x || -L $d/$x ]]; then out+=("$x"); q+=("$x"); else out+=("!$x"); fi; done; done
+  ((${#out[@]})) && printf '%s\n' "${out[@]}" | sort -u; return 0; }
+missing_deps() {  # <实例 bin> → 实例缺的依赖(对照每个受管链接当前指向的目录);格式 名(←谁的目录)
+  local bin=$1 n t x
+  for n in $(managed_links "$bin"); do t=$(dirname "$(readlink -f "$bin/$n")")
+    for x in $(closure "$t" "$n"); do x=${x#!}; [[ -e $bin/$x ]] || echo "$x"; done; done | sort -u; }
+
+# v4.32 B93:实例 bin 软链被壳仓跟踪 ⇒ 每次钉版工作树即脏
+bin_tracked() {  # <根> → 打印 git 跟踪的 _beacons/bin 文件数;不是 git 仓 ⇒ -
+  git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || { echo -; return; }
+  git -C "$1" ls-files -- _beacons/bin 2>/dev/null | wc -l; }
+
+# ---------- 产品仓 skill/ 同步(B189;12-01 归一:dist 仓并进产品仓 skill/)----------
+# 发版后把这一版同步进产品仓的 skill/:调 <仓>/skill/sync.sh(导出 → 只提交 skill/ → 打标签 skill-vX.Y → 推送)。只在 current 真挪完、history.log 写完之后调;
+#   --check / --no-current / 前面任何拒(rc=2/3/5)都走不到这里。无论怎么失败都只多打一行 ⚠️,永远 return 0 —— release 的退出码不变。
+#   仓路径 $CS_DIST_REPO;缺省 = ~/workspace/tools/code/ 下 controller-staff、controller-staff-board 两个候选里第一个带 skill/sync.sh 的
+#   (本机目录改名前后都不用再改这里);都没有 ⇒ 静默跳过。CS_DIST_PUBLISH=0 ⇒ 关。
+#   开发树保护在 sync.sh 里:不在 main / skill/ 有手改 / rebase 中 ⇒ 跳过并告警;别处有未提交改动 ⇒ 不 pull、只提交 skill/;本地本来有未推提交 ⇒ 不推。
+#   沙箱保护:CS_SKILL_ROOT 设了而 CS_DIST_REPO 没设 ⇒ 跳过(沙箱里的发版不许推真仓)。
+#   超时 $CS_DIST_TIMEOUT 秒(1–60,缺省 60);输出落临时文件不走管道(漏网的孙进程攥着管道会把 release 挂住)。
+dist_publish() {
+  [[ ${CS_DIST_PUBLISH:-1} == 0 ]] && return 0
+  [[ -n ${CS_SKILL_ROOT:-} && -z ${CS_DIST_REPO:-} ]] && return 0
+  local repo=${CS_DIST_REPO:-} t=${CS_DIST_TIMEOUT:-60} log rc msg err c
+  if [[ -z $repo ]]; then
+    for c in "$HOME/workspace/tools/code/controller-staff" "$HOME/workspace/tools/code/controller-staff-board"; do
+      [[ -f $c/skill/sync.sh ]] && { repo=$c; break; }; done
+    [[ -n $repo ]] || return 0
+  fi
+  [[ -d $repo ]] || return 0
+  [[ -f $repo/skill/sync.sh ]] || { say "release: ⚠️ 产品仓 $repo 没有 skill/sync.sh,skill/ 未同步(发版本身已完成)"; return 0; }
+  [[ $SKILL == */skills/controller-staff ]] || { say "release: ⚠️ skill 根 $SKILL 不在 <claude 家>/skills/controller-staff 下,skill/ 未同步(发版本身已完成)"; return 0; }
+  [[ $t =~ ^[0-9]+$ ]] && (( t >= 1 && t <= 60 )) || t=60
+  log=$(mktemp "${TMPDIR:-/tmp}/release-dist.XXXXXX" 2>/dev/null) || log=/dev/null
+  CLAUDE_HOME=${SKILL%/skills/controller-staff} GIT_TERMINAL_PROMPT=0 timeout -k 5 "$t" bash "$repo/skill/sync.sh" </dev/null >"$log" 2>&1; rc=$?
+  msg=$(grep '^sync:' "$log" 2>/dev/null | sed 's/^sync: //' | paste -sd'|' - | sed 's/|/ | /g')
+  if (( rc == 0 )) && grep -qE '^sync: (pushed to |no content change)' "$log" 2>/dev/null && ! grep -q 'WARN' "$log" 2>/dev/null; then say "release: 产品仓 skill/ 已同步 · $msg"
+  elif (( rc == 0 )); then say "release: ⚠️ 产品仓 skill/:${msg:-sync.sh 没有输出}(发版本身已完成;看 $repo)"
+  else err=$(grep -m1 -E '^(error|fatal|export|sync):|\[(remote )?rejected\]' "$log" 2>/dev/null | sed -E 's/^[[:space:]]+//'); [[ -n $err ]] || err=$(grep -v '^sync:' "$log" 2>/dev/null | tail -n 1)
+    (( rc == 124 || rc == 137 )) && err="超时 ${t}s"
+    say "release: ⚠️ 产品仓 skill/ 未同步(sync.sh rc=$rc:${err:-原因未知}${msg:+ · 已做到:$msg});发版本身已完成,补跑:$repo/skill/sync.sh"; fi
+  [[ $log == /dev/null ]] || rm -f "$log"
+  return 0; }
+
+# B329:发版当场把这一版 MANIFEST 的 sha 记进冻结基线(releases/.frozen-baseline.json,平时由 ws-sweep 每小时首见时追加)——
+# 不等下一趟巡检,免得这之间文件和 MANIFEST 一起被改、改过的反被当首见记下。只追加本版;已有的值不改(不同就警告,留给巡检报);
+# 没有基线文件 ⇒ 不建(缺基线是巡检要报的事);读写失败只警告,永远 return 0,release 的退出码不变。
+baseline_add() {  # <版本>
+  python3 -I - "$REL/.frozen-baseline.json" "$REL/$1/MANIFEST" "$1" <<'PY' || say "release: ⚠️ $1 没记进冻结基线(发版不受影响;下一趟 ws-sweep 会补记,基线坏了则由它报)"
+import hashlib, json, os, sys, tempfile
+base_f, mf, v = sys.argv[1:4]
+if not os.path.isfile(base_f): sys.exit(0)
+tmp = None
+try:
+    got = hashlib.sha256(open(mf, 'rb').read()).hexdigest()
+    base = json.load(open(base_f, encoding='utf-8'))
+    m = base.setdefault('manifests', {})
+    if v in m:
+        if m[v] != got: print(f'release: ⚠️ 冻结基线里已有 {v} 且与这次的 MANIFEST 不同,没改它 ⇒ 停,报总控')
+        sys.exit(0)
+    m[v] = got
+    fd, tmp = tempfile.mkstemp(prefix='.frozen-baseline.', dir=os.path.dirname(base_f))   # 不用 ws-sweep 的 .tmp 名,两边同时写也不互踩
+    with os.fdopen(fd, 'w') as fh: json.dump(base, fh, indent=1)
+    os.chmod(tmp, os.stat(base_f).st_mode & 0o777)
+    os.replace(tmp, base_f)
+    print(f'release: {v} 的 MANIFEST 已记进冻结基线')
+except Exception as e:
+    if tmp and os.path.exists(tmp): os.unlink(tmp)
+    print(f'release: ⚠️ 冻结基线:{type(e).__name__}: {e}'); sys.exit(1)
+PY
+  return 0; }
+
+# ---------- release ----------
+# v4.52 B140 F-0:冻结前先跑 release-smoke(开发头 = 候选;夹具三类只读回归 + 冻结清单核对),不过 ⇒ 拒(rc=5),磁盘零改动。
+#   --no-current:只冻结版本、不挪 current(自派 release 一律带它;B139 §1 ③)。release-smoke 没有绕过开关。
+cmd_release() {
+  local nocur=0; [[ ${1:-} == --no-current ]] && { nocur=1; shift; }
+  local v=${1:-$(head_ver)} d prev; prev=$(cur_ver); [[ -n $v ]] || { say "release: CHANGELOG 顶上找不到版本号"; exit 2; }
+  local sm; sm=$("$HEAD/release-smoke" head 2>&1); local src=$?
+  if (( src != 0 )); then say "release: 前置冒烟不过 ⇒ 拒(rc=5),未冻结、current 不动(${prev:-无})"; sed 's/^/  /' <<<"$sm"; exit 5; fi
+  say "release: 前置冒烟 $(head -1 <<<"$sm")"
+  d=$REL/$v/bin
+  if [[ -d $d ]]; then
+    if diff -rq -x __pycache__ "$HEAD" "$d" >/dev/null 2>&1; then say "release: $v 已存在且与开发头一致,只确认 current"
+    else say "release: $v 已存在且与开发头不同 ⇒ 拒(先在 CHANGELOG 追一版再 release)"; diff -rq -x __pycache__ "$HEAD" "$d" | sed 's/^/  /'; exit 3; fi
+  else
+    say "release: 冻结 $HEAD → $d"
+    if (( CHECK )); then say "  [check] 复制 $(files_of "$HEAD" | wc -l) 个文件:$(files_of "$HEAD" | paste -sd' ' -)"
+    else
+      mkdir -p "$d"
+      for f in $(files_of "$HEAD"); do cp -P "$HEAD/$f" "$d/$f"; done
+      (cd "$d" && find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum) > "$REL/$v/MANIFEST"
+      printf 'released %s from %s (CHANGELOG head %s)\n' "$(date '+%F %T')" "$HEAD" "$(head_ver)" > "$REL/$v/RELEASED"
+      find "$d" -maxdepth 1 -type f -exec chmod a-w {} +
+      baseline_add "$v"   # B329:要在 dist_publish 之前(导出拿它核对)
+    fi
+  fi
+  if (( nocur )); then
+    (( CHECK )) || printf '%s\trelease-no-current\t-\t%s\t%s\n' "$(date '+%F %T')" "${prev:-none}" "$v" >> "$HIST"
+    say "release: 已冻结 $v,current 不动(= ${prev:-无};--no-current)"; return 0; fi
+  do_ ln -sfn "$v" "$REL/current"
+  (( CHECK )) || printf '%s\trelease\t-\t%s\t%s\n' "$(date '+%F %T')" "${prev:-none}" "$v" >> "$HIST"
+  say "release: current = $v"
+  (( CHECK )) || dist_publish; return 0; }
+
+# ---------- upgrade / rollback 共用 ----------
+point_to() {  # <根> <目标: vX|live> <动作名>
+  local root=$1 to=$2 act=$3 bin=$1/_beacons/bin tdir n from
+  [[ -d $bin ]] || { say "$act: $bin 不存在"; exit 4; }
+  if [[ $to == live ]]; then tdir=$HEAD; else tdir=$REL/$to/bin; [[ -d $tdir ]] || { say "$act: 版本 $to 不存在(已有:$(ls "$REL" 2>/dev/null | grep '^v' | paste -sd' ' -))"; exit 3; }; fi
+  local names; names=$(managed_links "$bin")
+  [[ -n $names ]] || { say "$act: $bin 里没有指向正本的 symlink,不动"; exit 3; }
+  for n in $names; do [[ -e $tdir/$n || -L $tdir/$n ]] || { say "$act: $to 缺 $n ⇒ 拒(实例要的文件目标版没有)"; exit 3; }; done
+  # v4.30 B91:补依赖闭包 —— 目标版里受管脚本经 $ME/ 调的兄弟,实例 bin 里没有就一并链上;目标版自己缺 ⇒ 拒并点名
+  local cl bad_dep add=() x; cl=$(closure "$tdir" $names)
+  bad_dep=$(grep '^!' <<<"$cl" | sed 's/^!//' | paste -sd' ' -)
+  [[ -z $bad_dep ]] || { say "$act: $to 缺依赖 $bad_dep(受管脚本经 \$ME/ 调用,目标版目录里没有)⇒ 拒"; exit 3; }
+  for x in $cl; do grep -qxF "$x" <<<"$names" && continue
+    if [[ -L $bin/$x && $(ver_of_link "$bin/$x") != other ]] || [[ ! -e $bin/$x && ! -L $bin/$x ]]; then add+=("$x")
+    else say "$act: warn $bin/$x 是本地文件(非受管链接),依赖不覆盖它"; fi; done
+  from=$(ws_ver "$bin")
+  local nm w; nm=$(ws_name "$root"); [[ $nm == "$root" ]] || { w=$(name_warn "$nm" "$root"); [[ $w == ⚠️* ]] && say "$act: $w"; }
+  [[ $from == "$to" && ${#add[@]} -eq 0 ]] && { say "$act: $(ws_name "$root") 已在 $to,不动"; return 0; }
+  say "$act: $(ws_name "$root")  $from → $to  ($(echo $names | wc -w) 个链接$( ((${#add[@]})) && echo " + 补依赖 ${#add[@]}:${add[*]}"))"
+  for n in $names; do do_ ln -sfn "$tdir/$n" "$bin/$n"; done
+  for n in "${add[@]+"${add[@]}"}"; do do_ ln -sfn "$tdir/$n" "$bin/$n"; done
+  names="$names ${add[*]+"${add[*]}"}"
+  (( CHECK )) && return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$act" "$root" "$from" "$to" >> "$HIST"
+  local bad=0; for n in $names; do [[ $(readlink "$bin/$n") == "$tdir/$n" ]] || bad=1; [[ -e $bin/$n ]] || bad=1; done   # B326:比「链接写的目标」,不解到底(upgrade/rollback/release-status 本身是指向 release 的软链);断链由 -e 兜
+  (( bad )) && { say "$act: ⚠️ 改后核对不通过,请 release-status 看"; exit 3; }
+  say "$act: ok · 现 $(ws_ver "$bin") · 回归:(cd $root && $HEAD/boot-report --no-inline | head -3)"; }   # v4.52 B140:回归命令用 $HEAD,不写死正本路径
+
+# v4.43 B125:总控是用户手开、无 --settings ⇒ 把 templates/project-settings.json 的 hooks(reanchor + compact-mark)合并进 <根>/.claude/settings.json。
+# 只动 hooks 下模板列出的事件;同一 command 串已在该事件里 ⇒ 跳过(幂等);别的键 / 别的 hook 原样保留。坏 JSON ⇒ 只警告不写。
+project_settings() {  # <根>
+  local root=$1 tpl=$SKILL/reference/templates/project-settings.json
+  [[ -f $tpl ]] || return 0
+  CHECK=$CHECK python3 - "$root/.claude/settings.json" "$tpl" <<'PY'
+import json, os, sys
+dst, tpl = sys.argv[1], sys.argv[2]
+check = os.environ.get("CHECK") == "1"
+try:
+    cur = json.load(open(dst)) if os.path.isfile(dst) else {}
+except Exception as e:
+    print(f"upgrade: ⚠️ WARN {dst} 不是合法 JSON({e}),未合并 hooks;修好后重跑 upgrade"); sys.exit(0)
+t = json.load(open(tpl))["hooks"]
+hooks = cur.setdefault("hooks", {})
+added = []
+for ev, groups in t.items():
+    have = {h.get("command") for g in hooks.get(ev, []) for h in g.get("hooks", [])}
+    for g in groups:
+        if any(h.get("command") not in have for h in g.get("hooks", [])):
+            hooks.setdefault(ev, []).append(g); added.append(f"{ev}[{g.get('matcher','')}]")
+if not added:
+    print(f"upgrade: project settings 已含 reanchor + compact-mark · {dst}"); sys.exit(0)
+if check:
+    print(f"  [check] 合并 hooks {' '.join(added)} → {dst}"); sys.exit(0)
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+tmp = dst + ".tmp"
+open(tmp, "w").write(json.dumps(cur, ensure_ascii=False, indent=2) + "\n"); os.replace(tmp, dst)
+print(f"upgrade: 已合并 hooks {' '.join(added)} → {dst}(B125;总控压缩后注入现场 + 压缩留痕)")
+PY
+}
+
+# v4.119 B117:员工线的钩子住 <根>/_beacons/staff-settings.json(dispatch 开线时 --settings 它)。upgrade 顺手把它对齐模板,「升到某版」才等于员工线也到那版。
+#   没这个文件:roles.tsv 有非 controller 行或 _lines/ 非空 ⇒ 从模板建;都没有 ⇒ 不建。
+#   有:模板里的 command 该事件里没有 ⇒ 补;同名平台脚本写着别的平台路径(releases/<ver>/bin、_beacons/bin、绝对家目录…)⇒ 换成模板那串;其余条目不动。
+#   平台脚本的 matcher 和模板不同 ⇒ 只提示不改(可能是本区有意的)。文件坏 / 结构认不出 ⇒ rc=3,不覆盖。
+staff_settings() {  # <根> <pre|apply> —— pre 只查坏文件,不写、正常时不打印
+  local tpl=$SKILL/reference/templates/_beacons/staff-settings.json
+  [[ -f $tpl ]] || return 0
+  CHECK=$CHECK python3 -I - "$1" "$tpl" "$2" <<'PY'
+import copy, json, os, re, sys, tempfile, time
+root, tpl, mode = sys.argv[1:4]
+check, pre = os.environ.get("CHECK") == "1", mode == "pre"
+b = os.path.join(root, "_beacons"); dst = os.path.join(b, "staff-settings.json")
+bak = os.path.join(b, "archive", f"staff-settings.json.bak-{time.strftime('%F')}")   # 不放 _beacons 根:那里的生面孔会被信标体检报
+def say(m):
+    if not pre: print(m)
+def refuse(m):
+    print(f"upgrade: ⚠️ {dst} {m} ⇒ 拒,没覆盖它{',版本也没动' if pre else ''};修好后重跑 upgrade"); sys.exit(3)
+def has_lines():
+    try:
+        for ln in open(os.path.join(b, "roles.tsv"), encoding="utf-8", errors="replace"):
+            r = ln.split("\t")[0].strip()
+            if r and not r.startswith("#") and r != "controller": return True
+    except OSError: pass
+    try: return any(not n.startswith(".") for n in os.listdir(os.path.join(root, "_lines")))
+    except OSError: return False
+def write(text):
+    real = os.path.realpath(dst); tmp = None
+    try:
+        old = os.path.isfile(real)
+        if old and not os.path.lexists(bak):
+            os.makedirs(os.path.dirname(bak), exist_ok=True)
+            with open(real, "rb") as a, open(bak, "xb") as c: c.write(a.read())
+        fd, tmp = tempfile.mkstemp(prefix=".staff-settings.", dir=os.path.dirname(real))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh: fh.write(text)
+        os.chmod(tmp, os.stat(real).st_mode & 0o777 if old else 0o664)
+        os.replace(tmp, real)
+    except OSError as e:
+        if tmp and os.path.exists(tmp): os.unlink(tmp)
+        refuse(f"写不进({e})")
+with open(tpl, encoding="utf-8") as fh: ttext = fh.read()
+want = json.loads(ttext)["hooks"]
+if not os.path.lexists(dst):
+    if pre: sys.exit(0)
+    if not has_lines(): say("upgrade: 员工线配置:本区没有员工线,不建 staff-settings.json"); sys.exit(0)
+    if check: say(f"  [check] 员工线配置:从模板建 {dst}"); sys.exit(0)
+    write(ttext); say(f"upgrade: 员工线配置:已从模板建 {dst}(下次 dispatch 开的线起挂上)"); sys.exit(0)
+try:
+    with open(dst, encoding="utf-8") as fh: cur = json.load(fh)
+    hooks = cur.setdefault("hooks", {})
+    for gs in hooks.values():
+        if not isinstance(gs, list): raise ValueError("事件下不是列表")
+        for g in gs:
+            if not isinstance(g.get("hooks", []), list): raise ValueError("hooks 不是列表")
+            for h in g.get("hooks", []): h.get("command")
+except Exception as e: refuse(f"读不懂({type(e).__name__}: {e})")
+if pre: sys.exit(0)
+PLAT = re.compile(r"^\S*/(?:controller-staff/(?:reference|releases/[^/\s]+)/bin|_beacons/bin)/([A-Za-z0-9_-]+)$")   # 带参数的不算平台条目,当本区自己的
+def name(c):
+    m = PLAT.match(c.strip().strip("\"'")) if isinstance(c, str) else None
+    return m and m.group(1)
+done, note = [], []
+for ev, groups in want.items():
+    for g in groups:
+        for w in g["hooks"]:
+            c, n = w["command"], name(w["command"])
+            mine = [(o, h) for o in hooks.get(ev, []) for h in o.get("hooks", [])]
+            hit = [(o, h) for o, h in mine if h.get("command") == c]
+            for o, h in mine:
+                if h.get("command") == c or not n or name(h.get("command")) != n: continue
+                if any(p.get("matcher") == o.get("matcher") for p, _ in hit):   # 同 matcher 已有新路径那条 ⇒ 旧的是重复
+                    o["hooks"] = [x for x in o["hooks"] if x is not h]
+                    if not o["hooks"]: hooks[ev] = [x for x in hooks[ev] if x is not o]
+                    done.append(f"去重复 {ev}:{n}")
+                else: h["command"] = c; hit.append((o, h)); done.append(f"换路径 {ev}:{n}")
+            if not hit:
+                hooks.setdefault(ev, []).append({**g, "hooks": [copy.deepcopy(w)]}); done.append(f"补 {ev}:{n}")
+            elif all(o.get("matcher") != g.get("matcher") for o, _ in hit):
+                note.append(f"{ev}:{n} 的 matcher 是 {hit[0][0].get('matcher')!r},模板是 {g.get('matcher')!r}")
+for m in note: say(f"upgrade: ⚠️ 员工线配置:{m}(没改;不是有意的就手工对齐)")
+if not done: say(f"upgrade: 员工线配置:平台条目已齐,没改 · {dst}"); sys.exit(0)
+if check: say(f"  [check] 员工线配置:{' · '.join(done)} → {dst}"); sys.exit(0)
+write(json.dumps(cur, ensure_ascii=False, indent=2) + "\n")
+say(f"upgrade: 员工线配置:{' · '.join(done)} → {dst}(原件 {bak};下次 dispatch 开的线起挂上)")
+PY
+}
+
+cmd_upgrade() {
+  [[ $# -ge 1 ]] || { say "用法: upgrade [--check] <工作区> [<ver>|live]"; exit 2; }
+  local root; root=$(ws_path "$1") || { say "upgrade: $1 不在登记处 $REG,也不是含 _beacons/bin 的目录"; exit 3; }
+  local to=${2:-}
+  if [[ -z $to && $(ws_ver "$root/_beacons/bin") == live ]]; then to=live; say "upgrade: $(ws_name "$root") 跟开发头走(live)⇒ 没给版本就保持 live,不钉版;要钉版就写明版本号"; fi   # B314
+  to=${to:-$(cur_ver)}; [[ -n $to ]] || { say "upgrade: 还没有 current,先 release"; exit 3; }
+  staff_settings "$root" pre || exit 3   # v4.119:坏文件先拒,这时链接还没动
+  point_to "$root" "$to" upgrade
+  project_settings "$root"
+  staff_settings "$root" apply || exit 3
+  local bt; bt=$(bin_tracked "$root")
+  [[ $bt == - || $bt -eq 0 ]] || say "upgrade: ⚠️ $root 有 $bt 个 _beacons/bin 文件被 git 跟踪(钉版即脏工作树),实例总控自己执行:git -C $root rm -r --cached _beacons/bin$(grep -qxE '/?_beacons/bin/?' "$root/.gitignore" 2>/dev/null || echo " && echo '/_beacons/bin/' >> $root/.gitignore")"; }
+
+cmd_rollback() {
+  [[ $# -ge 1 ]] || { say "用法: rollback [--check] <工作区> [<ver>|live]"; exit 2; }
+  local root; root=$(ws_path "$1") || { say "rollback: $1 不在登记处,也不是含 _beacons/bin 的目录"; exit 3; }
+  local to=${2:-}
+  if [[ -z $to ]]; then
+    to=$(awk -F'\t' -v r="$root" '$3==r && $2=="upgrade"{p=$4} END{print p}' "$HIST" 2>/dev/null)
+    [[ -n $to && $to != none && $to != mixed* ]] || { say "rollback: history.log 里没有 $root 可退的上一版;要退回即时同变就给 live"; exit 3; }
+  fi
+  point_to "$root" "$to" rollback; }
+
+# ---------- release-status ----------
+cmd_status() {
+  local cur; cur=$(cur_ver)
+  say "正本 $SKILL · 开发头 $(head_ver) · current ${cur:-无}"
+  if [[ -n $cur ]]; then
+    local dd; dd=$(diff -rq -x __pycache__ "$HEAD" "$REL/$cur/bin" 2>/dev/null | wc -l)
+    (( dd )) && say "  开发头比 current 多 $dd 处未发布改动(diff -rq -x __pycache__ $HEAD $REL/$cur/bin)"
+  fi
+  say "版本:$(ls "$REL" 2>/dev/null | grep '^v' | sort -V | paste -sd' ' -)"
+  [[ -f $REG ]] || { say "登记处 $REG 不存在"; exit 3; }
+  printf '%-26s %-14s %-16s %-10s %s\n' 实例 版本 依赖缺 'bin 入仓' 路径
+  local n p bin v w md rc=0
+  while IFS=$'\t' read -r n p _; do [[ -z $n || $n == \#* ]] && continue
+    p=${p/#\~/$HOME}; bin=$p/_beacons/bin; md=-
+    if [[ -d $bin ]]; then v=$(ws_ver "$bin"); [[ $v == none ]] && v='?'
+      md=$(missing_deps "$bin" | paste -sd, -); [[ -n $md ]] && rc=1 || md=-   # v4.30 B91:对照钉版的依赖闭包
+    else v='?'; fi
+    [[ $v == '?' || $v == mixed* ]] && rc=1
+    w=$(name_warn "$n" "$p")
+    printf '%-24s %-14s %-13s %-10s %s%s\n' "$n" "$v" "$md" "$(bin_tracked "$p")" "$p" "${w:+  ($w)}"
+  done < "$REG"
+  return $rc; }
+
+case $CMD in
+  release)        cmd_release "$@" ;;
+  upgrade)        cmd_upgrade "$@" ;;
+  rollback)       cmd_rollback "$@" ;;
+  release-status) cmd_status ;;
+  *) say "release: 未知命令名 $CMD(用 release / upgrade / rollback / release-status)"; exit 2 ;;
+esac

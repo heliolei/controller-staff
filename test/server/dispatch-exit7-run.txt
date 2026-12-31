@@ -1,0 +1,6 @@
+role=monitor class=T dir=/Users/u/ws/_lines/monitor assignment=/Users/u/ws/_beacons/monitor/assignment.md archived=- model=sonnet/medium(非默认) log=/Users/u/ws/_beacons/log-2026-12-13.md
+已就位未开线:工单智力档位「sonnet」要 sonnet/medium,不是默认 claude-opus-5-5/medium(B50:非默认由用户手动开)。
+报用户,请用户在自己的终端跑其一(总控别替用户跑):
+  当前终端:cd /Users/u/ws/_lines/monitor && claude --permission-mode bypassPermissions --name mon-test --remote-control-session-name-prefix monitor --model sonnet --effort medium
+  tmux 新会话:tmux new-session -s mon-test -c /Users/u/ws/_lines/monitor '/Users/u/ws/_beacons/bin/line-hold claude --permission-mode bypassPermissions --name mon-test --remote-control-session-name-prefix monitor --model sonnet --effort medium'
+线起来后:`dispatch monitor`(类 A,不带 --from)投递。用户在已开线里切模型 ⇒ /model 选择器里按 s(只改本会话);别打 /model <名> 回车(会改全局默认)。

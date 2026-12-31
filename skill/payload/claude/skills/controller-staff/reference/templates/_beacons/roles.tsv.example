@@ -1,0 +1,4 @@
+# roles.tsv —— 只有线目录不在工作区根下(worktree 形态)才需要;有此文件则 sessions-here 按表映射,同 role 多行 = 别名
+# role<TAB>dir(dir 可用 ~)
+controller	~/workspace/<repo>
+<line1>	~/workspace/wt/<repo>-<line1>

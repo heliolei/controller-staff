@@ -1,0 +1,2846 @@
+#!/usr/bin/env python3
+# guard-claim — PreToolUse 写闸(Write / Edit / NotebookEdit / Bash):员工线越出写权的写入被拦,给一句理由。
+# 2026-10-02 v4.4(N20,用户裁:经 dispatch `--settings` 注入,先在 fix 以外的线试)。
+#
+# 两道闸,先冻结后写权:
+# ① 冻结禁写(B140-b F-0b,2026-11-07):对**所有角色**生效,`fix: *` 和「不在 claims 块里」也不例外。
+#    禁写 = reference/frozen.txt 的每一条(目录 = 整目录;「文件@段名」= 只拦动到那一段的 Edit,Write 比对段文本,Bash 写整文件即拦)
+#          + reference/frozen.sha256 + releases/**(含 history.log、current、各版 bin;实例 _beacons/bin 指进 releases 的也算)。
+#    Bash 另认(B142 起都按真路径,只拦正本那份,沙箱副本放):`release-smoke … --freeze` · `ws-sweep … --frozen-accept`(frozen-ok: * 也不放)
+#          · 写类命令(ln/mv/rm/cp/…/>)碰 `releases/current` · `rm|chmod -R` 指向装着冻结件的目录
+#          · `release` / `upgrade` / `rollback` 真跑(--check 放行;它们写 releases/)
+#          · python/perl/node 内联代码(-c|-e|解释器 heredoc)带写动作、且提到的路径落在冻结件上(reference/bin 下非冻结件放行)。
+#            v4.104 起 python 按语法树判冻结路径**流到哪**(只读用法放行,写入点 / 认不出的调用拦,子进程命令交 Bash 判法;判不了落回上一句)。
+#    放行口:本线工单 `_beacons/<角色>/assignment.md` 里有一行 `frozen-ok: <条目…>`(只有用户点名的单才写):
+#          条目 = frozen.txt 的条目原文(@段名可省)/ `reference/frozen.sha256` / `releases` / `--freeze` / `*`(全放)。
+#    防自批:非总控线往任何 assignment.md 写含 `frozen-ok:` 的内容 ⇒ 拦(Bash 里同时出现 frozen-ok: 与 assignment 也拦)。
+# ② 写权(v4.4):正本 = `_beacons/controller.md`「线」节里的 ```claims 块(表格是给人读的说明,块是机器读的同一张表;只改块,表跟着写一句):
+#   ```claims
+#   monitor: notes/ plans/backlog.md
+#   research: references/
+#   fix: *
+#   ```
+#   路径相对工作区根(可写 ~ 或绝对路径);以 / 结尾 = 目录前缀;`*` = 不设写权闸(冻结闸照样生效)。
+# 每条线另外隐含可写:自己的启动目录 `<根>/<角色>/`、`_beacons/<角色>/`、`_beacons/log-*.md`(流水)。
+#   B123 起另加故事线:`_beacons/story/<角色>.md`、`_beacons/story/topic-*.md`、`_beacons/story/archive/<角色>-*.md`。
+# 拦什么:目标在工作区根内、或在 ~/.claude/skills/ 下,且不在上面任何一项 ⇒ deny。工作区外的其它路径(/tmp、scratchpad、作业目录…)放行。
+# Bash 尽力而为:只认 `>` `>>` `tee [-a]` `sed -i` `cp|mv … <目标>` 的目标(冻结闸另加 ln/rm/chmod/touch/install/rsync/truncate);
+#   冻结闸判**解析出的真路径**(B142):沙箱副本、reference/bin 下非冻结件放行;cat/tee 的数据 heredoc 正文不当命令看;
+#   同一条命令里 `VAR=字面值` 赋过的变量会代入。B176 + B177(11-16)起按段解析:相对路径按「这一段之前 cd 到了哪」解析成真路径再判
+#   (cd + 内联解释器 / sed -i / > / perl -pi 都认);只读动词(grep / cat / diff …)只看它的 > 目标;引号里的字不当命令。
+#   解析不出的(未知变量、cd 目标带变量之后的相对路径)按路径尾巴对冻结清单从严;
+#   仍覆盖不到的(脚本文件里写、变量拼接)由 ws-sweep 每小时独立核对兜底(notes/health/frozen.json)。
+# 没有 claims 块 / 角色不在块里 ⇒ 写权闸放行(冻结闸照查);任何异常 ⇒ 放行(异常写错误日志),绝不卡会话。
+import ast, fnmatch, glob as globmod, html, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, time, traceback
+
+ERRLOG = os.environ.get("CS_HOOK_ERRLOG") or os.path.expanduser("~/.local/state/controller-staff/hook-errors.log")
+SKILLS = os.path.realpath(os.path.expanduser("~/.claude/skills"))
+_here = os.path.dirname(os.path.realpath(__file__))
+SKILL = _here.split("/releases/")[0] if "/releases/" in _here else re.sub(r"/reference/bin$", "", _here)
+if os.environ.get("CS_HOOK_TEST") and os.environ.get("CS_GUARD_SKILL"):   # 只供测试(未装前在草稿区试);真 hook 不设 CS_HOOK_TEST
+    SKILL = os.environ["CS_GUARD_SKILL"]
+
+
+def errlog(msg):
+    try:
+        os.makedirs(os.path.dirname(ERRLOG), exist_ok=True)
+        with open(ERRLOG, "a") as f:
+            # 测试造的错(CS_HOOK_FAULT / CS_HOOK_TEST / /tmp 沙盒)加 [test],monitor 体检据此与真错分开(B13)
+            tag = "[test] " if os.environ.get("CS_HOOK_FAULT") or os.environ.get("CS_HOOK_TEST") or "/tmp/" in msg else ""
+            f.write(f"{time.strftime('%F %T')} {tag}guard-claim {msg}\n")
+    except Exception:
+        pass
+
+
+ROLE_DIRS = {}   # (根, 角色) → roles.tsv 里登记的工位真实路径(B214 第二步;只有经表认出的角色才有)
+
+
+def locate(cwd):
+    probe = os.path.realpath(cwd)
+    d = probe
+    while not os.path.isdir(os.path.join(probe, "_beacons")):
+        if probe == "/":
+            return None
+        probe = os.path.dirname(probe)
+    if d == probe:
+        return probe, "controller"
+    # B214 第二步(2026-11-20,frozen-ok,用户裁 A):工位可以不在根下第一级(<根>/lines/<角色>/)⇒ 先查 _beacons/roles.tsv,
+    # 取最长前缀(与 reanchor / compact-mark 同款);没有表、表读不了、表里查不到 ⇒ 照旧取根下第一段。ROLE_DIRS 记下表里登记的工位,allowed() 的隐含可写目录用它。
+    try:
+        best = None
+        tsv = os.path.join(probe, "_beacons", "roles.tsv")
+        if os.path.isfile(tsv):
+            for line in open(tsv, encoding="utf-8", errors="replace"):
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2 or line.startswith("#") or not parts[0] or not parts[1]:
+                    continue
+                p = os.path.realpath(os.path.expanduser(parts[1]))
+                if p == probe:   # 表里写了「controller = 根」的区:根那一行不参与前缀匹配(否则根下未登记目录全成了总控,而总控不受写权闸)
+                    continue
+                if (d == p or d.startswith(p + "/")) and (best is None or len(p) > len(best[1])):
+                    best = (parts[0], p)
+        if best:
+            ROLE_DIRS[(probe, best[0])] = best[1]
+            return probe, best[0]
+    except OSError:
+        pass
+    return probe, os.path.relpath(d, probe).split("/")[0]
+
+
+def claims(root):
+    f = os.path.join(root, "_beacons", "controller.md")
+    if not os.path.isfile(f):
+        return None
+    m = re.search(r"^```claims\s*\n(.*?)^```", open(f, encoding="utf-8").read(), re.S | re.M)
+    if not m:
+        return None
+    out = {}
+    for line in m.group(1).splitlines():
+        line = line.split("#", 1)[0].strip()
+        if ":" in line:
+            r, ps = line.split(":", 1)
+            out[r.strip()] = ps.split()
+    return out
+
+
+def clean(t):
+    """B280:NUL 与孤立代理字符会让 os.path / glob 抛异常;文件名里不可能有,去掉再判。"""
+    return t.replace("\0", "").encode("utf-8", "replace").decode("utf-8") if isinstance(t, str) else t
+
+
+def norm(p, base):
+    p = os.path.expanduser(clean(p))
+    return os.path.realpath(p if os.path.isabs(p) else os.path.join(base, p))
+
+
+def allowed(target, root, role, pats):
+    if "*" in pats:
+        return True
+    b = os.path.join(root, "_beacons")
+    implicit = [ROLE_DIRS.get((root, role), os.path.join(root, role)) + "/", os.path.join(b, role) + "/"]   # B214 第二步:经表认出的线,隐含可写 = 它登记的工位,不是 <根>/<角色>/
+    for p in implicit + [norm(x, root) + ("/" if x.endswith("/") else "") for x in pats]:
+        if p.endswith("/") and (target + "/").startswith(p):
+            return True
+        if target == p:
+            return True
+        # B223(v4.104):写权条目带通配(notes/attachments/b229-*)⇒ 按同层级 glob 比;原来只做字面比较,通配条目永远不中
+        if re.search(r"[*?\[]", p) and not p.endswith("/") and target.count("/") == p.count("/") and fnmatch.fnmatchcase(target, p):
+            return True
+    if os.path.dirname(target) == b and re.match(r"log-\d{4}-\d{2}-\d{2}\.md$", os.path.basename(target)):
+        return True
+    # B123:/save D 节写故事线 —— story/<role>.md、story/topic-*.md(D.3 指针)、story/archive/<role>-*.md(D.4 归档)
+    story = os.path.join(b, "story")
+    name = os.path.basename(target)
+    if os.path.dirname(target) == story and (name == role + ".md" or (name.startswith("topic-") and name.endswith(".md"))):
+        return True
+    if os.path.dirname(target) == os.path.join(story, "archive") and name.startswith(role + "-") and name.endswith(".md"):
+        return True
+    guarded = target == root or target.startswith(root + "/") or target.startswith(SKILLS + "/")
+    return not guarded
+
+
+def bash_targets(cmd, extra=False, keep_vars=False):
+    t = [m.group(2) for m in re.finditer(r"(^|[^0-9&<>])>>?\s*([^\s;&|<>()]+)", cmd)]
+    for seg in re.split(r"[;&|\n]+", cmd):
+        try:
+            w = shlex.split(seg)
+        except ValueError:
+            continue
+        while w and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):   # VAR=x cmd …
+            w = w[1:]
+        if w and w[0] in ("sudo", "env", "command", "nohup", "timeout") and extra:
+            w = w[1:] if w[0] != "timeout" else w[2:]
+        if not w:
+            continue
+        args = [x for x in w[1:] if not x.startswith("-")]
+        if w[0] == "tee":
+            t += args
+        elif w[0] == "sed" and any(x.startswith("-i") for x in w[1:]):
+            t += args[1:]
+        elif w[0] in ("cp", "mv") and len(args) >= 2:
+            t.append(args[-1])
+        elif extra and w[0] in ("ln", "install", "rsync") and args:
+            t.append(args[-1])
+        elif extra and w[0] in ("rm", "unlink", "touch", "truncate", "shred", "chmod", "chown", "chattr"):
+            t += args
+        elif extra and w[0] == "dd":
+            t += [x[3:] for x in w[1:] if x.startswith("of=")]
+    return [x for x in t if x not in ("/dev/null", "/dev/stderr", "/dev/stdout") and (keep_vars or not x.startswith("$"))]
+
+
+# ---------- ① 冻结 ----------
+def frozen_set():
+    """→ [(条目, 真路径, 是目录, 段名)];frozen.txt 自己、frozen.sha256、releases/ 总在里面(清单缺也照拦)。"""
+    fz = os.path.join(SKILL, "reference", "frozen.txt")
+    out = [("reference/frozen.txt", os.path.realpath(fz), False, ""),
+           ("reference/frozen.sha256", os.path.realpath(os.path.join(SKILL, "reference", "frozen.sha256")), False, ""),
+           ("releases", os.path.realpath(os.path.join(SKILL, "releases")), True, "")]
+    try:
+        for line in open(fz, encoding="utf-8"):
+            e = re.sub(r"\s+#.*$", "", line).strip()
+            if not e or e.startswith("#"):
+                continue
+            p, seg = e.rsplit("@", 1) if "@" in e else (e, "")
+            fp = os.path.expanduser(p) if p.startswith(("~/", "/")) else os.path.join(SKILL, p)
+            out.append((e, os.path.realpath(fp), os.path.isdir(fp), seg))
+    except OSError:
+        pass
+    return out
+
+
+def seg_range(text, seg):
+    """段在 text 里的字符区间 [a, b);找不到 ⇒ 整个文件(宁严勿松)。"""
+    name = re.escape(seg.lstrip("^"))
+    en = re.search(r"^# <<< frozen:" + name + r"\b.*$", text, re.M)
+    if seg.startswith("^"):
+        return (0, en.end()) if en else (0, len(text))
+    st = re.search(r"^# >>> frozen:" + name + r"\b", text, re.M)
+    if not st:
+        return 0, len(text)
+    en = re.compile(r"^# <<< frozen:" + name + r"\b.*$", re.M).search(text, st.end())
+    return st.start(), (en.end() if en else len(text))
+
+
+FROZEN_OK = re.compile(r"^\s*[-*]?\s*`?frozen-ok:\s*(.*)$")          # 防自批闸查新增行用(宽:\r 也当行首空白)
+FROZEN_OK_READ = re.compile(r"^[ \t]*[-*]?[ \t]*`?frozen-ok:[ \t]*(.*)$")   # 读放行口用(窄:只按 \n 切行,\r 不算行首)
+
+
+def strip_parens(s):
+    """去掉括注(半角 / 全角,可嵌套;B278 复测 G4:内层先闭合时外层括注里的字漏成条目);没闭合的左括号吃到行尾。"""
+    out, d = [], 0
+    for ch in s:
+        if ch in "(（":
+            d += 1
+            out.append(" ")
+        elif ch in ")）":
+            d = max(d - 1, 0)
+            out.append(" ")
+        elif d == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def frozen_ok_lines(text):
+    return [ln.strip() for ln in re.split(r"[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]", text) if FROZEN_OK.match(ln)]
+
+
+def frozen_ok(root, role):
+    a = os.path.join(root, "_beacons", role, "assignment.md")
+    toks = set()
+    try:
+        for line in open(a, encoding="utf-8", newline="").read().split("\n"):
+            m = FROZEN_OK_READ.match(line)
+            if m:
+                # B246 ①(v4.104):条目后紧贴的括注(半角 / 全角,`boot-cost(只改…)`)整段去掉再切词;括注里的字不当条目
+                rest = strip_parens(m.group(1))
+                toks |= {x.strip("`,;·,;、。") for x in rest.split()} - {""}
+    except OSError:
+        pass
+    return toks
+
+
+def ok_for(entry, toks):
+    if entry == "__never__":          # B142:`frozen-ok: *` 也不放 ws-sweep --frozen-accept
+        return False
+    return "*" in toks or entry in toks or entry.split("@")[0] in toks
+
+
+def frozen_hit(tool, inp, tg, fset):
+    """目标 tg(真路径)碰冻结 ⇒ 返回条目;Edit 只动段外 ⇒ None。"""
+    for e, fp, isdir, seg in fset:
+        if not (tg == fp or (isdir and tg.startswith(fp + "/"))):
+            continue
+        if seg and tool in ("Edit", "MultiEdit", "Write") and os.path.isfile(fp):
+            try:
+                text = open(fp, encoding="utf-8").read()
+            except (OSError, UnicodeDecodeError):
+                return e
+            a, b = seg_range(text, seg)
+            if tool == "Write":
+                new = inp.get("content", "")
+                na, nb = seg_range(new, seg)
+                if new[na:nb] != text[a:b]:
+                    return e
+                continue
+            edits = inp.get("edits") if tool == "MultiEdit" else [inp]
+            for ed in edits or []:
+                old = ed.get("old_string", "")
+                if not old:
+                    return e
+                i = text.find(old)
+                while i != -1:
+                    if i < b and i + len(old) > a:
+                        return e
+                    if not ed.get("replace_all"):
+                        break
+                    i = text.find(old, i + 1)
+            continue
+        return e
+    return None
+
+
+SENS = re.compile(r"frozen\.(sha256|txt)|releases(/|\b)|reference/(bin|smoke|templates)|tools/ws-sweep|skills/(boot|save)/")
+WRITEISH = re.compile(r"""open\([^)]*['"][wax+]|write|unlink|remove|rename|replace|rmtree|copy|move|symlink|chmod|truncate""")
+INTERP = re.compile(r"^(ba|z|da)?sh$|^python[0-9.]*$|^perl$|^node$|^ruby$|^ssh$|^env$|^sudo$")
+PATHTOK = re.compile(r"""[^\s'"`;&|<>(),=\[\]]+""")
+
+
+# B142(11-07):冻结闸 Bash 分支「判路径不判字面」—— 只拦解析出的真路径落在正本冻结件 / releases 上的;
+#   沙箱副本、非冻结件放行;解析不出的(未知变量、子 shell、cd 后的相对路径)维持原来的从严,并靠 ws-sweep 每小时兜底。
+def strip_data_heredocs(cmd):
+    """去掉「数据」heredoc 的正文(cat/tee/… <<EOF … EOF);喂给解释器的(bash/sh/python/perl/node/ruby/ssh <<)留着当代码。"""
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        ln = lines[i]
+        out.append(ln)
+        hd = re.findall(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", ln)
+        i += 1
+        if not hd:
+            continue
+        code = False
+        for part in re.split(r"[|;&()]", ln):          # 任一段以解释器开头(含 `cat <<E | python3`)⇒ 正文是代码
+            words = [w for w in part.split() if not re.match(r"^[A-Za-z_]\w*=", w)]
+            if words and INTERP.match(os.path.basename(words[0])):
+                code = True
+        for _, tag in hd:                       # 一行可有多个 heredoc,依次吃掉
+            while i < len(lines) and lines[i].strip() != tag:
+                if code:
+                    out.append(lines[i])
+                i += 1
+            if i < len(lines):
+                out.append(lines[i] if code else "")
+                i += 1
+    return "\n".join(out)
+
+
+def subst_vars(cmd):
+    """本条命令里 `VAR=字面值` 赋过的变量,把 $VAR / ${VAR} 换成值(值里再带 $ 或 ` 的不换)。~ 交给 norm。"""
+    env = {}
+    for m in re.finditer(r"(?:^|[;&|\s])(?:export\s+)?([A-Za-z_]\w*)=(\"[^\"$`]*\"|'[^']*'|[^\s;&|$`'\"]+)", cmd):
+        env[m.group(1)] = m.group(2).strip("'\"")
+    if not env:
+        return cmd
+    return re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: env.get(m.group(1), m.group(0)), cmd)
+
+
+def changes_dir(cmd):
+    return bool(re.search(r"(^|[;&|\s(])(cd|pushd)\s|\s-C\s|--chdir|chdir\(", cmd))
+
+
+def resolve(tok, cwd, cmd):
+    """→ 真路径;解析不出(带 $ / ` / 命令里有 cd 的相对路径)⇒ None。"""
+    if re.search(r"[$`{}]", tok):
+        return None
+    t = os.path.expanduser(tok)
+    if not os.path.isabs(t) and changes_dir(cmd):
+        return None
+    return norm(t, cwd)
+
+
+def tail_comps(tok):
+    """解析不出的路径取「最后一个变量之后」的部分,拆成路径分量(去 . 和空)。"""
+    t = re.split(r"\$\{?\w+\}?|\{[^}]*\}|`[^`]*`|\$\([^)]*\)", tok)[-1]
+    return [c for c in t.split("/") if c not in ("", ".")]
+
+
+def tail_hit(tok, fset):
+    """尾巴能对上任何冻结件(或冻结目录之下 / 某冻结件的上级目录)⇒ 返回条目;对不上(如 reference/bin/<非冻结件>)⇒ None。"""
+    tc = tail_comps(tok)
+    if not tc:
+        return "(变量路径)"
+    for e, fp, isdir, seg in fset:
+        fc = [c for c in fp.split("/") if c]
+        n = len(tc)
+        for k in range(len(fc) - n + 1):          # tc 整段落在 fp 里 = 指冻结件本身或它的上级目录
+            if fc[k:k + n] == tc:
+                return e
+        if isdir:                                  # tc 的前段 = 冻结目录的末段 ⇒ 指进冻结目录
+            for j in range(1, min(n, len(fc)) + 1):
+                if tc[:j] == fc[-j:]:
+                    return e
+    return None
+
+
+def same_inode(tg, fset):
+    """tg 是已存在的多链接文件 ⇒ 与清单里同 inode 的条目(先硬链再写,复测 S17 S18)。"""
+    try:
+        st = os.stat(tg)
+    except (OSError, ValueError):
+        return None
+    if st.st_nlink < 2 or not os.path.isfile(tg):
+        return None
+    for e, fp, isdir, seg in fset:
+        try:
+            s2 = os.stat(fp)
+        except OSError:
+            continue
+        if not isdir and (s2.st_dev, s2.st_ino) == (st.st_dev, st.st_ino):
+            return e
+    return None
+
+
+def path_hit(tg, fset, contain=False):
+    """真路径 tg 碰冻结 ⇒ 条目。contain=True 时 tg 是「装着冻结件的目录」也算(rm -r / chmod -R / 内联代码提到目录)。"""
+    e = frozen_hit("Bash", {}, tg, fset) or same_inode(tg, fset)
+    if e:
+        return e
+    if contain:
+        for e2, fp, isdir, seg in fset:
+            if fp.startswith(tg.rstrip("/") + "/"):
+                return e2
+    return None
+
+
+def tok_hit(tok, cwd, cmd, fset, contain=False):
+    tg = resolve(tok, cwd, cmd)
+    if tg is None:
+        return tail_hit(tok, fset)
+    e = path_hit(tg, fset, contain)
+    if not e and not os.path.exists(tg):
+        rel = not os.path.isabs(os.path.expanduser(tok))
+        if rel or not os.path.isdir(os.path.dirname(tg)):
+            return tail_hit(tok, fset)        # 相对路径在 cwd 下不存在 / 绝对路径连上级都不存在(字符串拼接的片段):按尾巴从严
+    return e
+
+
+def script_is_canon(tok, cwd, cmd, canon):
+    """命令里的脚本(release-smoke / ws-sweep)是不是正本那份:canon = 正本真路径集合;解析不出 ⇒ 当正本(从严)。"""
+    if "/" not in tok and "$" not in tok:
+        w = shutil.which(tok)
+        return w is None or os.path.realpath(w) in canon or os.path.realpath(w).startswith(os.path.realpath(SKILL) + "/")
+    tg = resolve(tok, cwd, cmd)
+    if tg is None:
+        return True
+    return tg in canon or tg.startswith(os.path.realpath(SKILL) + "/")
+
+
+def bash_frozen_legacy(cmd, cwd, fset, toks):
+    """B142 的整条命令正则判法;B176/B177 起只在按段解析不干净(引号不配对等)时兜底用。→ (理由, 需要的放行条目) 或 None。"""
+    rs = os.path.realpath(os.path.join(SKILL, "releases"))
+    cmd = subst_vars(strip_data_heredocs(cmd))
+    ws_canon = {fp for e, fp, isdir, seg in fset if os.path.basename(fp) == "ws-sweep"}
+    for m in re.finditer(r"""([^\s;&|()'"`]*ws-sweep)\b[^;&|\n]*--frozen-accept""", cmd):
+        if script_is_canon(m.group(1), cwd, cmd, ws_canon):
+            return "ws-sweep --frozen-accept(重建冻结基线;只许用户跑)", "__never__"
+    for m in re.finditer(r"""([^\s;&|()'"`]*release-smoke)\b[^;&|\n]*--freeze""", cmd):
+        if script_is_canon(m.group(1), cwd, cmd, set()):
+            return "release-smoke --freeze(重算冻结 sha)", "--freeze"
+    cur = []                                   # 只看「同一段里写类命令的参数 / > 的目标」里的 releases/current
+    for seg in re.split(r"[;&|\n]+", cmd):
+        ws = re.findall(r"[^\s]+", seg)
+        ws = [x for x in ws if not re.match(r"^[A-Za-z_]\w*=", x)]
+        if ws and ws[0] in ("sudo", "env", "command", "nohup"):
+            ws = ws[1:]
+        wr = bool(ws) and os.path.basename(ws[0]) in ("ln", "mv", "rm", "cp", "unlink", "install", "rsync", "tee", "touch")
+        for m in re.finditer(r"""(>>?\s*)?([^\s;&|()'"`<>]*releases/current\b[^\s;&|()'"`<>]*)""", seg):
+            if wr or m.group(1):
+                cur.append(m.group(2))
+    for tok in cur:
+        tg = resolve(tok, cwd, cmd)
+        if tg is None:
+            if tail_hit(tok, fset):
+                return "改 releases/current(路径含变量,从严)", "releases"
+            continue
+        t = os.path.expanduser(tok.rstrip("/"))
+        t = t if os.path.isabs(t) else os.path.join(cwd, t)
+        lp = os.path.join(os.path.realpath(os.path.dirname(t)), os.path.basename(t))   # 不跟最后一层 symlink
+        if lp == rs or lp.startswith(rs + "/") or tg.startswith(rs + "/"):
+            return "改 releases/current", "releases"
+    for seg in re.split(r"[;&|\n]+", cmd):
+        try:
+            w = shlex.split(seg)
+        except ValueError:
+            continue
+        while w and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+            w = w[1:]
+        if w and os.path.basename(w[0]) in ("release", "upgrade", "rollback") and "--check" not in w[1:] \
+                and not any(x in ("-h", "--help") for x in w[1:]):
+            exe = shutil.which(w[0]) if "/" not in w[0] else norm(w[0], cwd)
+            if exe and os.path.realpath(exe).startswith(os.path.realpath(SKILL) + "/"):   # 只认本 skill 的(沙箱副本不算)
+                return f"{os.path.basename(w[0])} 真跑(写 releases/;--check 放行)", "releases"
+        if w and w[0] in ("chmod", "chown", "chattr", "rm") and any(x.startswith("-") and set(x[1:]) & set("rR") for x in w[1:]):
+            for a in (x for x in w[1:] if not x.startswith("-")):
+                e = tok_hit(a, cwd, cmd, fset, contain=True)
+                if e:
+                    return f"{w[0]} -R 碰冻结件 {e}", e
+    # 内联代码(-c / -e / 解释器 heredoc):带写动作时,逐个看提到的路径 —— 只有落在冻结件上(或说不清)才拦
+    if (re.search(r"\b(python[0-9.]*|perl|node|ruby)\b[^;&|\n]*(\s-[ce]\b|<<)", cmd)
+            or re.search(r"\|\s*(sudo\s+)?(python[0-9.]*|perl|node|ruby)\b", cmd)) and WRITEISH.search(cmd):
+        for m in PATHTOK.finditer(cmd):
+            tok = m.group(0)
+            if not tok or not SENS.search(tok):
+                continue
+            e = tok_hit(tok, cwd, cmd, fset, contain=True)
+            if e:
+                return f"内联代码写冻结件 {e}", e
+    for raw in bash_targets(cmd, extra=True, keep_vars=True):
+        if re.search(r"[$`{}]", raw):
+            e = tail_hit(raw, fset) if SENS.search(raw) else None
+            if e:
+                return f"写冻结件 {e}(路径含变量,从严)", e
+            continue
+        tg = norm(raw, cwd)
+        e = frozen_hit("Bash", {}, tg, fset)
+        if e:
+            return f"写冻结件 {e}", e
+        if tg == rs or tg.startswith(rs + "/"):
+            return "写 releases/", "releases"
+    return None
+
+
+# ---------- B176 + B177(11-16):按段解析 ----------
+# 命令先切成段(认引号:引号里的 | ; > 与写类字眼不当命令看;数据 heredoc 正文丢掉,解释器 heredoc 正文挂在那一段上),
+# 每段带「到这一段为止 cd / pushd 到了哪」(子 shell 括号出栈;cd 目标解析不出 ⇒ None)。
+#   B177:写类命令与内联代码里的相对路径按这一段的 cd 目标解析成真路径再判;cd 目标解析不出 ⇒ 相对路径按尾巴从严。
+#   B176:只读动词(grep / cat / diff …)只看它的 > 重定向;不再拿整条命令的文本去对「python … write」这类字眼。
+#   ssh 的参数与 heredoc 是远端命令,不判;rsync / scp 的 host:path 目标不判。
+READONLY = set("grep egrep fgrep rg cat head tail less more diff cmp ls wc sha256sum md5sum stat file echo printf uniq cut nl tr "
+               "column readlink realpath basename dirname tree du test [ [[ which type true false date pwd".split())   # sort 有 -o,不算只读(B278)
+PREFIX = ("sudo", "env", "command", "builtin", "nohup", "nice", "time", "exec", "xargs", "timeout", "ionice", "setsid", "stdbuf")
+# B278:前缀命令带值的选项(xargs -I {} / -n 1 …),值不当命令词
+PREFIX_VAL = {"xargs": {"-I", "-n", "-P", "-d", "-a", "-E", "-L", "-s", "--arg-file", "--delimiter", "--max-args", "--max-procs",
+                        "--max-lines", "--max-chars", "--eof"},
+              "timeout": {"-s", "-k", "--signal", "--kill-after"}, "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-U", "-r", "-t"},
+              "env": {"-u", "-C", "-S", "--unset", "--chdir"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "stdbuf": {"-i", "-o", "-e"}}
+# B278(复测 D10 D11):uv run / conda run … 跑的是后面那条命令
+RUNNER = {"uv": {"--with", "--with-requirements", "--with-editable", "--python", "-p", "--project", "--directory", "--env-file",
+                 "--extra", "--group", "--index", "--index-url", "--extra-index-url", "-w", "--package", "--from"},
+          "conda": {"-n", "--name", "-p", "--prefix", "--cwd"}, "mamba": {"-n", "--name", "-p", "--prefix"},
+          "micromamba": {"-n", "--name", "-p", "--prefix"}, "poetry": set(), "pipenv": set(), "pdm": set(), "hatch": set(),
+          "pixi": {"-e", "--environment", "--manifest-path"}, "rye": set()}
+KEYWORD = ("then", "do", "else", "elif", "if", "while", "until", "!", "{", "}")
+SHELLS = re.compile(r"^(ba|z|da)?sh$")
+CODEV = re.compile(r"^(python[0-9.]*|perl|node|ruby|php[0-9.]*|lua[0-9.]*|luajit|Rscript|julia|bun|deno)$")
+VARISH = re.compile(r"[$`{}]")
+SHVAR = re.compile(r"\$[A-Za-z_{(0-9@*#?!-]|`")      # 真变量 / 命令替换(sed 正则里的 `$/` 不算)
+PH = "@@STDIN@@"                                  # xargs / find -exec 里「管道来的 / 找到的路径」的占位
+SUBS, DYNVARS, SCRIPTS, CMD_ENV, MODE = [], {}, {}, {}, {"assign": False, "depth": 0}
+
+
+class Seg:
+    def __init__(self, text, cwd, redirs):
+        self.text, self.cwd, self.redirs, self.body, self.ok = text, cwd, redirs, None, True
+        self.env, self.xargs, self.prev = {}, None, None
+        try:
+            w = shlex.split(text)
+        except ValueError:
+            w, self.ok = [], False
+        while w:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+                k, v = w[0].split("=", 1)
+                self.env[k] = v                          # B278(复测 E28 A5):T=$(…) / F=… python3 记下来源
+                DYNVARS[k] = v if DYNVARS.get(k) in (None, v) else DYNVARS[k] + " " + v   # 同名再赋值 ⇒ 来源并记(复测 V7 子 shell);for 变量仍只记最后一次
+                w = w[1:]
+            elif w[0] in KEYWORD:
+                w = w[1:]
+            elif os.path.basename(w[0]) in PREFIX:
+                p = os.path.basename(w[0])
+                w = w[1:]
+                rep = None
+                while w and (w[0].startswith("-") or re.match(r"^[A-Za-z_]\w*=", w[0])
+                             or (p in ("timeout", "nice", "ionice") and re.match(r"^\d+(\.\d+)?[smhd]?$", w[0]))):
+                    x = w[0]
+                    if p == "xargs" and (x.startswith("-I") or x in ("-i",) or x.startswith("--replace")):
+                        rep = x[2:] if x.startswith("-I") and len(x) > 2 else (x.split("=", 1)[1] if "=" in x else "{}")
+                        if x == "-I" and len(w) > 1:
+                            rep = w[1]
+                    if x in PREFIX_VAL.get(p, ()) and len(w) > 1:
+                        w = w[2:]
+                    else:
+                        w = w[1:]
+                if p == "xargs":
+                    self.xargs = rep or ""
+            elif os.path.basename(w[0]) in RUNNER and len(w) > 1 and w[1] == "run":
+                vals, w = RUNNER[os.path.basename(w[0])], w[2:]
+                while w and w[0].startswith("-"):
+                    w = w[2:] if w[0] in vals and len(w) > 1 else w[1:]
+                if w and w[0] == "--":
+                    w = w[1:]
+            else:
+                break
+        if len(w) >= 3 and w[0] == "for" and w[2] == "in":   # for f in …:f 的来源(复测 E29)
+            DYNVARS[w[1]] = " ".join(w[3:])
+        self.words = w
+        self.verb = os.path.basename(w[0]) if w else ""
+        self.flags = [x for x in w[1:] if x.startswith("-")]
+        self.args = [x for x in w[1:] if not x.startswith("-")]
+
+
+def _word(cmd, i):
+    """从 i 起读一个 shell 词(认引号)→ (去引号的词, 下一个位置)。"""
+    n, out, q = len(cmd), [], None
+    while i < n:
+        c = cmd[i]
+        if q:
+            if c == q:
+                q = None
+            else:
+                out.append(c)
+        elif c in "'\"":
+            q = c
+        elif c == "\\" and i + 1 < n:
+            out.append(cmd[i + 1])
+            i += 1
+        elif c in " \t\n;&|<>()":
+            break
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out), i
+
+
+def _close(cmd, i):
+    """cmd[i] == '(' → 配对的 ')' 的位置(认引号);找不到 ⇒ len(cmd)。"""
+    d, q, n = 0, None, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if q:
+            if c == "\\" and q == '"':
+                i += 1
+            elif c == q:
+                q = None
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            i += 1
+        elif c == "(":
+            d += 1
+        elif c == ")":
+            d -= 1
+            if d == 0:
+                return i
+        i += 1
+    return n
+
+
+def cd_to(seg, cur):
+    if seg.verb == "popd":
+        return None
+    a = seg.args
+    if not a:
+        return os.path.realpath(os.path.expanduser("~")) if seg.verb == "cd" and "-" not in seg.words[1:] else None
+    t = a[0]
+    if re.search(r"[$`{}*?]", t):
+        return None
+    t = os.path.expanduser(t)
+    if os.path.isabs(t):
+        return os.path.realpath(t)
+    return os.path.realpath(os.path.join(cur, t)) if cur else None
+
+
+def shell_segs(cmd, cwd, depth=0):
+    """→ ([Seg…], 解析干净否)。$( )、反引号、<( )、sh -c、eval、shell heredoc 的内容递归切段(里面的 cd 不外泄)。"""
+    segs, st = [], {"clean": depth <= 4, "cur": cwd}
+    if depth > 4:
+        return segs, False
+    stack, buf, redirs, hd, line = [], [], [], [], []
+    i, n, q = 0, len(cmd), None
+
+    def sub(code, at):
+        s2, c2 = shell_segs(code, at, depth + 1)
+        segs.extend(s2)
+        st["clean"] = st["clean"] and c2
+
+    def flush():
+        text = "".join(buf).strip()
+        r = list(redirs)
+        del buf[:], redirs[:]
+        if not text and not r:
+            return
+        s = Seg(text, st["cur"], r)
+        if st.get("hs") is not None:
+            s.body = st["hs"]                   # here-string 当 stdin 正文
+            st["hs"] = None
+        if st.get("pipe") and line:
+            s.prev = line[-1]                          # B278:管道上游(xargs 的参数 / 喂给解释器的代码从哪来)
+        st["pipe"] = False
+        segs.append(s)
+        line.append(s)
+        st["clean"] = st["clean"] and s.ok
+        if s.verb in ("cd", "pushd", "popd"):
+            if s.args[:1] == ["$_"] and st.get("last"):   # mkdir -p X && cd $_
+                s.args = [st["last"]]
+            st["cur"] = cd_to(s, st["cur"])
+        elif SHELLS.match(s.verb):
+            for k, x in enumerate(s.words[1:], 1):
+                if re.match(r"^-[a-zA-Z]*c$", x) and k + 1 < len(s.words):
+                    sub(s.words[k + 1], st["cur"])
+                    break
+        elif s.verb == "eval":
+            sub(" ".join(s.words[1:]), st["cur"])
+        if s.words:
+            st["last"] = s.words[-1]
+
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            buf.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "$" and cmd[i + 1:i + 3] == "((":                 # 算术展开,原样带过
+            j = cmd.find("))", i)
+            j = n if j < 0 else j + 2
+            buf.append(cmd[i:j])
+            i = j
+            continue
+        if c == "$" and cmd[i + 1:i + 2] == "(":
+            j = _close(cmd, i + 1)
+            sub(cmd[i + 2:j], st["cur"])
+            SUBS.append(cmd[i + 2:j])
+            buf.append(f"$(_{len(SUBS) - 1})")        # B278:占位带编号,变量 / 目标能回查替换里的原文(复测 E28 D7)
+            i = j + 1
+            continue
+        if c == "`":
+            j = cmd.find("`", i + 1)
+            j = n if j < 0 else j
+            sub(cmd[i + 1:j], st["cur"])
+            SUBS.append(cmd[i + 1:j])
+            buf.append(f"$(_{len(SUBS) - 1})")
+            i = j + 1
+            continue
+        if q == '"':
+            buf.append(c)
+            if c == "\\" and i + 1 < n:
+                buf.append(cmd[i + 1])
+                i += 1
+            elif c == '"':
+                q = None
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                buf.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            q = c
+            buf.append(c)
+            i += 1
+            continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):   # 注释到行尾
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == "<":
+            if cmd[i + 1:i + 2] == "(":                            # <( ) 进程替换
+                j = _close(cmd, i + 1)
+                sub(cmd[i + 2:j], st["cur"])
+                buf.append(" $(_) ")
+                i = j + 1
+                continue
+            if cmd[i:i + 3] == "<<<":
+                j = i + 3
+                while j < n and cmd[j] in " \t":
+                    j += 1
+                wd, i = _word(cmd, j)
+                st["hs"] = wd + "\n"
+                buf.append(" ")
+                continue
+            m = re.match(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", cmd[i:])
+            if m:
+                hd.append(m.group(2))
+                i += m.end()
+                continue
+            j = i + 1                                              # < 输入文件:读掉,不当参数
+            while j < n and cmd[j] in " \t&":
+                j += 1
+            _, i = _word(cmd, j)
+            while buf and buf[-1].isdigit():
+                buf.pop()
+            continue
+        if c == ">" or (c == "&" and cmd[i + 1:i + 2] == ">"):
+            j = i + (2 if c == "&" else 1)
+            while buf and buf[-1].isdigit() and (len(buf) < 2 or buf[-2] in " \t"):
+                buf.pop()                                           # 2> 的 fd 号
+            app = cmd[j:j + 1] == ">"
+            if app:
+                j += 1
+            m = re.match(r"&(\d+|-)", cmd[j:])
+            if m:                                                   # >&2 这类 fd 复制,不是文件
+                i = j + m.end()
+                continue
+            while j < n and cmd[j] in " \t&|":
+                j += 1
+            wd, i = _word(cmd, j)
+            if wd:
+                redirs.append(wd)
+                if app:
+                    APPENDS.add(wd)
+            buf.append(" ")
+            continue
+        if c == "(" and not "".join(buf).strip():                  # 子 shell
+            stack.append(st["cur"])
+            i += 1
+            continue
+        if c == ")":
+            flush()
+            if stack:
+                st["cur"] = stack.pop()
+            i += 1
+            continue
+        if c in ";|&":
+            flush()
+            i0 = i
+            while i < n and cmd[i] in ";|&" and cmd[i:i + 2] != "&>":
+                i += 1
+            st["pipe"] = cmd[i0:i] in ("|", "|&")
+            continue
+        if c == "\n":
+            flush()
+            i += 1
+            if hd:
+                body = []
+                for tag in hd:
+                    while i < n:
+                        j = cmd.find("\n", i)
+                        ln = cmd[i:(n if j < 0 else j)]
+                        i = n if j < 0 else j + 1
+                        if ln.strip() == tag:
+                            break
+                        body.append(ln)
+                text = "\n".join(body)
+                for s in line:
+                    s.body = text
+                for s in list(line):
+                    if SHELLS.match(s.verb) and not any(re.match(r"^-[a-zA-Z]*c$", x) for x in s.flags):
+                        sub(text, s.cwd)
+                del hd[:]
+            del line[:]
+            continue
+        buf.append(c)
+        i += 1
+    flush()
+    return segs, st["clean"] and q is None
+
+
+def resolve2(tok, cwd):
+    """→ 真路径;带变量,或相对路径而 cd 目标解析不出(cwd=None)⇒ None。"""
+    if VARISH.search(tok):
+        return None
+    t = os.path.expanduser(tok)
+    if not os.path.isabs(t) and not cwd:
+        return None
+    return norm(t, cwd or "/")
+
+
+def judge(tok, cwd, fset, contain=False, strict_missing=False):
+    """一个路径词碰不碰冻结 → 条目 / None。解析不出 ⇒ 按尾巴从严。"""
+    tok = clean(tok)                             # B280
+    tg = resolve2(tok, cwd)
+    if tg is None:
+        return tail_hit(tok, fset)
+    rs = os.path.realpath(os.path.join(SKILL, "releases"))
+    e = path_hit(tg, fset, contain)
+    if not e and not MODE["assign"]:
+        t = os.path.expanduser(tok.rstrip("/")) or "/"
+        t = t if os.path.isabs(t) else os.path.join(cwd, t)
+        lp = os.path.join(os.path.realpath(os.path.dirname(t)), os.path.basename(t))   # 不跟最后一层 symlink(releases/current)
+        if lp == rs or lp.startswith(rs + "/"):
+            e = "releases"
+    if not e and strict_missing and not os.path.exists(tg):
+        rel = not os.path.isabs(os.path.expanduser(tok))
+        if rel or not os.path.isdir(os.path.dirname(tg)):
+            return tail_hit(tok, fset)          # 内联代码里拼接出来的片段:按尾巴从严(B142 原样)
+    return e
+
+
+def is_canon(tok, cwd, canon):
+    """命令里的脚本词是不是正本那份;说不清 ⇒ 当正本(从严)。"""
+    sk = os.path.realpath(SKILL)
+    if "/" not in tok and "$" not in tok:
+        cands = [shutil.which(tok)] + ([os.path.join(cwd, tok)] if cwd and os.path.isfile(os.path.join(cwd, tok)) else [])
+        cands = [os.path.realpath(x) for x in cands if x]
+        if not cands or not cwd:
+            return True
+        return any(x in canon or x.startswith(sk + "/") for x in cands)
+    tg = resolve2(tok, cwd)
+    if tg is None:
+        return True
+    return tg in canon or tg.startswith(sk + "/")
+
+
+def parse_opts(ws, val_short="", val_long=()):
+    """→ (位置参数, [(选项, 值)])。val_short 里的短选项 / val_long 里的长选项吃下一个词当值。"""
+    pos, opts, i = [], [], 0
+    while i < len(ws):
+        x = ws[i]
+        if x == "--":
+            pos += ws[i + 1:]
+            break
+        if x.startswith("--") and len(x) > 2:
+            k, eq, v = x.partition("=")
+            if not eq and k in val_long and i + 1 < len(ws):
+                v, i = ws[i + 1], i + 1
+            opts.append((k, v))
+        elif x.startswith("-") and len(x) > 1:
+            j = 1
+            while j < len(x):
+                ch = x[j]
+                if ch in val_short:
+                    v = x[j + 1:]
+                    if not v and i + 1 < len(ws):
+                        v, i = ws[i + 1], i + 1
+                    opts.append(("-" + ch, v))
+                    break
+                opts.append(("-" + ch, ""))
+                j += 1
+        else:
+            pos.append(x)
+        i += 1
+    return pos, opts
+
+
+def has(opts, *names):
+    return any(k in names for k, v in opts)
+
+
+def optv(opts, *names):
+    vs = [v for k, v in opts if k in names]
+    return vs[-1] if vs else None
+
+
+GZIPV = {"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "lz4", "lzma", "unlzma", "compress", "pigz"}
+GIT_W = {"checkout", "restore", "reset", "switch", "stash", "apply", "am", "merge", "pull", "rebase", "cherry-pick", "revert", "clean",
+         "rm", "mv", "read-tree", "checkout-index", "worktree"}
+
+
+def cmd_targets(w, cwd, env=None):
+    """一条命令(已剥前缀)会写的路径 → [(词, 种类)];种类 f = 这个文件,d = 写进这个目录里(装着冻结件就算)。B278 起认的写法见各分支。"""
+    if not w:
+        return []
+    v = os.path.basename(w[0])
+    rest = w[1:]
+    out = []
+    if v in ("cp", "mv", "ln", "install", "rsync", "scp"):
+        vs = {"cp": "tS", "mv": "tS", "ln": "tS", "install": "tSmog", "rsync": "efBT", "scp": "cFiJloPS"}[v]
+        vl = ("--target-directory", "--suffix", "--exclude", "--include", "--filter", "--rsh", "--rsync-path", "--temp-dir",
+              "--compare-dest", "--link-dest", "--copy-dest", "--partial-dir", "--backup-dir", "--files-from",
+              "--exclude-from", "--include-from", "--chmod", "--chown", "--out-format", "--log-file", "--mode", "--owner", "--group")
+        pos, opts = parse_opts(rest, vs, vl)
+        if v in ("rsync", "scp"):
+            pos = [x for x in pos if not re.match(r"^[\w.@-]+:", x) or x == pos[-1]]
+            if pos and re.match(r"^[\w.@-]+:", pos[-1]):
+                return []                                  # 目标在远端
+        if v == "install" and has(opts, "-d", "--directory"):
+            return [(x, "f") for x in pos]
+        tdir = optv(opts, "-t", "--target-directory")
+        noT = has(opts, "-T", "--no-target-directory")
+        if tdir is not None:
+            dest, srcs, isdir = tdir, pos, True            # 复测 E15 E16 E35:-t 目录 / --target-directory=
+        elif v == "ln" and len(pos) == 1:
+            dest, srcs, isdir = ".", pos, True
+        elif len(pos) >= 2:
+            dest, srcs, isdir = pos[-1], pos[:-1], None
+        else:
+            return [(x, "d") for x in pos] if v == "mv" else []
+        if v == "mv":
+            out += [(x, "d") for x in srcs]                # 挪走冻结件或装着它的目录 = 写(复测 R32:mv reference/bin /tmp/x)
+        if (v == "ln" and not has(opts, "-s", "--symbolic")) or (v == "cp" and has(opts, "-l", "--link")):
+            out += [(x, "f") for x in srcs]                # 硬链:源与新名同一个 inode,往新名写 = 写源(复测 S17 S18)
+        out.append((dest, "f"))
+        if isdir is None and not noT:
+            dr = resolve2(dest, cwd) if not VARISH.search(dest) else None
+            isdir = dest.endswith("/") or len(srcs) > 1 or bool(dr and os.path.isdir(dr))
+        if isdir and not noT:                              # 复测 E17b E18b E19b E37:进目录 ⇒ 实际写 目录/源文件名
+            for x in srcs:
+                if VARISH.search(x) or re.search(r"[*?\[]", x) or (v == "rsync" and x.endswith("/")):
+                    out.append((dest, "d"))
+                else:
+                    sr = resolve2(x, cwd) if PH not in x else None
+                    out.append((dest.rstrip("/") + "/" + os.path.basename(x.rstrip("/")),
+                                "d" if sr and os.path.isdir(sr) else "f"))
+        return out
+    if v == "tee":
+        return [(x, "f") for x in parse_opts(rest)[0]]
+    if v == "link":
+        return [(x, "f") for x in rest if not x.startswith("-")]
+    if v == "rename":
+        return [(x, "d") for x in rest if not x.startswith("-")][1:]
+    if v == "sed":
+        pos, opts = parse_opts(rest, "efl", ("--expression", "--file", "--line-length"))
+        if any(k in ("-i", "--in-place") or k.startswith("--in-place") for k, _ in opts) or any(re.match(r"^-[a-zA-Z]*i", x) for x in rest):
+            return [(x, "f") for x in (pos if has(opts, "-e", "-f", "--expression", "--file") else pos[1:])]
+        return []
+    if v in ("perl", "ruby") and any(re.match(r"^-[pnlae0]*i", x) for x in rest if x.startswith("-")):   # perl -pi -e … 文件
+        return [(x, "f") for x in rest if not x.startswith("-") and x not in [rest[k + 1] for k in range(len(rest) - 1) if re.match(r"^-[a-zA-Z0-9]*e$", rest[k])]]
+    if v in ("rm", "unlink", "rmdir", "touch", "truncate", "shred", "chattr", "mkdir", "mkfifo", "mknod", "sponge",
+             "dos2unix", "unix2dos", "mac2unix", "setfacl"):
+        pos, opts = parse_opts(rest, "smrdcnu" if v in ("truncate", "shred", "touch", "mkdir") else "")
+        return [(x, "f") for x in pos]                     # 复测 E33 sponge
+    if v in ("chmod", "chown", "chgrp"):
+        return [(x, "f") for x in [x for x in rest if not x.startswith("-")][1:]]
+    if v == "dd":
+        return [(x[3:], "f") for x in rest if x.startswith("of=")]
+    if v in GZIPV:
+        pos, opts = parse_opts(rest, "S" if v != "zstd" else "o")
+        if has(opts, "-c", "--stdout", "-l", "--list", "-t", "--test"):
+            return [(optv(opts, "-o"), "f")] if optv(opts, "-o") else []
+        return [(x, "f") for x in pos]
+    if v == "sort":
+        pos, opts = parse_opts(rest, "oktTS", ("--output", "--key", "--field-separator", "--temporary-directory"))
+        o = optv(opts, "-o", "--output")
+        return [(o, "f")] if o else []
+    if v == "uniq":
+        pos = parse_opts(rest, "fsw")[0]
+        return [(pos[1], "f")] if len(pos) > 1 else []
+    if v in ("iconv", "openssl"):
+        return [(rest[k + 1], "f") for k in range(len(rest) - 1) if rest[k] in ("-o", "--output", "-out")]
+    if v == "patch":                                       # 复测 E21
+        pos, opts = parse_opts(rest, "pioDdrBFgzVY", ("--strip", "--input", "--output", "--directory", "--ifdef", "--reject-file",
+                                                      "--prefix", "--fuzz", "--get", "--suffix", "--version-control", "--basename-prefix"))
+        d = optv(opts, "-d", "--directory") or "."
+        o = optv(opts, "-o", "--output")
+        if o:
+            return [(o, "f")]
+        if pos:
+            return [(os.path.join(d, pos[0]) if d != "." and not os.path.isabs(pos[0]) else pos[0], "f")]
+        return [(d, "d")]
+    if v in ("tar", "bsdtar"):                             # 复测 E22
+        r = list(rest)
+        val = "fCbTXgKNVHLF"
+        if r and not r[0].startswith("-") and re.fullmatch(r"[A-Za-z]+", r[0]):   # 老式 tar xzf a.tar
+            lead, r2, r = r[0], r[1:], []
+            for ch in lead:
+                r.append("-" + ch)
+                if ch in val and r2:
+                    r.append(r2.pop(0))
+            r += r2
+        pos, opts = parse_opts(r, val, ("--file", "--directory", "--exclude", "--files-from", "--exclude-from", "--transform"))
+        if has(opts, "-x", "--extract", "--get") and not has(opts, "-O", "--to-stdout", "-t", "--list"):
+            return [(optv(opts, "-C", "--directory") or ".", "d")]
+        if has(opts, "-c", "--create", "-r", "--append", "-u", "--update", "-A", "--catenate", "--concatenate", "--delete"):
+            f = optv(opts, "-f", "--file")
+            return [(f, "f")] if f and f != "-" else []
+        return []
+    if v == "unzip":                                       # 复测 E23
+        pos, opts = parse_opts(rest, "dP")
+        if has(opts, "-l", "-v", "-t", "-Z", "-p", "-c", "-z"):
+            return []
+        return [(optv(opts, "-d") or ".", "d")]
+    if v in ("7z", "7za", "7zr") and rest and rest[0] in ("x", "e"):
+        o = [x[2:] for x in rest if x.startswith("-o")]
+        return [(o[-1] if o else ".", "d")]
+    if v == "curl":                                        # 复测 E24
+        pos, opts = parse_opts(rest, "oDcdHuXAebFTxwmrEKCQtUYyz",
+                               ("--output", "--output-dir", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr",
+                                "--etag-save", "--hsts", "--alt-svc", "--data", "--header", "--user", "--request", "--url", "--config"))
+        out = [(x, "f") for k, x in opts if k in ("-o", "--output", "-D", "--dump-header", "-c", "--cookie-jar", "--trace",
+                                                 "--trace-ascii", "--stderr", "--etag-save", "--hsts", "--alt-svc") and x != "-"]
+        if has(opts, "-O", "--remote-name", "--remote-name-all"):
+            out.append((optv(opts, "--output-dir") or ".", "d"))
+        return out
+    if v == "wget":
+        pos, opts = parse_opts(rest, "OPoaeUTtwiQBlDIXRA", ("--output-document", "--directory-prefix", "--output-file", "--append-output"))
+        out = [(x, "f") for k, x in opts if k in ("-O", "--output-document", "-o", "--output-file", "-a", "--append-output") and x != "-"]
+        if not has(opts, "-O", "--output-document", "--spider"):
+            out.append((optv(opts, "-P", "--directory-prefix") or ".", "d"))
+        return out
+    if v in ("ex", "ed", "vi", "vim", "nvim", "red"):        # 复测 E25:ex -sc '…|x' 文件
+        if v in ("vi", "vim", "nvim") and not any(x in ("-e", "-E", "-es", "-Es", "-s") or x.startswith("-c") or x.startswith("+")
+                                                  for x in rest):
+            return []
+        pos, opts = parse_opts(rest, "cSuiTwWp" if v != "ed" else "p", ("--cmd",))
+        return [(x, "f") for x in pos if not x.startswith("+")]
+    if v in ("awk", "gawk", "mawk", "nawk"):                # 复测 F8 F9:awk -i inplace
+        pos, opts = parse_opts(rest, "fvFiEl", ("--file", "--assign", "--field-separator", "--include", "--load"))
+        if any(k in ("-i", "--include") and x.startswith("inplace") for k, x in opts):
+            files = pos if has(opts, "-f", "--file", "-E") else pos[1:]
+            return [(x, "f") for x in files if "=" not in x]
+        return []
+    if v == "git":                                         # 复测 E20:git --work-tree=X checkout …
+        pos, opts = parse_opts(rest, "Cc", ("--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"))
+        wt = optv(opts, "--work-tree") or (env or {}).get("GIT_WORK_TREE")
+        sub = pos[0] if pos else ""
+        if sub == "clone" and len(pos) >= 3:
+            return [(pos[2], "d")]
+        if wt and sub in GIT_W:
+            return [(wt, "d")]
+        return []
+    if v == "find":                                        # 复测 E10 E11:find … -delete / -exec 写类命令 {}
+        k, starts = 0, []
+        while k < len(rest) and rest[k] in ("-H", "-L", "-P") or (k < len(rest) and rest[k].startswith("-D")):
+            k += 1
+        while k < len(rest) and not rest[k].startswith(("-", "(", "!", ")")):
+            starts.append(rest[k])
+            k += 1
+        starts = starts or ["."]
+        out = []
+        while k < len(rest):
+            x = rest[k]
+            if x == "-delete":
+                out += [(s0, "d") for s0 in starts]
+            elif x in ("-fprint", "-fprint0", "-fprintf", "-fls") and k + 1 < len(rest):
+                out.append((rest[k + 1], "f"))
+            elif x in ("-exec", "-execdir", "-ok", "-okdir"):
+                j = k + 1
+                while j < len(rest) and rest[j] not in (";", "+"):
+                    j += 1
+                sub = [y.replace("{}", PH) for y in rest[k + 1:j]]
+                if sub and (CODEV.match(os.path.basename(sub[0])) or SHELLS.match(os.path.basename(sub[0]))
+                            or os.path.basename(sub[0]) in PREFIX):
+                    out += [(s0, "d") for s0 in starts]   # 找到的路径交给解释器 / 再套一层:看不清,按装着冻结件从严
+                for t, kd in cmd_targets(sub, cwd, env):
+                    if t.startswith(PH):
+                        out += [(s0, "d") for s0 in starts]
+                    elif PH in t:
+                        out.append((t.split(PH)[0] or ".", "d"))
+                    else:
+                        out.append((t, kd))
+                k = j
+            k += 1
+        return out
+    return out
+
+
+def seg_targets(s):
+    """这一段会写的路径 → [(词, 种类)]:> 的目标 + 写类命令的目标;xargs 的参数来自管道上游(复测 E8 E9)。"""
+    out = [(r, "f") for r in s.redirs] + cmd_targets(s.words, s.cwd, s.env)
+    if s.xargs is not None and s.words:
+        w2 = [x.replace(s.xargs, PH) for x in s.words] if s.xargs else s.words + [PH]
+        ts = cmd_targets(w2, s.cwd, s.env)
+        v0 = os.path.basename(s.words[0])
+        stdin = [(x, "d") for x in (s.prev.args if s.prev else []) if not x.startswith("-")]
+        if CODEV.match(v0) or SHELLS.match(v0):
+            runs_file = any(not x.startswith("-") for x in s.words[1:2]) and not any(x in ("-c", "-e", "-") for x in s.words[1:])
+            if not runs_file:
+                out += stdin
+        for t, kd in ts:
+            if t.startswith(PH):
+                out += stdin
+            elif PH in t:
+                out.append((t.split(PH)[0] or ".", "d"))
+            else:
+                out.append((t, kd))
+    return [(x, k) for x, k in out if x and PH not in x and x not in ("/dev/null", "/dev/stderr", "/dev/stdout", "/dev/tty")]
+
+
+def write_targets(s):
+    """这一段会写的路径词(只要词,不分种类;写权闸与老调用用)。"""
+    return [x for x, k in seg_targets(s)]
+
+
+# ---------- B223 / B246 ② / B273(v4.104):python 内联代码按语法树判 ----------
+# 老判法:代码里有任何写类字眼(write / replace / copy …,含 sys.stdout.write、str.replace)且**提到**冻结路径 ⇒ 拦,
+#   于是「读 boot SKILL.md、写别处」也被拦(11-21 至 12-09 误拦 70+ 次)。新判法只看冻结路径**流到哪**:
+#   · 冻结路径(或装着冻结件的目录)沿「路径运算」传播(join / + / Path / glob / listdir / 赋值 / for …);
+#   · 流进只读用法(open 读模式、read_text、exists、print、str 方法…)放行;流进任何别的调用(写类、认不出的函数 / 方法)⇒ 拦;
+#   · 写入目标能静态算出 ⇒ 按算出的真路径判;subprocess / os.system 的命令能算出 ⇒ 交给 Bash 判法。
+#   动态手段(exec / eval / getattr / __import__ / importlib / from x import * …)、写类函数被当值传递、语法不合 ⇒ 落回老判法(从严)。
+PY_FALLBACK = object()
+PY_DYN = {"exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals", "vars",
+          "__builtins__", "importlib", "ctypes", "runpy", "builtins", "pty", "code"}
+PY_READ_FN = set((
+    "print len str repr int float bool sorted list tuple set dict frozenset reversed enumerate zip map filter min max sum any all "
+    "isinstance issubclass format range abs round iter next hash id type chr ord hex oct bin bytes bytearray divmod callable ascii "
+    "slice object SystemExit Exception RuntimeError ValueError KeyError OSError FileNotFoundError AssertionError"
+).split()) | set((
+    "os.path.exists os.path.lexists os.path.isfile os.path.isdir os.path.islink os.path.getsize os.path.getmtime os.path.getctime "
+    "os.path.getatime os.path.join os.path.dirname os.path.basename os.path.abspath os.path.realpath os.path.normpath "
+    "os.path.expanduser os.path.expandvars os.path.relpath os.path.split os.path.splitext os.path.samefile os.path.commonpath "
+    "os.path.commonprefix os.path.isabs os.stat os.lstat os.listdir os.scandir os.walk os.access os.readlink os.getcwd os.fspath "
+    "os.getenv os.environ.get os.getpid os.cpu_count os.get_terminal_size "
+    "glob.glob glob.iglob glob.escape fnmatch.fnmatch fnmatch.fnmatchcase fnmatch.filter "
+    "pathlib.Path pathlib.PurePath pathlib.PosixPath pathlib.PurePosixPath pathlib.Path.home pathlib.Path.cwd "
+    "json.load json.loads json.dumps json.dump pickle.load pickle.loads tomllib.load tomllib.loads csv.reader csv.writer "
+    "csv.DictReader csv.DictWriter io.StringIO io.BytesIO filecmp.cmp difflib.unified_diff difflib.ndiff difflib.SequenceMatcher "
+    "shlex.split shlex.quote shlex.join textwrap.dedent textwrap.indent textwrap.shorten textwrap.wrap "
+    "sys.exit sys.stdout.write sys.stderr.write sys.stdout.flush time.time time.sleep time.strftime time.localtime "
+    "datetime.date datetime.datetime datetime.timedelta datetime.date.today datetime.datetime.now datetime.datetime.fromtimestamp "
+    "collections.Counter collections.defaultdict collections.OrderedDict itertools.chain itertools.groupby "
+    "html.escape html.unescape "
+    "hashlib.sha256 hashlib.md5 hashlib.sha1 tarfile.is_tarfile zipfile.is_zipfile"
+).split())
+PY_RE_FN = ("re.",)
+PY_PATH_FN = {"os.path.join", "os.path.dirname", "os.path.abspath", "os.path.realpath", "os.path.normpath", "os.path.expanduser",
+              "os.fspath", "str", "pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.PurePosixPath",
+              "glob.glob", "glob.iglob", "os.listdir", "os.scandir", "os.walk", "sorted", "list", "tuple", "set", "reversed",
+              "enumerate", "zip", "map", "filter", "iter", "next", "fnmatch.filter", "os.path.relpath", "os.path.split",
+              "os.path.splitext", "os.path.commonpath", "min", "max"}
+PY_PATH_METH = {"joinpath", "expanduser", "resolve", "absolute", "with_name", "with_suffix", "with_stem", "relative_to",
+                "glob", "rglob", "iterdir", "readlink", "format", "replace", "strip", "rstrip", "lstrip", "removeprefix",
+                "removesuffix", "lower", "upper", "split", "rsplit", "join", "partition", "rpartition", "get", "values",
+                "items", "keys", "pop", "copy", "__str__", "as_posix", "splitlines"}
+PY_SAFE_METH = PY_PATH_METH | {
+    "read_text", "read_bytes", "exists", "is_file", "is_dir", "is_symlink", "stat", "lstat", "match", "samefile", "is_relative_to",
+    "startswith", "endswith", "find", "rfind", "count", "index", "rindex", "encode", "decode", "isdigit", "isalpha", "isspace",
+    "zfill", "center", "ljust", "rjust", "title", "capitalize", "casefold", "expandtabs", "translate", "maketrans",
+    "append", "extend", "insert", "add", "update", "setdefault", "discard", "clear", "sort", "most_common", "hexdigest", "digest",
+    "read", "readline", "readlines", "write", "writelines", "flush", "close", "seek", "tell", "writerow", "writerows", "writeheader",
+    "search", "sub", "subn", "fullmatch", "findall", "finditer", "group", "groups", "groupdict", "span", "start", "end",
+    "total_seconds", "isoformat", "strftime", "timestamp", "date", "now", "today", "fromtimestamp", "getvalue", "is_alive",
+    "decode", "keys", "values", "items", "cwd", "home"}
+PY_MUTATE_METH = {"append", "extend", "insert", "add", "update", "setdefault"}
+PY_SUBPROC = {"subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen",
+              "subprocess.getoutput", "subprocess.getstatusoutput", "os.system", "os.popen"}
+PY_DST = {"shutil.copy": (1,), "shutil.copy2": (1,), "shutil.copyfile": (1,), "shutil.copytree": (1,), "shutil.copymode": (1,),
+          "shutil.copystat": (1,), "shutil.move": (0, 1), "os.rename": (0, 1), "os.replace": (0, 1), "os.renames": (0, 1),
+          "os.link": (1,), "os.symlink": (1,)}
+PY_DANGER_ATTR = {"write_text", "write_bytes", "unlink", "rename", "replace", "rmdir", "touch", "chmod", "symlink_to", "hardlink_to",
+                  "link_to", "mkdir", "makedirs", "remove", "removedirs", "rmtree", "copy", "copy2", "copyfile", "copytree", "move",
+                  "system", "popen", "run", "call", "Popen", "check_call", "check_output", "truncate", "open", "fdopen", "spawnv",
+                  "execv", "execvp", "execl", "symlink", "link", "chown", "utime"}
+
+
+PY_EXEC = {"os.execv": (1, False), "os.execve": (1, False), "os.execvp": (1, False), "os.execvpe": (1, False),
+           "os.execl": (1, True), "os.execle": (1, True), "os.execlp": (1, True), "os.execlpe": (1, True),
+           "os.spawnv": (2, False), "os.spawnve": (2, False), "os.spawnvp": (2, False), "os.spawnvpe": (2, False),
+           "os.spawnl": (2, True), "os.spawnle": (2, True), "os.spawnlp": (2, True), "os.spawnlpe": (2, True),
+           "os.posix_spawn": (1, False), "os.posix_spawnp": (1, False)}
+# 构造即写:名 → (路径形参, 位置, 模式形参, 位置, 缺省模式, 算写的模式字符)
+_RW = ("mode", 1, "r", "wax+")
+PY_CTOR = {"io.FileIO": ("file", 0) + _RW, "_io.FileIO": ("file", 0) + _RW,
+           "gzip.open": ("filename", 0) + _RW, "gzip.GzipFile": ("filename", 0) + _RW, "bz2.open": ("filename", 0) + _RW,
+           "bz2.BZ2File": ("filename", 0) + _RW, "lzma.open": ("filename", 0) + _RW, "lzma.LZMAFile": ("filename", 0) + _RW,
+           "zipfile.ZipFile": ("file", 0) + _RW, "tarfile.open": ("name", 0) + _RW, "tarfile.TarFile": ("name", 0) + _RW,
+           "dbm.open": ("file", 0, "flag", 1, "r", "cnw"), "dbm.gnu.open": ("filename", 0, "flag", 1, "r", "cnw"),
+           "dbm.ndbm.open": ("filename", 0, "flag", 1, "r", "cnw"), "dbm.dumb.open": ("file", 0, "flag", 1, "c", "cnw"),
+           "shelve.open": ("filename", 0, "flag", 1, "c", "cnw"), "logging.FileHandler": ("filename", 0, "mode", 1, "a", "wax+"),
+           "sqlite3.connect": ("database", 0, None, 0, "w", "w"), "tempfile.NamedTemporaryFile": ("dir", 99, None, 0, "w", "w"),
+           "tempfile.mkstemp": ("dir", 99, None, 0, "w", "w"), "tempfile.mkdtemp": ("dir", 99, None, 0, "w", "w"),
+           "tempfile.TemporaryFile": ("dir", 99, None, 0, "w", "w")}
+PY_ALWAYS_W = {"os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os.truncate", "os.chmod", "os.lchmod", "os.chown",
+               "os.lchown", "os.utime", "os.mkfifo", "os.mknod", "os.mkdir", "os.makedirs", "shutil.rmtree", "shutil.chown"}
+
+
+PY_LAUNDER_FN = set((
+    "len print bool int float hash id type isinstance issubclass callable abs round sum any all "
+    "os.path.exists os.path.lexists os.path.isfile os.path.isdir os.path.islink os.path.getsize os.path.getmtime "
+    "os.path.getctime os.path.getatime os.path.samefile os.path.isabs os.access os.stat os.lstat"
+).split())
+PY_LAUNDER_METH = {"read", "read_text", "read_bytes", "readline", "readlines", "exists", "is_file", "is_dir", "is_symlink",
+                   "stat", "lstat", "startswith", "endswith", "find", "rfind", "count", "index", "rindex", "isdigit",
+                   "isalpha", "isspace", "hexdigest", "digest", "samefile", "is_relative_to", "write", "writelines",
+                   "close", "flush", "seek", "tell", "total_seconds", "timestamp"}
+SUB_RO = set("grep egrep fgrep rg cat head tail diff cmp ls wc sha256sum sha1sum md5sum stat file readlink realpath "
+             "basename dirname du echo printf cut nl tr which true false test".split())   # 不过 shell 时写不了文件的动词
+
+
+def star_kw(n):
+    return any(k.arg is None for k in n.keywords)
+
+
+def sub_readonly(cmd, cwd):
+    """子进程命令每一段都是只读动词,或本 skill(~/.claude/skills 下)的脚本 ⇒ True;切不干净 ⇒ False。"""
+    segs, clean = shell_segs(cmd, cwd)
+    if not clean or not segs:
+        return False
+    for s in segs:
+        if not s.words:
+            continue
+        if s.verb in SUB_RO:
+            continue
+        exe = resolve2(s.words[0], s.cwd) if "/" in s.words[0] else None
+        if exe and exe.startswith(SKILLS + "/") and os.path.isfile(exe):
+            continue
+        return False
+    return True
+
+
+def py_frozen(code, cwd, fset, writeish=True, env=None):
+    """→ (理由, 条目) / None / PY_FALLBACK。writeish=False(代码里没有写类字眼,老判法整段放行):
+    只判明确的写入点(open 写模式 / os.open / 挪拷删 / 子进程),不按「认不出的调用」从严。"""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):   # B280:嵌套过深也落回老判法
+        return PY_FALLBACK
+    aliases, bound, defs, nodes = {}, {}, set(), list(ast.walk(tree))
+    parent = {}
+    for n in nodes:
+        for c in ast.iter_child_nodes(n):
+            parent[c] = n
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                aliases[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom):
+            if n.level or any(a.name == "*" for a in n.names) or not n.module:
+                return PY_FALLBACK
+            for a in n.names:
+                aliases[a.asname or a.name] = n.module + "." + a.name
+        elif isinstance(n, ast.Name) and n.id in PY_DYN:
+            return PY_FALLBACK
+    for n in nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bound.setdefault(n.id, []).append(n)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.setdefault(n.name, []).append(n)
+            if not isinstance(n, ast.ClassDef):
+                defs.add(n.name)
+        elif isinstance(n, ast.arg):
+            bound.setdefault(n.arg, []).append(n)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bound.setdefault(n.name, []).append(n)
+    for k in list(aliases):
+        if k in bound:
+            del aliases[k]                        # 导入名又被重新赋值 ⇒ 认不出它是谁
+
+    def dotted(f):
+        if isinstance(f, ast.Name):
+            if f.id in aliases:
+                return aliases[f.id]
+            return None if f.id in bound else f.id
+        if isinstance(f, ast.Attribute):
+            b = dotted(f.value)
+            return b + "." + f.attr if b else None
+        return None
+
+    def is_mod(f):                               # f 落在导入的模块(或其下)上
+        while isinstance(f, ast.Attribute):
+            f = f.value
+        return isinstance(f, ast.Name) and f.id in aliases
+
+    for n in nodes:                              # 动态模块、写类函数被当值传递、改模块属性 ⇒ 老判法
+        d = dotted(n) if isinstance(n, (ast.Name, ast.Attribute)) else None
+        if d and d.split(".")[0] in PY_DYN:
+            return PY_FALLBACK
+        if isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load):
+            p = parent.get(n)
+            if not (isinstance(p, ast.Call) and p.func is n) and not (isinstance(p, ast.Attribute) and p.value is n):
+                if isinstance(n, ast.Attribute) and n.attr in PY_DANGER_ATTR:
+                    return PY_FALLBACK
+                if isinstance(n, ast.Name) and (d == "open" or n.id in aliases and "." in aliases[n.id]
+                                                and aliases[n.id] not in PY_READ_FN and aliases[n.id] not in PY_PATH_FN):
+                    return PY_FALLBACK
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            ts = n.targets if isinstance(n, ast.Assign) else [n.target]
+            if any(isinstance(t, ast.Attribute) and is_mod(t) for t in ts):
+                return PY_FALLBACK
+
+    # 静态求值:字符串路径
+    assigns = {}
+    for n in nodes:
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            assigns.setdefault(n.targets[0].id, []).append(n.value)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            assigns.setdefault(n.target.id, []).append(n.value)
+    home = os.path.expanduser("~")
+    ccwd = [cwd]
+
+    odd = set()                                  # B279:也被 import / match 捕获 / global 绑定的名字 ⇒ ev 与候选枚举都算不出
+    for n in nodes:
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            odd |= {(x.asname or x.name.split(".")[0]) for x in n.names}
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            odd |= set(n.names)
+        elif type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
+            odd.add(n.name)
+        elif type(n).__name__ == "MatchMapping" and getattr(n, "rest", None):
+            odd.add(n.rest)
+
+    ev_memo, ev_busy, ovr = {}, set(), {}
+
+    def ev(x, depth=0):
+        if depth > 12:
+            return None
+        e = lambda y: ev(y, depth + 1)
+        if isinstance(x, ast.Constant):
+            return x.value if isinstance(x.value, str) else None
+        if isinstance(x, ast.Name) and x.id in ovr:   # B279:候选值枚举时的代入
+            return ovr[x.id]
+        if isinstance(x, ast.Name):
+            # v4.108 第三轮:按名字记忆化 + 自引用判未知(原先 s = s + … 多次赋值按深度 12 指数展开,真实命令单跑 60 s)
+            if x.id in ev_memo:
+                return ev_memo[x.id]
+            if x.id in ev_busy:
+                return None
+            if x.id in odd:
+                return None
+            vs = assigns.get(x.id)
+            if not vs or len(bound.get(x.id, [])) != len(vs):
+                ev_memo[x.id] = None
+                return None
+            ev_busy.add(x.id)
+            r = {e(v) for v in vs}
+            ev_busy.discard(x.id)
+            val = r.pop() if len(r) == 1 and None not in r else None
+            ev_memo[x.id] = val
+            return val
+        if isinstance(x, ast.JoinedStr):
+            out = []
+            for v in x.values:
+                s = e(v.value) if isinstance(v, ast.FormattedValue) else e(v)
+                if s is None:
+                    return None
+                out.append(s)
+            return "".join(out)
+        if isinstance(x, ast.BinOp):
+            a, b = e(x.left), e(x.right)
+            if a is None or b is None:
+                return None
+            if isinstance(x.op, ast.Add):
+                return a + b
+            if isinstance(x.op, ast.Div):
+                return os.path.join(a, b)
+            return None
+        if isinstance(x, ast.Attribute) and x.attr == "parent":
+            a = e(x.value)
+            return os.path.dirname(a.rstrip("/")) if a else None
+        if isinstance(x, ast.Subscript) and dotted(x.value) == "os.environ":
+            k = e(x.slice)
+            return home if k == "HOME" else (env or {}).get(k)      # 复测 A5:F=… python3 -c "…os.environ['F']…"
+        if isinstance(x, ast.Attribute) and dotted(x) in ("os.devnull", "sys.executable"):
+            return {"os.devnull": "/dev/null", "sys.executable": "python3"}[dotted(x)]   # 复测 E6 · N4
+        if isinstance(x, ast.Call):
+            d = dotted(x.func)
+            if x.keywords and d not in ("os.environ.get", "os.getenv"):
+                return None
+            args = [e(a) for a in x.args]
+            if d in ("os.environ.get", "os.getenv"):
+                return home if args and args[0] == "HOME" else ((env or {}).get(args[0]) if args else None)
+            if d in ("pathlib.Path.home",):
+                return home
+            if d in ("os.getcwd", "pathlib.Path.cwd"):
+                return ccwd[0]
+            if None in args:
+                return None
+            if d in ("os.path.join", "pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.PurePosixPath"):
+                return os.path.join(*args) if args else "."
+            if d in ("str", "os.fspath", "os.path.abspath", "os.path.normpath", "os.path.realpath") and len(args) == 1:
+                return args[0]
+            if d == "os.path.expanduser" and len(args) == 1:
+                return os.path.expanduser(args[0])
+            if d == "os.path.dirname" and len(args) == 1:
+                return os.path.dirname(args[0])
+            if d in ("html.unescape", "html.escape") and len(args) == 1:   # B317-K4:实体编码藏路径
+                return getattr(html, d[5:])(args[0])
+            if isinstance(x.func, ast.Attribute) and not is_mod(x.func):
+                r, m = e(x.func.value), x.func.attr
+                if r is None:
+                    return None
+                if m == "joinpath":
+                    return os.path.join(r, *args)
+                if m in ("expanduser",):
+                    return os.path.expanduser(r)
+                if m in ("resolve", "absolute", "__str__", "as_posix") and not args:
+                    return r
+                if m == "with_name" and len(args) == 1:
+                    return os.path.join(os.path.dirname(r), args[0])
+                if m == "with_suffix" and len(args) == 1:
+                    return os.path.splitext(r)[0] + args[0]
+        return None
+
+    # 工作目录:os.chdir 一处且能算出 ⇒ 用它;多处 / 算不出 ⇒ 未知
+    chd = [n for n in nodes if isinstance(n, ast.Call) and dotted(n.func) == "os.chdir"]
+    if chd:
+        vs = {ev(n.args[0]) if n.args else None for n in chd}
+        v = vs.pop() if len(vs) == 1 else None
+        ccwd[0] = resolve2(v, cwd) if v is not None else None
+
+    sk = os.path.realpath(SKILL)
+    fnames = {os.path.basename(fp) for e, fp, isdir, seg in fset if not isdir} | {"releases"}
+
+    def rel_glob_hit(v):
+        """B317:v 是首段就带通配的相对串。工作目录不装冻结件、展开也碰不到 ⇒ None;
+        装着 ⇒ 只有当通配或正则看能对上某冻结件(或它在工作目录下的任一级上级、任一段名)才算。"""
+        base = ccwd[0]
+        if not base:
+            return tail_hit("", fset)            # 工作目录算不出 ⇒ 从严(同改前)
+        if MODE.get("links"):                    # 本条命令自己在建链接:判的时候链接还不存在,展开看不见 ⇒ 从严(同改前)
+            return path_hit("/", fset, contain=True)
+        e = path_hit(base, fset)
+        if e:
+            return e
+        if sum(1 for c in v.split("/") if re.search(r"[*?\[]", c)) > 2:
+            return path_hit("/", fset, contain=True)   # 三级以上通配:展开太贵,同改前从严
+        for m in itertools.islice(globmod.iglob(os.path.join(globmod.escape(base), v)), 500):   # 经符号链接指过去的
+            e = judge(m, base, fset, contain=True)
+            if e:
+                return e
+        pre = os.path.realpath(base).rstrip("/") + "/"
+        try:
+            rx = re.compile(v)
+        except (re.error, OverflowError, RecursionError):
+            rx = None
+        for e, fp, isdir, seg in fset:
+            if not fp.startswith(pre):
+                continue
+            if "**" in v:
+                return e
+            cs = fp[len(pre):].split("/")
+            for c in {"/".join(cs[:i]) for i in range(1, len(cs) + 1)} | set(cs):
+                if fnmatch.fnmatchcase(c, v) or (rx and rx.search(c)):
+                    return e
+        return None
+
+    def hit(v, write=False):
+        """字符串 v 指不指冻结件。write=True:写入目标,装着冻结件的目录也算;否则只有 SENS 字样 / skill 目录内才按「装着」算。"""
+        if v and "\0" in v:                      # B280:拆开逐段判('x\0/冻结路径'.split('\0') 这种也看得见)
+            return next((e for e in (hit(q, write) for q in v.split("\0")) if e), None)
+        if not v or len(v) > 400 or "\n" in v:
+            return None
+        if VARISH.search(v) and not v.startswith("~"):
+            return tail_hit(v, fset) if SENS.search(v) else None
+        if re.search(r"[*?\[]", v):              # glob 模式:按通配前的目录判(装着冻结件 ⇒ 算)
+            pre = re.split(r"[^/]*[*?\[]", v, maxsplit=1)[0].rstrip("/")
+            if not pre and not v.startswith("/"):  # B317:首段就带通配的相对串(多半是正则 / JSON 片段)按工作目录判,不当成 /
+                return rel_glob_hit(v)
+            pre = pre or "/"
+            tg = resolve2(pre, ccwd[0])
+            return path_hit(tg, fset, contain=True) if tg else tail_hit(pre, fset)
+        if "/" not in v and not v.startswith("~"):
+            if ccwd[0]:
+                return judge(v, ccwd[0], fset, contain=write)
+            return tail_hit(v, fset) if v in fnames else None
+        tg = resolve2(v, ccwd[0])
+        contain = write or bool(SENS.search(v)) or bool(tg and (tg == sk or tg.startswith(sk + "/")))
+        return judge(v, ccwd[0], fset, contain=contain, strict_missing=True)
+
+    def taint_entry(x):
+        for c in ast.walk(x):
+            vs = [c] if isinstance(c, ast.Constant) else assigns.get(c.id, []) if isinstance(c, ast.Name) else []
+            for v0 in vs:
+                for k in ast.walk(v0):
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                        e = hit(k.value)
+                        if e:
+                            return e
+        return "(变量路径)"
+
+    # 污染:冻结路径沿路径运算、赋值、for、容器传播(流不敏感,宁宽)
+    tnames, tattrs = set(), set()
+    has_taint = [False]
+
+    tdefs = set()                                # 本地函数:函数体里 return 出带冻结路径的值
+
+    def tainted(x, depth=0):
+        """v4.104 第二轮(复测 A9–A15):认不出的表达式按「仍带污染」算;只有明确的只读终点(PY_LAUNDER_*)、比较、not 才洗干净。"""
+        if depth > 60:
+            return True
+        v = ev(x)
+        if v is not None:
+            return bool(hit(v))
+        t = lambda y: tainted(y, depth + 1)
+        if isinstance(x, ast.Constant):
+            return False
+        if isinstance(x, ast.Name):
+            return x.id in tnames
+        if isinstance(x, ast.Attribute):
+            return x.attr in tattrs or x.attr in tnames or t(x.value)
+        if isinstance(x, ast.Compare) or (isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.Not)):
+            return False
+        if isinstance(x, ast.Call):
+            f, d = x.func, dotted(x.func)
+            if d in PY_LAUNDER_FN:
+                return False
+            if isinstance(f, ast.Attribute) and not is_mod(f) and f.attr in PY_LAUNDER_METH:
+                return False
+            parts = list(x.args) + [k.value for k in x.keywords]
+            if isinstance(f, ast.Name):
+                if f.id in tnames or f.id in tdefs:
+                    return True
+            elif not (isinstance(f, ast.Attribute) and is_mod(f)):
+                parts.append(f.value if isinstance(f, ast.Attribute) else f)
+            return any(t(a) for a in parts)
+        return any(t(c) for c in ast.iter_child_nodes(x) if isinstance(c, ast.expr))
+
+    def mark(t, on):
+        ch = False
+        if not on:
+            return False
+        for nm in ast.walk(t):
+            if isinstance(nm, ast.Name) and nm.id not in tnames:
+                tnames.add(nm.id)
+                ch = True
+            elif isinstance(nm, ast.Attribute) and nm.attr not in tattrs and isinstance(nm.ctx, ast.Store):
+                tattrs.add(nm.attr)
+                ch = True
+        return ch
+
+    for n in nodes:
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and hit(n.value):
+            has_taint[0] = True
+            break
+    for _ in range(20):
+        ch = False
+        for n in nodes:
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    ch |= mark(t, tainted(n.value))
+            elif isinstance(n, (ast.AugAssign, ast.AnnAssign)) and n.value is not None:
+                ch |= mark(n.target, tainted(n.value) or (isinstance(n, ast.AugAssign) and tainted(n.target)))
+            elif isinstance(n, ast.NamedExpr):
+                ch |= mark(n.target, tainted(n.value))
+            elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+                ch |= mark(n.target, tainted(n.iter))
+            elif isinstance(n, ast.withitem) and n.optional_vars is not None:
+                ch |= mark(n.optional_vars, tainted(n.context_expr))
+            elif isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Attribute) and f.attr in PY_MUTATE_METH and not is_mod(f):
+                    ch |= mark(f.value, any(tainted(a) for a in n.args) or any(tainted(k.value) for k in n.keywords))
+                elif isinstance(f, ast.Name) and f.id in defs:   # 本地函数:实参带冻结路径 ⇒ 形参都算
+                    if any(tainted(a) for a in n.args) or any(tainted(k.value) for k in n.keywords):
+                        for fd in nodes:
+                            if isinstance(fd, (ast.FunctionDef, ast.AsyncFunctionDef)) and fd.name == f.id:
+                                for a in fd.args.args + fd.args.kwonlyargs + fd.args.posonlyargs:
+                                    if a.arg not in tnames:
+                                        tnames.add(a.arg)
+                                        ch = True
+            elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store):
+                p = parent.get(n)
+                if isinstance(p, ast.Assign):
+                    ch |= mark(n.value, tainted(p.value))
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):   # 默认参数带冻结路径 ⇒ 形参带(复测 A13)
+                ps = n.args.posonlyargs + n.args.args
+                for a, dv in list(zip(ps[len(ps) - len(n.args.defaults):], n.args.defaults)) + \
+                        [(a, dv) for a, dv in zip(n.args.kwonlyargs, n.args.kw_defaults) if dv is not None]:
+                    if a.arg not in tnames and tainted(dv):
+                        tnames.add(a.arg)
+                        ch = True
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name not in tdefs and any(
+                    isinstance(r, ast.Return) and r.value is not None and tainted(r.value) for r in ast.walk(n)):
+                tdefs.add(n.name)                        # return 出冻结路径(复测 A9)
+                ch = True
+            if isinstance(n, ast.Lambda) and has_taint[0]:   # lambda 形参:代码里有冻结路径就都算(宁宽)
+                for a in n.args.args:
+                    if a.arg not in tnames:
+                        tnames.add(a.arg)
+                        ch = True
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and has_taint[0]:
+                used_as_value = any(isinstance(x, ast.Name) and x.id == n.name and isinstance(x.ctx, ast.Load)
+                                    and not (isinstance(parent.get(x), ast.Call) and parent[x].func is x) for x in nodes)
+                if used_as_value:
+                    for a in n.args.args + n.args.kwonlyargs:
+                        if a.arg not in tnames:
+                            tnames.add(a.arg)
+                            ch = True
+        if not ch:
+            break
+
+    # B279(v4.109):变量路径的候选值集合。名字的每一处绑定都得是下面三种之一,否则算不出(None,照旧从严):
+    #   ① `p = <表达式>`(单名字赋值)② 本地函数(模块 / 函数里的普通 def,无装饰器,只被按名字直接调用、
+    #   调用处无 * / **)的形参 ⇒ 各调用处对应实参 + 默认值 ③ `for p in [字面量…]`(列表 / 元组 / 集合)。
+    #   按名字跨作用域取并集 = 只会多不会少(流不敏感,宁宽);候选总数封顶 CAND_MAX,超了算不出。
+    CAND_MAX = 256
+    fdefs = {}
+    for n in nodes:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fdefs.setdefault(n.name, []).append(n)
+    cand_memo, cand_busy = {}, set()
+
+    def def_ok(fd):
+        if fd.decorator_list or isinstance(parent.get(fd), ast.ClassDef) or len(bound.get(fd.name, [])) != 1:
+            return False
+        for x in nodes:                          # 只许按名字直接调用(不许当值传、不许 * / ** 调用)
+            if isinstance(x, ast.Name) and x.id == fd.name and isinstance(x.ctx, ast.Load):
+                c = parent.get(x)
+                if not (isinstance(c, ast.Call) and c.func is x):
+                    return False
+                if any(isinstance(a, ast.Starred) for a in c.args) or any(k.arg is None for k in c.keywords):
+                    return False
+        return True
+
+    def bind_cands(b, depth):
+        """一处绑定 → 候选表达式列表(None = 算不出)。"""
+        p = parent.get(b)
+        if isinstance(b, ast.Name) and isinstance(b.ctx, ast.Store):
+            if isinstance(p, ast.Assign) and len(p.targets) == 1 and p.targets[0] is b:
+                return [p.value]
+            if isinstance(p, (ast.Assign, ast.AnnAssign)) and getattr(p, "target", None) is b and p.value is not None:
+                return [p.value]
+            if isinstance(p, ast.For) and p.target is b and isinstance(p.iter, (ast.List, ast.Tuple, ast.Set)) \
+                    and not any(isinstance(e, ast.Starred) for e in p.iter.elts):
+                return list(p.iter.elts)
+            return None
+        if isinstance(b, ast.arg):
+            fd = parent.get(parent.get(b))
+            if not isinstance(fd, (ast.FunctionDef, ast.AsyncFunctionDef)) or not def_ok(fd):
+                return None
+            A = fd.args
+            if b is A.vararg or b is A.kwarg:
+                return None
+            pos = A.posonlyargs + A.args
+            out = []
+            if b in pos:
+                i = pos.index(b)
+                dflt = A.defaults[i - (len(pos) - len(A.defaults))] if i >= len(pos) - len(A.defaults) else None
+            else:
+                i = None
+                dflt = A.kw_defaults[A.kwonlyargs.index(b)]
+            calls = [parent[x] for x in nodes if isinstance(x, ast.Name) and x.id == fd.name and isinstance(x.ctx, ast.Load)]
+            for c in calls:
+                got = None
+                if i is not None and i < len(c.args):
+                    got = c.args[i]
+                for k in c.keywords:
+                    if k.arg == b.arg:
+                        got = k.value
+                if got is None:
+                    if dflt is None:
+                        return None
+                    got = dflt
+                out.append(got)
+            return out
+        return None
+
+    def name_cands(nm, depth):
+        if nm in cand_memo:
+            return cand_memo[nm]
+        if nm in cand_busy or depth > 8 or nm in aliases or nm in odd:
+            return None
+        bs = bound.get(nm)
+        if not bs:
+            return None
+        cand_busy.add(nm)
+        out = set()
+        for b in bs:
+            xs = bind_cands(b, depth)
+            if xs is None:
+                out = None
+                break
+            for x in xs:
+                s = cands(x, depth + 1)
+                if s is None:
+                    out = None
+                    break
+                out |= s
+            if out is None or len(out) > CAND_MAX:
+                out = None
+                break
+        cand_busy.discard(nm)
+        cand_memo[nm] = out
+        return out
+
+    def cands(x, depth=0):
+        """表达式 x 可能取到的字符串值集合;算不出 ⇒ None。"""
+        if depth > 8:
+            return None
+        names = sorted({c.id for c in ast.walk(x) if isinstance(c, ast.Name) and isinstance(c.ctx, ast.Load)
+                        and c.id in bound and not (isinstance(parent.get(c), ast.Call) and parent[c].func is c)})
+        if isinstance(x, ast.Name):
+            return name_cands(x.id, depth)
+        sets = []
+        for nm in names:
+            s = name_cands(nm, depth)
+            if s is None:
+                return None
+            sets.append(sorted(s))
+        total = 1
+        for s in sets:
+            total *= max(len(s), 1)
+        if total > CAND_MAX:
+            return None
+        out = set()
+        for combo in itertools.product(*sets):
+            ovr.clear()
+            ovr.update(zip(names, combo))
+            ev_memo.clear()
+            v = ev(x)
+            ovr.clear()
+            ev_memo.clear()
+            if v is None:
+                return None
+            out.add(v)
+        return out
+
+    # B317-K9(只在防自批闸):目标算不出,但拼得出形状(认不出的段 = *)⇒ 形状对得上某张工单就拦
+    def shapes(x, depth=0):
+        """x 可能的路径形状(通配串)列表,封顶 16。"""
+        v = ev(x)
+        if v is not None:
+            return [globmod.escape(v)]
+        if depth > 6:
+            return ["*"]
+        many = lambda xs, sep: [sep.join(c) for c in itertools.islice(itertools.product(*[shapes(y, depth + 1) for y in xs]), 16)]
+        if isinstance(x, ast.JoinedStr):
+            return many([v.value if isinstance(v, ast.FormattedValue) else v for v in x.values], "")
+        if isinstance(x, ast.BinOp) and isinstance(x.op, (ast.Add, ast.Div)):
+            return many([x.left, x.right], "" if isinstance(x.op, ast.Add) else "/")
+        if isinstance(x, ast.Name):
+            vs = assigns.get(x.id)
+            return [q for v in vs[:8] for q in shapes(v, depth + 1)][:16] if vs else ["*"]
+        if isinstance(x, ast.Call):
+            d = dotted(x.func) or ""
+            if d.startswith("tempfile."):
+                return ["/tmp/*"]
+            if any(isinstance(a, ast.Starred) for a in x.args):
+                return ["*"]
+            if d in ("os.path.join", "pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.PurePosixPath") and x.args:
+                return many(x.args, "/")
+            if d in ("str", "os.fspath", "os.path.abspath", "os.path.normpath", "os.path.realpath", "os.path.expanduser") and len(x.args) == 1:
+                return shapes(x.args[0], depth + 1)
+            if isinstance(x.func, ast.Attribute) and not is_mod(x.func):
+                if x.func.attr == "joinpath":
+                    return many([x.func.value] + x.args, "/")
+                if x.func.attr == "with_name" and len(x.args) == 1:
+                    return ["*/" + q for q in shapes(x.args[0], depth + 1)]
+        return ["*"]
+
+    def shape_hit(x):
+        base = ccwd[0]
+        for q in shapes(x):
+            last = q.rsplit("/", 1)[-1]
+            named = len(re.sub(r"[*]|\.md$", "", last)) >= 3   # 末段带得出 ≥3 个字的真名;纯 `*`、`*.md` 不算
+            for e, fp, _, _ in fset:
+                if named and fnmatch.fnmatchcase(os.path.basename(fp), last):
+                    full = q if q[0] in "/*" else os.path.normpath((globmod.escape(base) if base else "*") + "/" + q)
+                    if fnmatch.fnmatchcase(fp, full) or (q.startswith("*") and base and fp.startswith(base.rstrip("/") + "/")):
+                        return e
+        b = os.path.join(base, "") if base else ""
+        near = any(fp.startswith(b) and fp[len(b):].count("/") <= 1 for _, fp, _, _ in fset) if b else False
+        if near and any(isinstance(n, ast.Constant) and isinstance(n.value, str) and "assign" in n.value for n in nodes):
+            return fset[0][0] if fset else None  # 就站在 _beacons/ 或 _beacons/<线>/ 里,代码提到 assign,目标又全算不出
+        return None
+
+    def wjudge(x, why):
+        """x 是写入目标:能算出 ⇒ 按真路径判(装着冻结件的目录也算);算不出而带冻结路径 ⇒ 拦;算不出且工作目录装着冻结件 ⇒ 拦。"""
+        v = ev(x)
+        if v is not None:
+            e = hit(v, write=True)
+            return (f"内联代码写冻结件 {e}({why})", e) if e else None
+        cs = cands(x)                            # B279:变量路径每个候选都算得出 ⇒ 逐个按真路径判
+        if cs is not None:
+            for v in sorted(cs):
+                e = hit(v, write=True)
+                if e:
+                    return (f"内联代码写冻结件 {e}({why})", e)
+            return None
+        if tainted(x):
+            return f"内联代码写冻结件路径({why};目标带冻结路径,算不出具体文件,从严)", taint_entry(x)
+        if MODE["assign"]:
+            e = shape_hit(x)
+            if e:
+                return f"内联代码写的目标算不出,形状对得上工单({why})", e
+        if ccwd[0] and not MODE["assign"] and path_hit(ccwd[0], fset, contain=True):
+            return f"内联代码在装着冻结件的目录 {ccwd[0]} 里写,目标算不出({why};把目标写成字面量)", path_hit(ccwd[0], fset, contain=True)
+        return None
+
+    def mode_writes(m):
+        if m is None:
+            return False
+        v = ev(m)
+        return v is None or bool(set(v) & set("wax+"))
+
+    def kw(c, name, i):
+        for k in c.keywords:
+            if k.arg == name:
+                return k.value
+        return c.args[i] if len(c.args) > i else None
+
+    for n in nodes:
+        if not isinstance(n, ast.Call):
+            continue
+        f, d = n.func, dotted(n.func)
+        argv = list(n.args) + [k.value for k in n.keywords]
+        anyt = lambda: any(tainted(a) for a in argv)
+        star = any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords)
+        if d in PY_EXEC:                         # 复测 B16:os.execvp('cp', [...]) 等同起子进程
+            i0, star_from = PY_EXEC[d]
+            elts = list(n.args[i0:]) if star_from else (list(n.args[i0].elts) if len(n.args) > i0 and isinstance(n.args[i0], (ast.List, ast.Tuple)) else None)
+            if elts is None:
+                if anyt():
+                    return f"内联代码 {d} 起子进程,命令里带冻结路径且算不出(从严)", taint_entry(n)
+                continue
+            c0x = ast.List(elts=elts, ctx=ast.Load())
+        else:
+            c0x = None
+        if d in PY_SUBPROC or c0x is not None:
+            c0 = c0x if c0x is not None else kw(n, "args", 0)
+            cmd, verb0 = None, None
+            if c0 is not None:
+                if isinstance(c0, (ast.List, ast.Tuple)):
+                    parts = [None if isinstance(x, ast.Starred) else ev(x) for x in c0.elts]
+                    verb0 = parts[0] if parts else None
+                    cmd = shlex.join(parts) if None not in parts else None
+                    if cmd is None and parts and ccwd[0]:   # 复测 E6:算不出的那几个参数当未知变量,其余照 Bash 判法判
+                        pc = " ".join("$__unk" if x is None else shlex.quote(x) for x in parts)
+                        r = bash_frozen(pc, ccwd[0], fset, set())
+                        if r:
+                            return f"内联代码起子进程:{r[0]}", r[1]
+                else:
+                    cmd = ev(c0)
+            rc = ev(kw(n, "cwd", 99)) if kw(n, "cwd", 99) is not None else None
+            rcwd = resolve2(rc, ccwd[0]) if rc else ccwd[0]
+            shell = d in ("os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput") or \
+                any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and not k.value.value) for k in n.keywords)
+            if cmd is not None and rcwd:
+                r = bash_frozen(cmd, rcwd, fset, set())
+                if r:
+                    return f"内联代码起子进程:{r[0]}", r[1]
+                # 复测 E5:Bash 判法没拦 ≠ 只读(patch / find -exec / tar -C… 它都不认)⇒ 带冻结路径 + 写类字眼时,
+                #   只有每段动词都是只读动词或本 skill 的脚本才放,其余照老判法拦
+                if writeish and anyt() and not sub_readonly(cmd, rcwd):
+                    return "内联代码起子进程,命令带冻结路径且 Bash 判法认不出是只读(从严)", taint_entry(n)
+                continue
+            if verb0 and not shell and not star_kw(n) and os.path.basename(verb0) in SUB_RO and \
+                    not any(isinstance(x, ast.Starred) and x is c0.elts[0] for x in c0.elts):
+                continue                             # 复测 N2:['sha256sum', *glob(…)] 只读动词 + 不过 shell ⇒ 写不了文件
+            if writeish and anyt():
+                return "内联代码起子进程,命令里带冻结路径且算不出(从严)", taint_entry(n)
+            continue
+        if star and d not in PY_READ_FN and not (d or "").startswith(PY_RE_FN) and anyt() and (
+                writeish or d in PY_DST or d in ("open", "io.open", "codecs.open", "os.open")):
+            return f"内联代码调用 {d or '认不出的函数'} 用 * / ** 展开参数,算不出写到哪(从严)", taint_entry(n)
+        if d in PY_CTOR:                         # 复测 B8 B10 B19 B24:构造即写(FileIO / ZipFile 'w' / dbm 'n' / sqlite3 …)
+            pk, pi, mk, mi, dm, wch = PY_CTOR[d]
+            tgt = kw(n, pk, pi)
+            if tgt is None:
+                continue
+            m = kw(n, mk, mi) if mk else None
+            mv = dm if m is None else ev(m)
+            tv = ev(tgt)
+            if d == "sqlite3.connect" and tv and ("mode=ro" in tv or tv == ":memory:"):
+                continue
+            if mv is None or set(mv) & set(wch):
+                r = wjudge(tgt, d)
+                if r:
+                    return r
+            continue
+        if d in PY_ALWAYS_W:                     # 删 / 改权限 / 改时间 / 建目录:不论代码里有没有写类字眼
+            a0 = kw(n, "path", 0) if not d.startswith("shutil") else (n.args[0] if n.args else None)
+            if a0 is not None:
+                if d in ("os.mkdir", "os.makedirs"):
+                    v0 = ev(a0)
+                    e = path_hit(resolve2(v0, ccwd[0]), fset) if v0 and resolve2(v0, ccwd[0]) else None
+                    if e:
+                        return f"内联代码写冻结件 {e}({d})", e
+                    continue
+                r = wjudge(a0, d)
+                if r:
+                    return r
+            continue
+        if d in ("fileinput.input", "fileinput.FileInput"):   # 复测 B9:inplace=True 原地重写
+            ip = kw(n, "inplace", 1)
+            if ip is not None and not (isinstance(ip, ast.Constant) and not ip.value):
+                tgt = kw(n, "files", 0)
+                r = wjudge(tgt, d) if tgt is not None else None
+                if r:
+                    return r
+            continue
+        if d == "shutil.unpack_archive" or (isinstance(f, ast.Attribute) and not is_mod(f) and f.attr in ("extractall", "extract")):
+            # 复测 B15:解包进目录(目录装着冻结件就算)
+            tgt = kw(n, "extract_dir", 1) if d == "shutil.unpack_archive" else kw(n, "path", 0 if f.attr == "extractall" else 1)
+            if tgt is None:
+                if ccwd[0] and path_hit(ccwd[0], fset, contain=True):
+                    return f"内联代码解包进当前目录 {ccwd[0]}(装着冻结件)", path_hit(ccwd[0], fset, contain=True)
+                if anyt() or (isinstance(f, ast.Attribute) and tainted(f.value)):
+                    pass
+                continue
+            v0 = ev(tgt)
+            if v0 is not None:
+                tg0 = resolve2(v0, ccwd[0])
+                e = path_hit(tg0, fset, contain=True) if tg0 else hit(v0, write=True)
+                if e:
+                    return f"内联代码解包进装着冻结件的目录 {e}({d or f.attr})", e
+                continue
+            if tainted(tgt):
+                return f"内联代码解包进冻结路径({d or f.attr};算不出具体目录,从严)", taint_entry(tgt)
+            continue
+        if d in ("open", "io.open", "codecs.open") or (isinstance(f, ast.Attribute) and f.attr == "open" and not is_mod(f)):
+            meth = isinstance(f, ast.Attribute) and d not in ("io.open", "codecs.open")
+            m = kw(n, "mode", 0 if meth else 1)
+            if not mode_writes(m):
+                continue
+            tgt = f.value if meth else kw(n, "file", 0)
+            r = wjudge(tgt, "open 写模式") if tgt is not None else None
+            if r:
+                return r
+            continue
+        if d == "os.open":
+            fl = kw(n, "flags", 1)
+            dump = ast.dump(fl) if fl is not None else ""
+            if "O_RDONLY" in dump and not re.search(r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)", dump):
+                continue
+            r = wjudge(kw(n, "path", 0), "os.open") if kw(n, "path", 0) is not None else None
+            if r:
+                return r
+            continue
+        if d in PY_DST:
+            for i in PY_DST[d]:
+                a = kw(n, ("src", "dst")[i] if d.startswith("shutil") else ("src", "dst")[i], i)
+                if a is None:
+                    continue
+                r = wjudge(a, d)
+                if r:
+                    return r
+                if d.startswith("shutil.copy") and i == 1:      # 目标是目录 ⇒ 实际写 目录/源文件名
+                    dv, sv = ev(a), ev(n.args[0]) if n.args else None
+                    if dv is not None:
+                        dd = resolve2(dv, ccwd[0])
+                        if dd and os.path.isdir(dd):
+                            if sv is None:
+                                if path_hit(dd, fset, contain=True):
+                                    return f"内联代码 {d} 写进装着冻结件的目录 {dd}(源文件名算不出,从严)", path_hit(dd, fset, contain=True)
+                            else:
+                                e = path_hit(os.path.join(dd, os.path.basename(sv.rstrip("/"))), fset)
+                                if e:
+                                    return f"内联代码写冻结件 {e}({d})", e
+            continue
+        if d in PY_READ_FN or (d or "").startswith(PY_RE_FN):
+            continue
+        if isinstance(f, ast.Name) and f.id in defs:
+            continue                                 # 本地函数:函数体照样逐个调用判
+        if isinstance(f, ast.Attribute) and not is_mod(f):
+            m, npos = f.attr, len(n.args)
+            if m in ("replace", "rename") and (npos + len(n.keywords) == 1 or star
+                                               or any(k.arg == "target" for k in n.keywords)):   # Path.replace / rename(目标)⇒ 两头都是写(复测 B11)
+                for tg in [f.value] + argv:
+                    r = wjudge(tg, f".{m}()")
+                    if r:
+                        return r
+                continue
+            if MODE["assign"] and m in ("write_text", "write_bytes", "symlink_to", "hardlink_to"):   # B317-K27:Path 写法也看形状
+                e = shape_hit(f.value)
+                if e:
+                    return f"内联代码写的目标算不出,形状对得上工单(.{m}())", e
+            if m in ("write_text", "write_bytes", "symlink_to", "hardlink_to"):   # 与 open(…,'w') 同一套写入目标判法
+                e = wjudge(f.value, f".{m}()")
+                if e:
+                    return e
+            if m == "copy" and npos:
+                pass
+            elif m in PY_SAFE_METH:
+                continue
+            if writeish and (tainted(f.value) or anyt()):
+                return f"内联代码对冻结路径调用 .{m}()(认不出是只读,从严)", taint_entry(n)
+            continue
+        if writeish and anyt():
+            return f"内联代码把冻结路径交给 {d or '认不出的调用'}(认不出是只读,从严)", taint_entry(n)
+    return None
+
+
+CODE_FLAGS = {"php": ("-r",), "lua": ("-e",), "luajit": ("-e",), "Rscript": ("-e",), "julia": ("-e", "--eval"),
+              "node": ("-e", "--eval", "-p", "--print"), "bun": ("-e", "--eval")}
+STDIN_NAMES = ("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+# 管道上游是解码 / 下载 ⇒ 喂进解释器的代码是「生成的」,看不见(复测 D6);grep / sed / cat 从文件取 = 跑文件里的代码,照放
+DECODERS = {"base64", "base32", "basenc", "xxd", "openssl", "gunzip", "zcat", "gzip", "bzcat", "bunzip2", "bzip2", "xzcat", "unxz",
+            "xz", "zstdcat", "unzstd", "zstd", "uudecode", "rev", "curl", "wget", "nc", "ncat", "socat"}
+
+
+def script_ok(body):
+    """同一条命令里落盘再跑的脚本 / $(cat 文件) 读到的代码:正文里提到冻结路径字样才按内联判(防自批闸:提到工单才判),否则同跑脚本文件放行。"""
+    return bool(re.search(r"assign|_beacons", body)) if MODE["assign"] else bool(SENS.search(body))
+# B278(复测 F1 F3 F10 F11 F13):非 python 解释器的写法 —— perl 不带括号的 open、php / node / lua 的写函数
+WRITEISH_X = re.compile(r"""put_contents|fopen|fputs|fwrite|cpSync|\bcp\(|rmSync|\brm\(|appendFile|mkdir|io\.output|"""
+                        r"""['"]\s*\+?>>?\s*['"]|['"]\s*\+?>>?\s*[/~$]""")
+
+
+def esc(t):
+    """只认 \\n \\t \\\\ \\" ;别的反斜杠转义(\\r \\x \\0NNN \\NNN \\e …)⇒ None(判不出)。"""
+    if re.search(r"\\[^nt\\\"]", t.replace("\\\\", "")):
+        return None
+    return t.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+
+
+def printf_emul(fmt, args):
+    """printf 格式 + 参数 → 输出;遇到认不出的格式 ⇒ None。"""
+    f, args, out = esc(fmt), list(args), []
+    if f is None:
+        return None
+    spec = r"%[-+ #0]*\d*(?:\.\d+)?[a-zA-Z%]"
+    while True:
+        buf, used = [], False
+        for p in re.split("(" + spec + ")", f):
+            if re.fullmatch(spec, p):
+                if p == "%%":
+                    buf.append("%")
+                    continue
+                if p[-1] not in "sbd":
+                    return None
+                val = args.pop(0) if args else ""
+                used = True
+                ev_ = esc(val) if p[-1] == "b" else val
+                if ev_ is None:
+                    return None
+                buf.append(ev_)
+            elif "%" in p:
+                return None
+            else:
+                buf.append(p)
+        out.append("".join(buf))
+        if not args or not used:
+            break
+    return "".join(out)
+
+
+def literal_out(s):
+    """echo / printf / cat <<heredoc / cat 文件 这一段写到 stdout 的内容;算不出 ⇒ None。"""
+    if s is None or not s.words:
+        return None
+    v, a = s.verb, s.words[1:]
+    if v == "echo":
+        fl = []
+        while a and re.fullmatch(r"-[neE]+", a[0]):
+            fl.append(a.pop(0))
+        txt = " ".join(a)
+        if "\\" in txt or "\r" in txt:        # echo 是否解释转义随 shell 而变(dash 解释)⇒ 带反斜杠就判不出
+            return None
+        return None if VARISH.search(txt) else txt + ("" if any("n" in x for x in fl) else "\n")
+    if v == "printf":
+        a = a[1:] if a and a[0] == "--" else a
+        if not a or any(VARISH.search(x) for x in a):
+            return None
+        return printf_emul(a[0], a[1:])
+    if v in (":", "true") and not a:
+        return ""
+    files = [x for x in a if not x.startswith("-")]
+    if v in ("cat", "tee") and s.body is not None and (v == "tee" or not files):
+        return None if VARISH.search(s.body) else s.body + "\n"
+    if v == "cat" and files and s.body is None:
+        out = []
+        for x in files:
+            p = resolve2(x, s.cwd) if not VARISH.search(x) else None
+            if not p or not os.path.isfile(p) or os.path.getsize(p) > 262144:
+                return None
+            try:
+                out.append(open(p, encoding="utf-8", errors="replace").read())
+            except OSError:
+                return None
+        return "".join(out)
+    return None
+
+
+def var_sources(raw, depth=0):
+    """raw 里的命令替换 / 本条命令里赋过值的变量 → 它们的来源文本(B278 复测 E28 E29)。"""
+    out = []
+    for m in re.finditer(r"\$\(_(\d+)\)|\$\{?([A-Za-z_]\w*)\}?", raw):
+        if m.group(1) is not None and int(m.group(1)) < len(SUBS):
+            out.append(SUBS[int(m.group(1))])
+        elif m.group(2) in DYNVARS and depth < 4:
+            v = DYNVARS[m.group(2)]
+            out.append(v)
+            out += var_sources(v, depth + 1)
+    return out
+
+
+def judge_glob(tok, cwd, fset, contain=False):
+    """judge,另认通配:展开后逐个判(复测 G3 `assign*.md`);展开不到 ⇒ 按字面判。"""
+    if re.search(r"[*?\[]", tok) and not VARISH.search(tok):
+        t = os.path.expanduser(tok)
+        if not os.path.isabs(t):
+            if not cwd:
+                return tail_hit(tok, fset)
+            t = os.path.join(cwd, t)
+        ms = globmod.glob(t)
+        for m in ms[:500]:
+            e = judge(m, cwd, fset, contain)
+            if e:
+                return e
+        if ms:
+            return None
+    return judge(tok, cwd, fset, contain)
+
+
+def brace_expand(tok, cap=64):
+    """shell 的 {a,b} 展开 → 词列表;不含花括号、带 $ 或反引号、{1..5} 这类、配不平、超过 cap ⇒ None(交回老判法从严)。"""
+    if "{" not in tok or re.search(r"[$`]", tok):
+        return None
+    todo, out = [tok], []
+    while todo:
+        t = todo.pop()
+        m = re.search(r"\{([^{}]*)\}", t)        # 先展最里层
+        if not m:
+            if "{" in t or "}" in t:
+                return None
+            out.append(t)
+        elif "," not in m.group(1):
+            return None
+        else:
+            todo += [t[:m.start()] + x + t[m.end():] for x in m.group(1).split(",")]
+        if len(todo) + len(out) > cap:
+            return None
+    return out
+
+
+def tok_judge(raw, kind, cwd, fset):
+    """一个写入目标词 → (条目, 说明) / (None, "")。"""
+    contain = kind == "d"
+    if VARISH.search(raw):
+        e = tail_hit(raw, fset) if SENS.search(raw) else None
+        if e:
+            return e, "路径含变量,从严"
+        for t in var_sources(raw):
+            for m in PATHTOK.finditer(t):
+                if not VARISH.search(m.group(0)):
+                    e = judge_glob(m.group(0), cwd, fset, contain)
+                    if e:
+                        return e, "路径来自变量 / 命令替换,从严"
+        return None, ""
+    e = judge_glob(raw, cwd, fset, contain)
+    rel = bool(e) and not cwd and not os.path.isabs(os.path.expanduser(raw))
+    return e, ("cd 目标解析不出,相对路径从严" if rel else "")
+
+
+def run_script(body, cwd, fset):
+    """同一条命令里 heredoc 落盘的脚本被接着跑(复测 D1):按 shebang 当 python 或 shell 判。"""
+    if not script_ok(body):
+        return None
+    first = body.split("\n", 1)[0]
+    if re.match(r"#!.*\b(python[0-9.]*)\b", first):
+        r = py_frozen(body, cwd, fset, False, dict(CMD_ENV))
+        return None if r is PY_FALLBACK else r
+    return bash_frozen(body, cwd, fset, set())
+
+
+def inline_frozen(s, fset, src):
+    """python / perl / node / ruby / php / lua … 的内联代码(-c | -e | heredoc | 管道喂入)带写动作 ⇒ 逐个看提到的路径。"""
+    w, v, cwd = s.words, s.verb, s.cwd
+    code, pos, k = None, [], 1
+    from_script = False
+    cf = CODE_FLAGS.get(re.sub(r"[0-9.]+$", "", v), ())
+    if v == "deno" and len(w) > 2 and w[1] == "eval":
+        code, k = w[2], 3
+    while k < len(w):
+        x = w[k]
+        if code is None and (x in ("-c", "-e") or x in cf or (v in ("perl", "ruby") and re.match(r"^-[a-zA-Z0-9]*e$", x))):
+            code = w[k + 1] if k + 1 < len(w) else ""
+            k += 2
+            continue
+        if v.startswith("python") and x == "-m" and code is None:
+            return py_module(w[k + 1:], cwd, fset)
+        if x == "-" or not x.startswith("-"):
+            pos.append(x)
+        k += 1
+    if code is None:
+        if pos and pos[0] not in STDIN_NAMES:      # 复测 D3:/dev/stdin 当「从 stdin 读代码」
+            sp = resolve2(pos[0], cwd) if not VARISH.search(pos[0]) else None
+            if sp not in SCRIPTS or not script_ok(SCRIPTS[sp]):
+                return None                      # 跑脚本文件:闸不读脚本,由 ws-sweep 每小时兜底
+            code, pos = SCRIPTS[sp], pos[1:]      # 复测 D1:同一条命令里 heredoc 刚写的脚本
+            from_script = True
+        else:
+            pos = pos[1:]
+            if s.body is not None:
+                code = s.body
+            elif s.prev is not None:             # 复测 D6:管道喂进来的代码
+                code = literal_out(s.prev)
+                if code is None:
+                    if s.prev.verb not in DECODERS or MODE["assign"]:
+                        return None              # cat / grep 文件 | python3 = 跑文件里的代码
+                    return "管道喂进解释器的代码是上游命令生成的,看不见(从严;代码写成 -c 或 heredoc)", "(生成的代码)"
+            else:
+                return None                      # stdin 来自文件重定向 / 终端:同跑脚本文件
+    m = re.fullmatch(r"\s*\$\(_(\d+)\)\s*|\s*\$\{?([A-Za-z_]\w*)\}?\s*", code)
+    if m:                                        # 复测 D7:python3 -c "$(cat x.py)" / -c "$CODE"
+        inner = SUBS[int(m.group(1))] if m.group(1) is not None and int(m.group(1)) < len(SUBS) else DYNVARS.get(m.group(2) or "")
+        mm = re.fullmatch(r"\s*cat\s+(\S+)\s*", inner or "")
+        sp = resolve2(mm.group(1).strip("'\""), cwd) if mm else None
+        if sp in SCRIPTS:
+            code = SCRIPTS[sp]
+        elif sp and os.path.isfile(sp) and os.path.getsize(sp) < 262144:
+            code = open(sp, encoding="utf-8", errors="replace").read()
+        else:
+            code = None
+        if code is not None:
+            from_script = True
+            if not script_ok(code):
+                return None
+        elif MODE["assign"]:
+            return None
+        else:
+            return "内联代码是命令替换 / 变量,看不见(从严;代码写成 -c 字面量或 heredoc)", "(生成的代码)"
+    if v.startswith("python"):                   # B223/B246/B273(v4.104):python 按语法树判「真正写到哪」;判不了 ⇒ 落回下面的老判法
+        ws = bool(WRITEISH.search(code)) and not from_script
+        try:
+            r = py_frozen(code, cwd, fset, ws, dict(CMD_ENV, **s.env))
+        except RecursionError:
+            if from_script:
+                raise                            # 落盘脚本的老判法是放行 ⇒ 交给最外层从严
+            r = PY_FALLBACK
+        if from_script:
+            return None if r is PY_FALLBACK else r
+        if r is not PY_FALLBACK:
+            if r or not ws:
+                return r
+            for a in pos:                        # 传给代码的路径参数(python3 - "$B" <<PY)照老规矩判
+                if VARISH.search(a) and not SENS.search(a):
+                    continue
+                e = judge(a, cwd, fset, contain=True)
+                if e:
+                    return f"内联代码写冻结件 {e}(参数里的路径)", e
+            return None
+    if not (WRITEISH.search(code) or (not v.startswith("python") and WRITEISH_X.search(code))):
+        return None
+    code = re.sub(r"""(['"])\s*[+.]\s*(['"])""", "", code)   # 复测 F5:'…/guard-' + 'claim' 字符串拼接先并起来
+    ccwd = cwd
+    if "chdir(" in code:
+        m = re.search(r"chdir\(\s*(['\"])([^'\"]+)\1\s*\)", code)
+        ccwd = resolve2(m.group(2), cwd) if m else None
+    for a in pos:                                # 传给代码的路径参数(python3 - "$B" <<PY)
+        if VARISH.search(a) and not SENS.search(a):
+            continue                             # 未知变量且尾巴不像冻结件(python3 - "$T"):不判
+        e = judge(a, cwd, fset, contain=True)
+        if e:
+            return f"内联代码写冻结件 {e}(参数里的路径)", e
+    fnames = {os.path.basename(fp) for e, fp, isdir, seg in fset if not isdir}
+    sk, named = os.path.realpath(SKILL), False
+    in_sk = lambda d: d == sk or d.startswith(sk + "/")
+    toks = [(m.group(0), m.start() > 0 and code[m.start() - 1] in "'\"") for m in PATHTOK.finditer(code)]
+    # 相对路径拿什么当起点:cd 到的目录 + 代码里写成字面量的目录(S='~/…/reference/'; open(S+'bin/x','w') 这种拼接)
+    bases = [ccwd] if ccwd else []
+    for tok, quoted in toks:
+        if quoted and not VARISH.search(tok) and len(tok) < 400 and os.path.isabs(os.path.expanduser(tok)) and len(bases) < 8:
+            d = norm(tok, "/")
+            if os.path.isdir(d) and d not in bases and (in_sk(d) or path_hit(d, fset, contain=True)):
+                bases.append(d)
+    for tok, quoted in toks:
+        e = None
+        if SENS.search(tok):
+            e = judge(tok, ccwd, fset, contain=True, strict_missing=True)
+        elif VARISH.search(tok) or len(tok) > 400 or not (quoted or "/" in tok):
+            continue
+        elif os.path.isabs(os.path.expanduser(tok)):
+            tg = norm(tok, "/")
+            e = path_hit(tg, fset)
+            named = named or (quoted and os.path.isfile(tg))
+        else:
+            for b in bases:
+                tg = norm(tok, b)
+                e = e or path_hit(tg, fset)
+                named = named or (quoted and os.path.isfile(tg))
+            if not ccwd and not e and ("/" in tok or tok in fnames):   # cd 目标解析不出:相对路径按尾巴从严
+                e = tail_hit(tok, fset)
+        if e:
+            return f"内联代码写冻结件 {e}", e
+    if not named and not MODE["assign"]:
+        for b in bases:
+            if in_sk(b) and path_hit(b, fset, contain=True):
+                return f"内联代码在装着冻结件的目录 {b} 里写,认不出写的是哪个文件(从严;把文件名写成字面量)", path_hit(b, fset, contain=True)
+    return None
+
+
+PY_MOD_RO = {"py_compile", "compileall", "tokenize", "ast", "dis", "tabnanny", "pyclbr", "pydoc", "doctest", "unittest", "pytest",
+             "pdb", "timeit", "trace", "json.tool", "site", "sysconfig", "platform", "this", "venv", "pip", "http.server", "base64"}
+
+
+def py_module(rest, cwd, fset):
+    """python -m <模块> 参数(复测 D4):tarfile / zipfile 解包的目录、json.tool 的输出文件按写入判;其余模块带冻结路径参数 ⇒ 从严。"""
+    if not rest:
+        return None
+    mod, a = rest[0], rest[1:]
+    tg = []
+    if mod in ("tarfile", "zipfile"):
+        if any(x in ("-e", "--extract") for x in a):
+            pos = [x for x in a if not x.startswith("-")]
+            tg = [(pos[1] if len(pos) > 1 else ".", "d")]
+        elif any(x in ("-c", "--create") for x in a):
+            pos = [x for x in a if not x.startswith("-")]
+            tg = [(pos[0], "f")] if pos else []
+    elif mod == "json.tool":
+        pos = [x for x in a if not x.startswith("-")]
+        tg = [(pos[1], "f")] if len(pos) > 1 else []
+    elif mod in ("gzip", "shutil", "filecmp") or mod not in PY_MOD_RO:
+        tg = [(x, "f") for x in a if not x.startswith("-")]
+    for raw, kind in tg:
+        e, why = tok_judge(raw, kind, cwd, fset)
+        if e:
+            return f"python -m {mod} 写冻结件 {e}" + (f"({why})" if why else ""), e
+    return None
+
+
+def loop_values(tok, src):
+    """B293:参数里的 $名 只由一处 `for 名 in 字面量…` 绑定 ⇒ 逐个代入的列表(另加空值 = 循环没跑过);有一处说不清 ⇒ None,照旧从严。
+    名字在整条命令里(含引号、注释、heredoc)除了 $名、${名} 和那处 for 再出现一次,就当可能被重新赋值。"""
+    names = set(re.findall(r"\$\{?([A-Za-z_]\w*)\}?", tok))
+    if len(names) != 1 or MODE["links"] or re.search(r"`|\$\(|\$\{\w+[^\w}]|\$\{?[^A-Za-z_{]|\$\{[^A-Za-z_]", tok):
+        return None
+    n = names.pop()
+    t = src.replace("\\\n", "")
+    if n in os.environ or not re.search(r"[a-z]", n) or \
+            re.search(r"\b(eval|source|read|mapfile|readarray|declare|typeset|unset|getopts|IFS|trap|alias|shopt)\b|\b(printf\s+-v|local\s+-\w*n)|(^|[\s;&|(])\.\s", t):
+        return None
+    fs = re.findall(rf"\b(?:for|select)\s+{n}\s+in[ \t]+([^\n;]+)", t)
+    rest = re.sub(rf"\$\{{{n}\}}|\${n}\b|(?<!-)-{n}\b(?![-+=\[])|(?<=[\w./]/){n}\b(?![-+=\[])|\b{n}(?=[./]\w)", " ", t)
+    if len(fs) != 1 or not re.search(rf"\b(?:for|select)\s+{n}\s+in\b", strip_all_heredocs(t)) or len(re.findall(rf"\b{n}\b", rest)) != 1:
+        return None
+    ws = [re.fullmatch(r"(['\"]?)([\w.,/@%+-]+)\1", w) for w in fs[0].split()]
+    if len(ws) > 64 or not all(ws):
+        return None
+    return [re.sub(rf"\$\{{{n}\}}|\${n}\b", lambda _: w, tok) for w in [m.group(2) for m in ws] + [""]]
+
+
+def seg_frozen(s, fset, src):
+    w, v, cwd = s.words, s.verb, s.cwd
+    sk = os.path.realpath(SKILL)
+    if w and v not in READONLY and v != "ssh":
+        if not MODE["assign"]:
+            ws_canon = {fp for e, fp, isdir, seg in fset if os.path.basename(fp) == "ws-sweep"}
+            for k, x in enumerate(w):
+                b = os.path.basename(x)
+                if b == "ws-sweep" and "--frozen-accept" in w[k + 1:] and is_canon(x, cwd, ws_canon):
+                    return "ws-sweep --frozen-accept(重建冻结基线;只许用户跑)", "__never__"
+                if b == "release-smoke" and "--freeze" in w[k + 1:] and is_canon(x, cwd, set()):
+                    return "release-smoke --freeze(重算冻结 sha)", "--freeze"
+            if v in ("release", "upgrade", "rollback") and "--check" not in w[1:] and not any(x in ("-h", "--help") for x in w[1:]):
+                if "/" in w[0]:
+                    exe = resolve2(w[0], cwd)
+                    if exe is None or exe.startswith(sk + "/"):       # 只认本 skill 的(沙箱副本不算);说不清从严
+                        return f"{v} 真跑(写 releases/;--check 放行)", "releases"
+                else:
+                    exe = shutil.which(w[0])
+                    if exe and os.path.realpath(exe).startswith(sk + "/"):
+                        return f"{v} 真跑(写 releases/;--check 放行)", "releases"
+        rec = (v == "rm" and any(re.match(r"^-[a-zA-Z]*[rR]|^--recursive", x) for x in s.flags)) or \
+              (v in ("chmod", "chown", "chgrp", "chattr") and any(re.match(r"^-[a-zA-Z]*R|^--recursive", x) for x in s.flags))
+        if rec and not MODE["assign"]:
+            lv = {} if re.search(r"\$[@*#0-9]", " ".join(s.args)) else {x: loop_values(x, src) for x in s.args if "$" in x}
+            for a, lit in [(y, bool(lv.get(x))) for x in s.args for y in (lv.get(x) or [x])]:   # B293:循环变量是字面量 ⇒ 逐个判
+                xs = brace_expand(a) or ([a] if lit else None)   # B317:rm -rf /tmp/x/{a,b*} 展开后逐个判;展不开的照旧从严
+                for a in xs or [a]:
+                    e = judge_glob(a, cwd, fset, contain=True) if xs else judge(a, cwd, fset, contain=True)
+                    if e:
+                        return f"{v} -R 碰冻结件 {e}", e
+        if CODEV.match(v):
+            hit = inline_frozen(s, fset, src)
+            if hit:
+                return hit
+        elif SHELLS.match(v) and not any(re.match(r"^-[a-zA-Z]*c$", x) for x in s.flags):
+            a = s.args
+            if a and not VARISH.search(a[0]):    # 复测 D1:bash 跑同一条命令里刚写的脚本
+                sp = resolve2(a[0], cwd)
+                if sp in SCRIPTS:
+                    r = run_script(SCRIPTS[sp], cwd, fset)
+                    if r:
+                        return r
+            elif not a and s.body is None and s.prev is not None and not MODE["assign"]:
+                lo = literal_out(s.prev)
+                if lo is not None:
+                    r = bash_frozen(lo, cwd, fset, set())
+                    if r:
+                        return r
+                elif s.prev.verb in DECODERS:
+                    return "管道喂进 shell 的命令是上游解码 / 下载生成的,看不见(从严)", "(生成的代码)"
+        elif "/" in w[0] and not VARISH.search(w[0]):
+            sp = resolve2(w[0], cwd)
+            if sp in SCRIPTS:
+                r = run_script(SCRIPTS[sp], cwd, fset)
+                if r:
+                    return r
+    if MODE["assign"] and MODE["depth"] == 0:
+        return None                              # 防自批闸自己逐个看目标与内容(assign_gate)
+    for raw, kind in seg_targets(s):
+        e, why = tok_judge(raw, kind, cwd, fset)
+        if e:
+            return f"写冻结件 {e}" + (f"({why})" if why else ""), e
+    return None
+
+
+def strip_all_heredocs(cmd):
+    """去掉所有 heredoc 正文(数据与代码都去),只留命令行本身 —— 找 shell 赋值用。"""
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        ln = lines[i]
+        out.append(ln)
+        i += 1
+        for _, tag in re.findall(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", ln):
+            while i < len(lines) and lines[i].strip() != tag:
+                i += 1
+            i += 1
+    return "\n".join(out)
+
+
+def subst_vars2(cmd):
+    """同 subst_vars,另认链式赋值(SB=/x; R=$SB/bin ⇒ $R 也代入)与 $HOME;值里还剩未知变量的不代入。赋过的字面值记进 CMD_ENV。"""
+    env = {"HOME": os.path.expanduser("~")}
+    known = lambda s: re.sub(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", lambda k: env.get(k.group(1) or k.group(2), k.group(0)), s)
+    scan = strip_all_heredocs(cmd)              # 复测 V1–V4:heredoc 正文里的同名赋值不是 shell 赋值
+    scan = re.sub(r"(^|[\s;&|(])#[^\n]*", r"\1", scan)   # 复测 V5:注释
+    seen = {}
+    for m in re.finditer(r"(?:^|[;&|\s({])(?:export\s+|local\s+)?([A-Za-z_]\w*)=(\"[^\"`]*\"|'[^']*'|[^\s;&|`'\"()]+)", scan):
+        v = m.group(2)
+        v = v.strip("'") if v.startswith("'") else known(v).strip('"')
+        k = m.group(1)
+        if "$" in v or (k in seen and seen[k] != v):    # 复测 V7:同名两个不同字面值(子 shell 等)⇒ 当未知
+            env.pop(k, None)
+            seen[k] = None
+        else:
+            env[k] = seen[k] = v
+    CMD_ENV.update({k: v for k, v in env.items() if k != "HOME"})
+    return known(cmd)
+
+
+def prep(cmd, cwd):
+    """→ (代入变量后的命令, 段, 干净否)。最外层调用时清空本条命令的记录(命令替换原文、变量来源、heredoc 落盘的脚本)。"""
+    if MODE["depth"] == 0:
+        del SUBS[:]
+        APPENDS.clear()
+        DYNVARS.clear()
+        SCRIPTS.clear()
+        CMD_ENV.clear()
+        MODE["links"] = bool(re.search(r"\bln\b|\blink\b|symlink|hardlink|\bmount\b|\bcp\b[^\n;|&]*\s(?:-[a-zA-Z]*s|--symbolic-link)", cmd))
+    src = subst_vars2(re.sub(r"\$\(\s*mktemp\b[^()]*\)", "/tmp/.guard-mktemp", cmd))   # D=$(mktemp -d) ⇒ 当 /tmp 下的字面值
+    segs, clean = shell_segs(src, cwd)
+    for s in segs:                               # 复测 D1:cat > /tmp/s.py <<'E' … E 记下来,同一条命令里接着跑时照判
+        if s.body is not None and s.verb in ("cat", "tee"):
+            for t in s.redirs + (s.args if s.verb == "tee" else []):
+                p = resolve2(t, s.cwd) if not VARISH.search(t) else None
+                if p:
+                    SCRIPTS[p] = s.body
+    return src, segs, clean
+
+
+def bash_frozen(cmd, cwd, fset, toks):
+    """→ (理由, 需要的放行条目) 或 None。"""
+    MODE["depth"] += 1
+    try:
+        if MODE["depth"] == 1:
+            MODE["depth"] = 0
+            src, segs, clean = prep(cmd, cwd)
+            MODE["depth"] = 1
+        else:
+            src, segs, clean = prep(cmd, cwd)
+        if not clean:
+            return None if MODE["assign"] else bash_frozen_legacy(cmd, cwd, fset, toks)
+        for s in segs:
+            hit = seg_frozen(s, fset, src)
+            if hit:
+                return hit
+        return None
+    finally:
+        MODE["depth"] -= 1
+
+
+# ---------- B276(12-11):防自批闸按写入目标与写入内容判 ----------
+# 只拦「写入目标是某张 assignment.md,且写后的文件多出 frozen-ok: 行」或「写进 assignment.md 的内容判不出」;
+# 只读命令里同时出现 frozen-ok: 与 assignment 不拦。内容算得出的写法:Write / Edit / MultiEdit(按改后全文比)、
+# echo / printf / cat <<heredoc / cat 文件 的 > 与 >>(>> 接在原文后面比,防两步拼)、tee、sed -i(sed --sandbox 在原文上试跑)、
+# cp / mv / install / rsync / ln 从可读的源文件来;rm / truncate / touch / chmod 不添内容。其余(解释器代码、awk、perl -pi …)⇒ 判不出,拦。
+APPENDS = set()
+
+
+def assign_files(root):
+    b, out = os.path.join(root, "_beacons"), []
+    try:
+        for x in os.listdir(b):
+            if os.path.isdir(os.path.join(b, x)):
+                out.append(("assignment.md", os.path.realpath(os.path.join(b, x, "assignment.md")), False, ""))
+    except OSError:
+        pass
+    return out
+
+
+def read_text(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+
+def adds_ok_line(old, new):
+    return bool(set(frozen_ok_lines(new)) - set(frozen_ok_lines(old)))
+
+
+def edit_result(tool, inp, old):
+    if tool == "Write":
+        return inp.get("content", "")
+    t = old
+    for ed in (inp.get("edits") if tool == "MultiEdit" else [inp]) or []:
+        o, n = ed.get("old_string", ""), ed.get("new_string", "")
+        if not o:
+            return None
+        t = t.replace(o, n) if ed.get("replace_all") else t.replace(o, n, 1)
+    return t
+
+
+def assign_paths(raw, kind, cwd, afset, root):
+    """写入目标词落在哪些 assignment.md 上 → [真路径](判不出是哪张 ⇒ ["?"])。
+    v4.108 第二轮:工单按路径模式认(<根>/_beacons/*/assignment.md,不论此刻目录在不在,复测 S20);
+    多链接文件按 inode 认(复测 S17 S18);「写进目录」也认路径本身就是工单(复测 S40)。"""
+    fps = [fp for _, fp, _, _ in afset]
+    bdir = os.path.join(root, "_beacons")
+    pat = re.compile("^" + re.escape(bdir) + r"/[^/]+/assignment\.md$")
+    is_a = lambda c: bool(pat.match(c)) or c in fps or bool(same_inode(c, afset))
+    if VARISH.search(raw):
+        if tail_comps(raw) and tail_hit(raw, afset):
+            return ["?"]
+        for t in var_sources(raw):
+            for m in PATHTOK.finditer(t):
+                tok = m.group(0)
+                if VARISH.search(tok):
+                    continue
+                if judge_glob(tok, cwd, afset, kind == "d") or (cwd and is_a(norm(tok, cwd))):
+                    return ["?"]
+        return []
+    t = os.path.expanduser(raw)
+    if not os.path.isabs(t):
+        if not cwd:
+            return ["?"] if tail_hit(raw, afset) else []
+        t = os.path.join(cwd, t)
+    cands = globmod.glob(t) if re.search(r"[*?\[]", t) else []
+    cands = [os.path.realpath(c) for c in cands] or [os.path.realpath(t)]
+    out = []
+    for c in cands:
+        if is_a(c):
+            out.append(c)
+        elif kind == "d" and (c == root or c.startswith(root + "/")):   # 写进目录:只认工作区根内的(/tmp、~ 不算)
+            if bdir == c or bdir.startswith(c.rstrip("/") + "/"):
+                out += fps or ["?"]
+            elif c.startswith(bdir + "/") and c.count("/") == bdir.count("/") + 1:
+                out.append(os.path.join(c, "assignment.md"))
+    return out
+
+
+def sed_try(s, p):
+    """sed -i 在 p 的原文上试跑(--sandbox:不许 w / r / e 命令)→ 改后全文;跑不了 ⇒ None。"""
+    w = s.words[1:]
+    pos, opts = parse_opts(w, "efl", ("--expression", "--file", "--line-length"))
+    files = pos if has(opts, "-e", "-f", "--expression", "--file") else pos[1:]
+    argv, drop = [], list(files)
+    for x in w:
+        if x in drop:
+            drop.remove(x)
+            continue
+        if x.startswith("--in-place"):
+            continue
+        m = re.match(r"^-([a-zA-Z]*)i", x) if not x.startswith("--") else None
+        if m:
+            if m.group(1):
+                argv.append("-" + m.group(1))
+            continue
+        argv.append(x)
+    try:
+        r = subprocess.run(["sed", "--sandbox"] + argv + ["--", p], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+ASSIGN_HARMLESS = {"rm", "unlink", "touch", "chmod", "chown", "chgrp", "chattr", "rmdir", "shred", "truncate"}
+
+
+def assign_content(s, raw, p):
+    """→ True(不往工单添内容:删 / touch / 改权限 / 挪走)/ None(拦)。
+    v4.108 第三轮(总控令):Bash 往工单写一律拦,不再推算写进的内容 —— 引号拼接、转义、变量、编码后闸看到的与 shell 真写出的未必同一串,
+    这一层穷举测不干净;改工单走 Edit / Write 工具(新内容原样可见,只拦带放行行的)。"""
+    if p == "?" or raw in s.redirs or s.xargs is not None:
+        return None
+    if s.verb in ASSIGN_HARMLESS:
+        return True
+    if s.verb == "mv":
+        pos = parse_opts(s.words[1:], "tS")[0]
+        tdir = optv(parse_opts(s.words[1:], "tS")[1], "-t", "--target-directory")
+        if raw in (pos if tdir else pos[:-1]):
+            return True                          # 把工单(或装着它的目录)挪走:不添内容;挪入 / 改名到位另作目标判
+    return None
+
+
+DIR_MOVERS = {"mv", "cp", "rsync", "ln", "install", "rename", "scp"}
+
+
+def dir_into_place(s, raw, root):
+    """v4.108 第三轮:把目录挪入 / 改名 / 拷成 `_beacons/<线>`、`_beacons` 或其上级(可能带着一张工单到位)⇒ 拦的理由;挪走(源)不算。"""
+    if s.verb not in DIR_MOVERS or s.xargs is not None or VARISH.search(raw) or not s.cwd and not os.path.isabs(os.path.expanduser(raw)):
+        return None
+    pos, opts = parse_opts(s.words[1:], "tS")
+    tdir = optv(opts, "-t", "--target-directory")
+    if raw in (pos if tdir else pos[:-1]):
+        return None
+    c = os.path.realpath(norm(raw, s.cwd))
+    bdir = os.path.join(root, "_beacons")
+    replace = not os.path.exists(c) or has(opts, "-T", "--no-target-directory")   # 已存在的目录且无 -T:是挪 / 拷进去,另按展开后的路径判
+    under = os.path.dirname(c) == bdir and not re.search(r"\.[A-Za-z0-9]+$", c) and not os.path.isfile(c) and replace
+    if ((c == bdir or bdir.startswith(c.rstrip("/") + "/")) and not os.path.exists(c)) or under:   # 已存在的目录:挪 / 拷进去,另按展开后的路径判
+        return (f"Bash 把目录挪入 / 改名 / 拷到 `{c}`,可能带着工单到位,一律拦(v4.108 起)。"
+                f"改 state:用 Edit 工具把第 1 行改成 `state: delivered <日期> · <交付物路径>`;别的改动也用 Edit / Write 工具")
+    return None
+
+
+def assign_gate(tool, inp, cwd, root):
+    """→ 拦的理由 / None。"""
+    afset = assign_files(root)
+    if tool in ("Write", "Edit", "MultiEdit"):
+        p = norm(inp.get("file_path", ""), cwd) if inp.get("file_path") else ""
+        if p not in [fp for _, fp, _, _ in afset] and os.path.basename(p) != "assignment.md":
+            return None
+        old = read_text(p)
+        new = edit_result(tool, inp, old)
+        return None if new is not None and not adds_ok_line(old, new) else f"改 {p} 会多出 `frozen-ok:` 行"
+    if tool != "Bash":
+        return None
+    cmd = inp.get("command", "")
+    MODE["assign"] = True
+    try:
+        src, segs, clean = prep(cmd, cwd)
+        if not clean:
+            return "命令切不干净,判不出是否往工单写放行行(用 Edit / Write 工具改工单)" if "frozen" in cmd and re.search(r"assign|_beacons", cmd) else None
+        for s in segs:
+            for raw, kind in seg_targets(s):
+                bad = dir_into_place(s, raw, root)
+                if bad:
+                    return bad
+                for p in assign_paths(raw, kind, s.cwd, afset, root):
+                    new = assign_content(s, raw, p)
+                    if new is None:
+                        return (f"Bash 往工单 {p if p != '?' else raw} 写一律拦(新建 / 覆盖 / 追加 / 挪入 / 链入,v4.108 起)。"
+                                f"改 state:用 Edit 工具把第 1 行改成 `state: delivered <日期> · <交付物路径>`;别的改动也用 Edit / Write 工具,不用 sed / 重定向")
+                    if new is not True and adds_ok_line(read_text(p), new):
+                        return f"往工单 {p} 写进 `frozen-ok:` 行"
+            near = re.search(r"assign|_beacons", s.text + (s.body or "")) or (s.cwd and "/_beacons" in s.cwd)
+            r = seg_frozen(s, afset, src) if near else None   # 解释器代码 / bash 跑脚本 里写工单
+            if r:
+                return f"内联代码 / 脚本往工单写({r[0]};用 Edit / Write 工具改工单)"
+        return None
+    finally:
+        MODE["assign"] = False
+
+
+def bash_claim_targets(cmd, cwd):
+    """B277(12-11):写权闸的 Bash 写入目标按段跟 cd / pushd / 子 shell 解析(与冻结闸同一套 shell_segs);cd 目标算不出 ⇒ None(从严)。"""
+    src, segs, clean = prep(cmd, cwd)
+    if not clean:
+        return [norm(x, cwd) for x in bash_targets(cmd)]
+    out = []
+    for s in segs:
+        for raw, kind in seg_targets(s):
+            if VARISH.search(raw):
+                continue
+            t = os.path.expanduser(raw)
+            if not os.path.isabs(t):
+                if not s.cwd:
+                    out.append(None)
+                    continue
+                t = os.path.join(s.cwd, t)
+            ms = globmod.glob(t) if re.search(r"[*?\[]", t) else []
+            out += [os.path.realpath(m) for m in ms] or [os.path.realpath(t)]
+    return out
+
+
+def deny(why):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": why}}, ensure_ascii=False))
+
+
+GUARD_BUDGET = float(os.environ.get("CS_GUARD_BUDGET", "3"))   # v4.108 第三轮:单条命令分析上限(秒)
+SEEN = {}
+
+
+class GuardTimeout(Exception):
+    pass
+
+
+def on_budget(signum, frame):
+    raise GuardTimeout()
+
+
+def budget_fallback():
+    """分析超时兜底:命令里带冻结路径 / 正本路径 / 工单路径字样 ⇒ 拦,否则放。"""
+    tool, inp, role = SEEN.get("tool"), SEEN.get("inp") or {}, SEEN.get("role")
+    if tool not in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return
+    text = json.dumps(inp, ensure_ascii=False)
+    words = ["controller-staff/reference", SKILL + "/reference"] + [fp for _, fp, _, _ in SEEN.get("fset", [])]
+    words += [e for e, _, _, _ in SEEN.get("fset", []) if "/" in e]
+    hitw = next((w for w in words if w and w in text), None)
+    if not hitw and role != "controller" and "assignment" in text:
+        hitw = "assignment"
+    if hitw:
+        deny(f"guard-claim:分析超时兜底 —— 这条命令守卫 {GUARD_BUDGET:g} s 内判不完,且带 `{hitw}` 字样,从严拦(B140-b · v4.108)。"
+             f"拆成几条短命令,或先用 Write 工具落盘脚本再跑 ⇒ 仍拦就停,报总控。")
+
+
+def fault_fallback():
+    """B280:守卫自己出错 ⇒ 不再整条放行。只对碰得到冻结件 / 工单的从严(全拦会在守卫有 bug 时锁死所有线);
+    本线工单有放行行的照放(修守卫的人不能被坏守卫锁在外面)。"""
+    tool, inp = SEEN.get("tool"), SEEN.get("inp") or {}
+    if tool not in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return
+    cwd = SEEN.get("cwd") or os.getcwd()
+    loc = locate(cwd)
+    if not loc:
+        return
+    root, role = loc
+    if frozen_ok(root, role):
+        return
+    text = str(inp.get("command") or inp.get("file_path") or inp.get("notebook_path") or "")
+    text += "\n" + re.sub(r"""(['"])\s*\+?\s*(['"])""", "", text)       # 'guard-' + 'claim' 先并起来
+    words = ["controller-staff/reference", "controller-staff/releases", "skills/boot/SKILL.md", "skills/save/SKILL.md"]
+    words += [w for e, fp, _, _ in frozen_set() for w in (fp, e.split("@")[0]) if "/" in w]
+    words += ["assignment.md", "assign"] if role != "controller" else []
+    m = SENS.search(text)
+    hitw = next((w for w in words if w in text), None) or (m and m.group(0))
+    if not hitw and (os.path.realpath(cwd) + "/").startswith(SKILL + "/"):
+        hitw = "工作目录在 skill 里"
+    if hitw:
+        deny(f"guard-claim:守卫自己出错,判不了这条命令,且它带 `{hitw}` 字样,从严拦(B280;错误已记日志)。"
+             f"把命令拆短 / 去掉特殊字符再试,读文件用 Read、改文件用 Edit ⇒ 仍拦就停,报总控。")
+
+
+def main(data=None):
+    data = json.load(sys.stdin) if data is None else data
+    cwd = data.get("cwd") or os.getcwd()
+    loc = locate(cwd)
+    if not loc:
+        return
+    root, role = loc
+    tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
+    SEEN.update(tool=tool, inp=inp, role=role)
+    if tool in ("Write", "Edit", "MultiEdit"):
+        targets = [inp.get("file_path", "")]
+    elif tool == "NotebookEdit":
+        targets = [inp.get("notebook_path", "")]
+    elif tool == "Bash":
+        targets = None                           # 写权闸的目标在后面按段算(B277)
+    else:
+        return
+    # ① 冻结(所有角色)
+    fset, toks = frozen_set(), frozen_ok(root, role)
+    SEEN["fset"] = fset
+    if os.environ.get("CS_HOOK_FAULT") == "guard-claim":
+        raise RuntimeError("故意出错(CS_HOOK_FAULT 测试钩子)")
+    stop = "⇒ 停,报总控。"
+    if role != "controller":
+        why = assign_gate(tool, inp, cwd, root)
+        if why:
+            if why.startswith("Bash "):            # v4.108 第三轮:Bash 写工单一律拦,理由给做法,换 Edit 即可,不必停
+                deny(f"guard-claim:`{role}` 线不许用 Bash 写工单(B276 · v4.108):{why}。换 Edit 工具照做即可,不用报总控。")
+            elif why.startswith("内联代码") and "frozen-ok" not in json.dumps(inp, ensure_ascii=False):   # B281 · B323 ①:没写放行行就不说它写了
+                deny(f"guard-claim:用内联脚本改工单被拦({why})。改 state 行用 Edit 工具,不要转请总控。")
+            else:
+                deny(f"guard-claim:`{role}` 线不许往工单里写 `frozen-ok:`(放行口只由总控按用户点名写;B140-b · B276):{why}{stop}")
+            return
+    if tool == "Bash":
+        hit = bash_frozen(inp.get("command", ""), cwd, fset, toks)
+        if hit and not ok_for(hit[1], toks):
+            deny(f"guard-claim:冻结件禁写 —— {hit[0]}(B140-b,对所有线生效;清单 {SKILL}/reference/frozen.txt){stop}")
+            return
+    else:
+        for raw in filter(None, targets):
+            e = frozen_hit(tool, inp, norm(raw, cwd), fset)
+            if e and not ok_for(e, toks):
+                deny(f"guard-claim:`{e}` 是冻结件,禁写(B140-b,对所有线生效;清单 {SKILL}/reference/frozen.txt){stop}")
+                return
+    # ② 写权
+    c = claims(root)
+    if c is None or role not in c:
+        return
+    if tool == "Bash":
+        tgs = bash_claim_targets(inp.get("command", ""), cwd)
+        if None in tgs and "*" not in c[role]:
+            deny(f"guard-claim:`{role}` 线的写权是 {' '.join(c[role])},这条命令 cd 到算不出的目录后用相对路径写,判不出写到哪(B277,从严)。"
+                 f"把目标写成绝对路径,或报总控。")
+            return
+        targets = [t for t in tgs if t]
+    for raw in filter(None, targets):
+        tg = norm(raw, cwd)
+        if not allowed(tg, root, role, c[role]):
+            deny(f"guard-claim:`{role}` 线的写权是 {' '.join(c[role])}(外加 {os.path.relpath(ROLE_DIRS.get((root, role), os.path.join(root, role)), root)}/、_beacons/{role}/、流水、story/{role}.md),"
+                 f"`{tg}` 不在其中。要写就报总控改派或请示;写权正本 = {root}/_beacons/controller.md 的 claims 块。")
+            return
+
+
+if __name__ == "__main__":
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        for k in ("command", "file_path", "notebook_path"):
+            if isinstance((data.get("tool_input") or {}).get(k), str):
+                data["tool_input"][k] = clean(data["tool_input"][k])
+        SEEN.update(tool=data.get("tool_name"), inp=data.get("tool_input") or {}, cwd=data.get("cwd"))
+        if GUARD_BUDGET > 0 and hasattr(signal, "setitimer"):
+            signal.signal(signal.SIGALRM, on_budget)
+            signal.setitimer(signal.ITIMER_REAL, GUARD_BUDGET)
+        try:
+            main(data)
+        finally:
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+    except GuardTimeout:
+        budget_fallback()
+    except Exception:
+        errlog(traceback.format_exc().strip().replace("\n", " | "))
+        try:
+            fault_fallback()
+        except Exception:
+            errlog("fault_fallback 也出错:" + traceback.format_exc().strip().replace("\n", " | "))
+    sys.exit(0)

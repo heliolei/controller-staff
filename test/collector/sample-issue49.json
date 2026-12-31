@@ -1,0 +1,94 @@
+{
+ "source": "constructed from #49: pane %45 bash 63637 -> line3 claude 128038 -> claude daemon 1068508 -> bg-pty-host 1529682 -> background 1529701 (controller-staff)",
+ "agents": [
+  {
+   "pid": 128038,
+   "name": "issue230-omega-0p1",
+   "cwd": "/Users/demo/workspace/web-app/line3",
+   "sessionId": "s-line3",
+   "status": "idle",
+   "kind": "interactive",
+   "startedAt": 1000
+  },
+  {
+   "pid": 1529701,
+   "name": "controller-staff (3)",
+   "cwd": "/Users/demo/work/controller-staff",
+   "sessionId": "3c17a456-bg",
+   "status": "idle",
+   "kind": "background",
+   "startedAt": 3000,
+   "id": "3c17a456"
+  }
+ ],
+ "panes": [
+  [
+   "web-app",
+   "1",
+   "%45",
+   "63637",
+   "bash"
+  ],
+  [
+   "controller-staff",
+   "3",
+   "%46",
+   "70000",
+   "bash"
+  ]
+ ],
+ "proc": {
+  "ppid": {
+   "50": 1,
+   "63637": 50,
+   "128038": 63637,
+   "1068508": 128038,
+   "1529682": 1068508,
+   "1529701": 1529682,
+   "70000": 50
+  },
+  "exe": {
+   "128038": "/Users/demo/.local/share/claude/versions/2.1.300",
+   "1068508": "/Users/demo/.local/share/claude/versions/2.1.300",
+   "1529701": "/Users/demo/.local/share/claude/versions/2.1.300"
+  },
+  "cmdline": {
+   "128038": [
+    "claude"
+   ],
+   "1068508": [
+    "claude",
+    "daemon",
+    "run",
+    "--origin",
+    "transient"
+   ],
+   "1529701": [
+    "claude"
+   ]
+  },
+  "cwd": {},
+  "start": {}
+ },
+ "sessions": {},
+ "expected": [
+  {
+   "pid": 128038,
+   "name": "issue230-omega-0p1",
+   "sid": "s-line3",
+   "status": "idle",
+   "cwd": "/Users/demo/workspace/web-app/line3",
+   "target": "web-app:1.%45",
+   "front": null
+  },
+  {
+   "pid": 1529701,
+   "name": "controller-staff (3)",
+   "sid": "3c17a456-bg",
+   "status": "idle",
+   "cwd": "/Users/demo/work/controller-staff",
+   "target": null,
+   "front": null
+  }
+ ]
+}

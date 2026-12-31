@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Controller-Staff Board
+Comment=Board of the controller-staff workspaces: lines, work orders, rulings, terminals
+Exec=csb-board
+Icon=controller-staff-board
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=controller-staff-board

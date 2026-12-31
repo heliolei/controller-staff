@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>stand-in board</title>
+<!-- A stand-in for app.html in the matrix tests (test/matrix.js): a Chat-like textarea with app.html's paste rule, a
+     drop zone, and one terminal frame from the test ttyd on the next port, placed like app.html's #frames. -->
+<style>body{margin:0;background:#121211;color:#e8e6e1;font:13px system-ui} #drag{height:28px;background:#222}
+#side{position:absolute;left:0;top:28px;width:220px;bottom:0;background:#1a1a19} #chat{position:absolute;left:10px;top:40px;width:200px;height:120px}
+#frames{position:absolute;left:220px;top:28px;right:0;bottom:0} #frames iframe{position:absolute;inset:0;width:100%;height:100%;border:0}</style>
+<div id=drag></div><div id=side><textarea id=chat></textarea><a id=ext href="https://example.com/link-blank" target=_blank>ext</a>
+<a id=self href="https://example.com/link-self">self</a><a id=board href="/app.html#second" target=_blank>board</a></div>
+<div id=frames></div>
+<script>
+window.R=[]; window.LOADID=Math.random();
+const L=x=>{ R.push(x); };
+const ta=document.getElementById('chat');
+ta.onpaste=e=>{ const c=e.clipboardData; L({ev:'paste',where:'top',types:[...c.types],files:[...c.files].map(f=>f.type+':'+f.size),text:c.getData('text/plain')}); };
+ta.ondrop=e=>{ L({ev:'drop',where:'top',files:[...e.dataTransfer.files].map(f=>f.name)}); e.preventDefault(); };
+ta.ondragover=e=>e.preventDefault();
+const z=(location.hash.match(/z=([\d.]+)/)||[])[1];
+if(!/noframe/.test(location.hash)){ const f=document.createElement('iframe'); f.id='f'; if(z) f.style.zoom=z;
+  f.src='http://127.0.0.1:'+(+location.port+1)+'/'; document.getElementById('frames').appendChild(f); }
+</script>

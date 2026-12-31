@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/skills/controller-staff/reference/bin/reanchor",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "auto|manual",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/skills/controller-staff/reference/bin/compact-mark",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

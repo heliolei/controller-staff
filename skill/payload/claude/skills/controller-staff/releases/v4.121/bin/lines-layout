@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# lines-layout —— 让一个区的**新线**工位落到 <根>/lines/<角色>/,根目录不再每开一线多一个目录(B214 第二步,2026-11-20)。
+#
+# 用法:
+#   lines-layout --enable <根> [--dry-run]     开启:写 <根>/_beacons/roles.tsv(首行 `# layout: lines` + 现有每条线照**现在的目录**登记一行)+ 建空的 <根>/lines/
+#   lines-layout --add <根> <角色> [--dry-run]  登记一条新线:建 <根>/lines/<角色>/(lines/ 不在就一起建)、表里追一行(分支线不用它,branch-line 自己做;信标 / 工单照旧由 dispatch 等建)
+#                  角色名规矩与 promote --role 同一份(_lines.sh 的 cs_role_ok;以 line 开头的许,B219-②)
+#   lines-layout --status <根>                 只读:开没开、表里几条线、各在哪
+#   lines-layout --move <根> <角色> [--dry-run] [--sid <会话 id>] [--accept-results]   旧线换工位:<根>/<角色>/ → <根>/lines/<角色>/(B214 第三步;详见下面「换工位」)
+#   lines-layout --move-back <根> <角色> [--dry-run] [--sid <id>] [--accept-results]   换回去:<根>/lines/<角色>/ → <根>/<角色>/(同一套闸与步骤,方向相反)
+#   lines-layout --rename-container <根> [--back] [--dry-run]   老区整区换容器名:<根>/lines/ → <根>/_lines/(B222;--back 反向;详见下面「换容器名」)
+#   (上面写的 lines/ 都指「容器目录」:名字由 roles.tsv 表头 `# lines-dir: <名>` 定,没这行 = lines;新区 promote / --enable 写 _lines。取名只问 _lines.sh,B222)
+#
+# 做什么 / 不做什么:
+#   · 不搬任何目录:旧线留在原地、cwd 不变(对话记录 / memory / --resume 不受影响);有活会话也可以跑。
+#   · 表里**不写 controller 行**:总控 = 根(只认精确匹配),由 sessions-here / boot-report / boot-cost 自己补;写了的话根下所有目录都会被认成总控(方案 §3a)。
+#   · 开启后角色解析从「根下第一段」换成「查表」,旧线结果相同;新线(branch-line、--add)落 lines/。位置只有一处出处:`sessions-here --new-dir <角色>`。
+#   · 已有表式 roles.tsv 的区(B247):去掉 controller(= 根)行、加表头,其余行与行序不动,改前副本进 _beacons/archive/;controller 行不指着根(worktree 形态)或有格式不合的行 ⇒ 拒(退出 3)。
+#   · 版本闸:该区 _beacons/bin/sessions-here(= 它钉的那一版)不认「没有 controller 行的表」⇒ --enable 拒(退出 5)并提示先 upgrade;判法 = 拿它对一张临时空表现跑 `--dir controller`。
+#   · 关掉:该区 lines/ 下的线先关(line-close)→ 删 _beacons/roles.tsv ⇒ 回到相对式(旧线从没动过)。本工具不提供「一键关」。
+#   · 壳仓可见闸(B224;--enable 与 --add):根在 git 仓里 ⇒ 开线前拿几个探针文件(CLAUDE.md · notes/x.md · 无扩展名 · .txt .json .py)问 `git check-ignore --no-index`:
+#     新工位下会被 git 看见、而**表里现有每条线的工位下同名探针都被忽略**的 ⇒ 拒(退出 6,零改动)并打印该往 .gitignore 加的那一行;⛔ 不替实例改 .gitignore。
+#     现有工位下也看得见的(白名单式壳仓:工位文件本来就被跟踪)⇒ 一致,放行。表里一条线都没有 ⇒ 拿根下一个不存在的目录名探:无扩展名文件被忽略 = 白名单式,放行;否则照拒。
+# 换工位(--move / --move-back;只做编排,搬目录与对话分区改名一律调同目录的 reorg,不另写一套):
+#   前提:该区已开 lines 布局、角色在表里恰一行、线已退出(先 `line-close <角色> --for-move`,常驻线再加 --force;--for-move = 临时关,分支线不在父线信标里标「已收」,B216;⛔ 不 kill)。
+#   1 登记:会话 id(= 该工位对话分区里最新的一份 UUID 形记录;没有再取最新的、不以 _ 开头的一份 —— `_subagent-timestamps` 之类绝不算,B221;--sid 可点名)· cwd · 会话名(记录里最后一次命名,没有则角色名)→ 当天流水一行
+#   2 四道闸,任何一道不过 ⇒ 全列出、退出 6、磁盘零改动:
+#     ① 有活会话的 cwd 在工位里(sessions-here 花名册 + reorg 自己扫 /proc 两层)② 目标目录或目标对话分区已存在
+#     ③ 工位里有 git worktree(里面有 linked worktree,或里面有带 worktree 的主仓;深度 ≤4)—— **工位本身是 linked worktree 的除外**,见下「worktree 工位」
+#     ④ 大件:工位合计 ≥ LINES_MOVE_BIG_MB(20)MB,只报大小与最大几项,不动
+#     另拒:工位是符号链接 / 与根不在同一文件系统(只做同文件系统内改名)。
+#   worktree 工位(B220;工位的 .git 是文件、指向某主仓的 .git/worktrees/<id>):可以换,搬法仍是 reorg 改名 + `git worktree repair`(两头指针一起修)。
+#     另拒并点名:locked · 主仓找不到 / 两头指针对不上 / 主仓是 bare / .git 写相对路径 · 工位里还有嵌套 .git(仓 / worktree / 子模块)或 .gitmodules。
+#     大件闸改按 **git 跟踪外**的内容计(git ls-files -o,含已忽略),构建产物(.pkgimage build dist target node_modules __pycache__ .venv …)不计;
+#     跟踪外里**像算例 / 结果**的(路径段 results / outputs / runs / cases / calc* / pilot_* / fields / data / jobs …,或含 .h5 .vtk .vtu .pvd .xdmf .npy .odb … 文件)
+#     一律点名拒(只报不动),人看过确认是可再生成的(如回归测试输出)才加 --accept-results 放行。
+#     搬前快照 HEAD · 分支 · stash list · git status --porcelain --ignored · 主仓 worktree prune --dry-run;搬后逐项比、`git worktree list` 须指新路径;
+#     任何一项不同(或 reorg 中途失败)⇒ 自动退回(undo.sh + 在旧位置 worktree repair)、复核回到原样、表不改,退出 7。
+#   3 搬:`reorg <表> --apply --no-compat-link --partitions-by-cwd` —— 目录改名、~/.claude.json 键、~/.claude/projects 分区目录(对话记录与 memory 跟过去)、
+#     memory 里写的旧路径;**旧路径不留软链**(留了根上还是多一项)。状态目录(MOVE-LOG.tsv、undo.sh、memory 备份、reopen.sh)在
+#     ${LINES_MOVE_STATE:-~/.local/state/controller-staff/moves}/<区>-<角色>-<时刻>/,不落在工作区里。
+#   4 改表:roles.tsv 该角色那一行换成新目录;核 `sessions-here --dir <角色>` = 新目录。
+#   5 接回:**只打印、不代开** —— 命令写进状态目录的 reopen.sh 并打印:在新工位 `claude --resume <id>` 开回**同名** tmux 会话(参数同 dispatch 给用户的那条:
+#     line-hold、bypass、--name、--settings)。不代开的理由:续接是否成功要人看一眼最后一条对话;开线参数的正本在 dispatch,这里只照抄不演化。
+#   6 指针:列出 CLAUDE.md / 信标里还写着旧路径的行(check-pointers),逐条改是该区总控的事。
+#   工位目录已被关线删掉(空工位)⇒ 只改对话分区与表,新工位建空目录。--dry-run:打印登记、reorg 计划、将改的表行与接回命令,磁盘零改动。
+#   退:--move-back(任何时候;memory 里的路径也换回)或刚换完时状态目录里的 undo.sh(逐步逆序;表那一行另改回)。
+# 换容器名(--rename-container,B222;用户 11-21 裁「_lines」):整区一次把 <根>/lines/ 改名为 <根>/_lines/,不是逐线搬 ⇒ 一个区里不会同时有两个容器。
+#   前提:已开 lines 布局;表头没有 lines-dir 行(或写的是 lines);该区钉的 sessions-here 认 `# lines-dir:`(v4.71 起;不认 ⇒ 退出 5,先 upgrade)。
+#   四道闸,任何一道不过 ⇒ 全列出、退出 6、整区零改动:
+#     ① 容器下有活会话的线(按表逐条问 sessions-here + reorg 扫 /proc)⇒ 点名,先 line-close --for-move,换完按 reopen.sh 原 sid 接回
+#     ② 壳仓可见闸(B225 起;原「忽略闸」):根在 git 仓里 ⇒ 容器下 git 看得见的文件(被跟踪 / 未跟踪未忽略)按相对路径算一个集合,
+#        预测换名后在新容器下这个集合不变 —— 换名后会露出来(原被忽略)或会被忽略掉(原可见 / 被跟踪)的都点名拒;
+#        容器原来整个被忽略、新名盖不住 ⇒ 另打印该加的那一行。⛔ 本工具不替实例改 .gitignore。白名单式壳仓(容器下有被跟踪文件)照常能换。
+#     ③ <根>/_lines 已存在 / 目标对话分区已存在 ④ 容器与根不在同一文件系统(只做改名)/ 容器是符号链接
+#     另:工位的 git 形态与 --move 同一套(worktree 工位的指针 / 锁 / 嵌套 / 子模块;非 worktree 工位里含 worktree ⇒ 拒)。不设大件闸:同盘改名,不复制。
+#   搬:`reorg <根>/lines → <根>/_lines --no-compat-link --partitions-by-cwd`(目录、~/.claude.json 键、各线对话分区、memory 里的旧路径、worktree 两头 repair)
+#   核:每个 worktree 工位搬前搬后 HEAD · 分支 · stash · status --ignored 逐项比 + 主仓 worktree list 指新路径 + prune 干跑同搬前;
+#       壳仓按相对路径对拍(B225):搬前旧容器下 git 可见文件的「相对路径 + 内容」集合 = 搬后新容器下的集合(被跟踪的显示为旧路径 D / 新路径 ??,
+#       是正常的改名,不算不同)。任一不同 ⇒ 自动退回(undo.sh + 旧位置 worktree repair)并列出差集,表不改,退出 7。换完打印壳仓里显示为改名的文件数;不替你 git add。
+#   改表:容器下各行的路径换前缀,表头写 / 删 `# lines-dir:`;逐条核 sessions-here --dir。接回:各线一条,写进状态目录 reopen.sh(只打印、不代开)。
+#   容器不在(线都关了、工位删空)⇒ 只改对话分区与表。--back:反方向,表头的 lines-dir 行删掉(= lines)。
+# 退出码:0 成功 / 已开启 / 已在目标位置 / 已换过名 / dry-run · 2 用法 · 3 已有别的 roles.tsv / 撞名 / 没开布局 / 表里不是可换的行 · 4 不是工作区 · 5 sessions-here 自检没过
+#        · 6 换工位的闸 / --enable --add 的壳仓可见闸没过(零改动)· 7 reorg 中途失败(已做的步骤在状态目录的 MOVE-LOG.tsv,逆序还原 undo.sh;表没改;worktree 工位已自动退回,或搬后核对没过已自动退回)
+set -u
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P)
+die() { local c=$1; shift; echo "lines-layout: $*" >&2; exit "$c"; }
+. "$B/_lines.sh" || die 5 "缺 _lines.sh(容器目录名;应与本脚本同目录)"   # B222
+. "$B/_platform.sh" || die 5 "缺平台小层 _platform.sh(应与本脚本同目录)"   # v4.121:cs_tmux_fmt
+usage() { sed -n '2,/^set -u$/p' "$0" | grep '^#' | cut -c3- >&2; exit 2; }
+CMD=""; DRY=0; POS=(); SID_ARG=""; ACCEPT_RES=0; BACK=0
+while (( $# )); do case $1 in
+  --enable|--add|--status|--move|--move-back|--rename-container) [[ -z $CMD ]] || usage; CMD=${1#--} ;;
+  --back) BACK=1 ;;
+  --sid) [[ $# -ge 2 ]] || usage; SID_ARG=$2; shift ;;
+  --accept-results) ACCEPT_RES=1 ;;
+  --dry-run) DRY=1 ;; -h|--help) usage ;; -*) usage ;; *) POS+=("$1") ;; esac; shift; done
+[[ -n $CMD && ${#POS[@]} -ge 1 ]] || usage
+[[ -d ${POS[0]}/_beacons ]] || die 4 "${POS[0]} 不是工作区根(没有 _beacons/)"
+ROOT=$(cd "${POS[0]}" && pwd); BD=$ROOT/_beacons; TSV=$BD/roles.tsv
+LN=$(cs_lines_name "$TSV"); LD=$ROOT/$LN   # B222:容器目录名与路径(表头 lines-dir;没有 = lines)
+(( ! BACK )) || [[ $CMD == rename-container ]] || usage
+is_on() { [[ -f $TSV ]] && grep -qE '^#[[:space:]]*layout:[[:space:]]*lines[[:space:]]*$' "$TSV"; }
+log() { local f; f=$BD/log-$(date +%F).md; [[ -f $f ]] || printf '# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n' "$(date +%F)" > "$f"
+  printf -- '- %s · 事件 · lines-layout · %s\n' "$(date +%H:%M)" "$1" >> "$f"; }
+
+# ---- worktree 工位(B220)----
+# 路径段像构建产物 ⇒ 不计体积;像算例 / 结果 ⇒ 点名拒(--accept-results 放行)。判不准的落「其余」,计体积。
+WT_BUILD_RE='^(\.pkgimage|build|_build|dist|target|node_modules|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.cache|\.ipynb_checkpoints|\.tox|.+\.egg-info)$'
+WT_RES_RE='^(results?|outputs?|runs?|cases?|calc|calcs|calculations?|pilot_.*|fields?|data|jobs?|sims?|simulations?|scratch)$'
+WT_RES_EXT='h5|hdf5|vtk|vtu|vtr|vts|vtm|pvd|pvtu|xdmf|xmf|nc|odb|npy|npz|mat|frd|rst'
+WTGD=""; WTMAIN=""; WT_BEFORE=""; WT_PRUNE0=""; WT_NOTE=""; RB=""
+wt_shape() {  # <工位> → 往 REF 里加拒绝项;设 WTGD(主仓里的 .git/worktrees/<id>)、WTMAIN(主仓工作树);返回 1 = 指针都不对,后面不必再看
+  local d=$1 raw gl lst p
+  raw=$(sed -n '1s/^gitdir: *//p' "$d/.git")
+  [[ $raw == /* ]] || { REF+=("③ worktree 工位的 .git 写的是相对路径($raw)⇒ 不在支持范围,不换"); return 1; }
+  WTGD=$raw
+  [[ -d $WTGD ]] || { REF+=("③ 主仓找不到:$d/.git 指向 $WTGD,该目录不在 ⇒ 不换(先人工 git worktree repair / prune)"); return 1; }
+  [[ $WTGD == */.git/worktrees/* ]] || REF+=("③ 主仓的 git 目录不在「<主仓>/.git」($WTGD;separate-git-dir?)⇒ 不在支持范围,不换")
+  gl=$(head -1 "$WTGD/gitdir" 2>/dev/null)
+  [[ -n $gl && $(readlink -f "$gl") == "$(readlink -f "$d/.git")" ]] || REF+=("③ 两头指针对不上:$WTGD/gitdir 写的是「${gl:-空}」,不是 $d/.git ⇒ 不换(先人工 repair)")
+  [[ ! -e $WTGD/locked ]] || REF+=("③ worktree 被锁(locked$( [[ -s $WTGD/locked ]] && echo ":$(head -c 120 "$WTGD/locked" | tr '\n' ' ')"))⇒ 不换;确认没人在用后 git worktree unlock 再来")
+  lst=$(cd "$d" && GIT_OPTIONAL_LOCKS=0 git worktree list --porcelain 2>/dev/null) || { REF+=("③ 在工位里 git worktree list 跑不动(主仓坏了?)⇒ 不换"); return 1; }
+  WTMAIN=$(sed -n '1s/^worktree //p' <<<"$lst")
+  sed -n '2p' <<<"$lst" | grep -qx bare && REF+=("③ 主仓是 bare($WTMAIN)⇒ 不在支持范围,不换")
+  [[ -n $WTMAIN && -d $WTMAIN ]] || REF+=("③ 主仓找不到(worktree list 首行「$WTMAIN」不在)⇒ 不换")
+  while IFS= read -r p; do REF+=("③ 嵌套:worktree 工位里还有 ${p#"$d"/}(嵌套仓 / worktree / 子模块)⇒ 不换"); done < <(find "$d" -mindepth 2 -maxdepth 6 -name .git 2>/dev/null | head -5)
+  [[ ! -e $d/.gitmodules && ! -d $WTGD/modules ]] || REF+=("③ 子模块:工位里有 .gitmodules 或 $WTGD/modules ⇒ 不换")
+  return 0; }
+wt_gates() {  # 往 REF 里加拒绝项;设 WTGD、WTMAIN(wt_shape)、WT_NOTE
+  local p kb cls seg hit bk=0 ok=0 rk=0 s; local -a RES=() OTH=() segs
+  wt_shape "$OLD" || return
+  while IFS= read -r -d '' p; do
+    kb=$(du -sk -- "$OLD/$p" 2>/dev/null | cut -f1); kb=${kb:-0}; cls=other
+    IFS=/ read -ra segs <<<"${p%/}"
+    for seg in "${segs[@]}"; do [[ $seg =~ $WT_BUILD_RE ]] && { cls=build; break; }; done
+    if [[ $cls == other ]]; then
+      for seg in "${segs[@]}"; do [[ $seg =~ $WT_RES_RE ]] && { cls=res; break; }; done
+      if [[ $cls == other ]]; then
+        if [[ -d $OLD/$p ]]; then   # 整个没跟踪的目录被 --directory 收成一项 ⇒ 往里看:下级目录名像结果,或含结果类文件
+          hit=$(find "$OLD/$p" -regextype posix-extended \( -type d -regex ".*/${WT_RES_RE:1:${#WT_RES_RE}-2}" -o -type f -iregex ".*\.($WT_RES_EXT)" \) -print -quit 2>/dev/null)
+          [[ -z $hit ]] || { cls=res; p="$p(内含 ${hit#"$OLD"/})"; }
+        else [[ ${p,,} =~ \.($WT_RES_EXT)$ ]] && cls=res; fi
+      fi
+    fi
+    case $cls in build) bk=$((bk + kb)) ;; res) rk=$((rk + kb)); RES+=("$kb"$'\t'"$p") ;; *) ok=$((ok + kb)); OTH+=("$kb"$'\t'"$p") ;; esac
+  done < <(cd "$OLD" && GIT_OPTIONAL_LOCKS=0 git ls-files -o --directory -z 2>/dev/null)
+  BIG=${LINES_MOVE_BIG_MB:-20}
+  top() { printf '%s\n' "$@" | sort -rn | head -6 | awk -F'\t' '{ printf "%s %.1f MB · ", $2, $1 / 1024 }'; }
+  (( ok + rk < BIG * 1024 )) || REF+=("④ 大件:worktree 工位 git 跟踪外 $(( (ok + rk) / 1024 )) MB ≥ ${BIG} MB(构建产物 $((bk / 1024)) MB 不计),不动。最大几项:$(top "${RES[@]}" "${OTH[@]}")")
+  if (( ${#RES[@]} )); then s=$(top "${RES[@]}")
+    if (( ACCEPT_RES )); then WT_NOTE="像算例 / 结果的 ${#RES[@]} 项 $(awk -v k=$rk 'BEGIN { printf "%.1f", k / 1024 }') MB 由 --accept-results 放行(一起搬):$s"
+    else REF+=("④ 像算例 / 结果(git 跟踪外,只报不动)${#RES[@]} 项 $(awk -v k=$rk 'BEGIN { printf "%.1f", k / 1024 }') MB:$s⇒ 看过确认是可再生成的(如回归测试输出)再加 --accept-results"); fi; fi
+  WT_NOTE="worktree 工位(主仓 $WTMAIN · $(cd "$OLD" && git symbolic-ref -q --short HEAD || echo detached))· 跟踪外 $(( (ok + rk) / 1024 )) MB(构建产物 $((bk / 1024)) MB 不计)${WT_NOTE:+ · $WT_NOTE}"
+}
+wt_snap() {  # <工位> → 快照:HEAD · 分支 · stash list · status --porcelain --ignored(GIT_OPTIONAL_LOCKS=0,不刷 index);git 跑不动 ⇒ 非 0
+  local h b st ss
+  h=$(cd "$1" && GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD 2>/dev/null) || return 1
+  b=$(cd "$1" && git symbolic-ref -q HEAD) || b=detached
+  st=$(cd "$1" && GIT_OPTIONAL_LOCKS=0 git stash list --format='%gd %H %gs' 2>/dev/null) || return 1
+  ss=$(cd "$1" && GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --ignored -z 2>/dev/null | tr '\0' '\n'; exit "${PIPESTATUS[0]}") || return 1
+  printf 'HEAD %s\nBRANCH %s\n== stash\n%s\n== status\n%s\n' "$h" "$b" "$st" "$ss"; }
+wt_verify() {  # <位置> → 0 = 快照同搬前、主仓 worktree list 里有它、prune --dry-run 同搬前;否则打印差异
+  local now pr ok=1 want
+  if ! now=$(wt_snap "$1"); then echo "    $1:git 在这里跑不动(快照取不到)"; return 1; fi
+  [[ $now == "$WT_BEFORE" ]] || { echo "    快照与搬前不同:"; diff <(printf '%s\n' "$WT_BEFORE") <(printf '%s\n' "$now") | grep '^[<>]' | head -8 | sed 's/^/      /'; ok=0; }
+  want=$(readlink -f "$1")
+  git -C "$WTMAIN" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r x; do readlink -f "$x"; done | grep -qFx "$want" || { echo "    主仓 git worktree list 里没有 $1"; ok=0; }
+  pr=$(GIT_OPTIONAL_LOCKS=0 git -C "$WTMAIN" worktree prune --dry-run -v 2>&1)
+  [[ $pr == "$WT_PRUNE0" ]] || { echo "    git worktree prune --dry-run 与搬前不同:$(tr '\n' ' ' <<<"$pr")"; ok=0; }
+  (( ok )); }
+wt_rollback() {  # 自动退回:undo.sh(逆序)→ 在旧位置 worktree repair → 复核;结果放 RB
+  echo "lines-layout: worktree 工位核对没过 ⇒ 自动退回" >&2
+  bash "$STATE/undo.sh" 2>&1 | sed 's/^/    /' >&2
+  [[ ! -d $OLD || -z $WTMAIN ]] || git -C "$WTMAIN" worktree repair "$OLD" 2>&1 | sed 's/^/    /' >&2
+  if [[ -d $OLD && ! -e $NEW && ! -L $NEW ]] && wt_verify "$OLD" >&2; then RB="已退回 $OLD,HEAD · 分支 · stash · status 逐项与搬前相同"
+  else RB="⚠️ 退回后复核没过,请人工看 $STATE(MOVE-LOG.tsv / undo.sh / wt-before.txt)"; fi
+  echo "lines-layout: $RB" >&2; }
+
+probe_gate() {  # B224 <新工位(相对根)> [<参照工位(相对根)>…] → 0 = 不在 git 仓 / 与参照一致;1 = 拒,原因在 GATE_MSG
+  local top rel nw p r ok x; local -a probes=(CLAUDE.md notes/probe.md probe probe.txt probe.json probe.py) exp=() refs=()
+  GATE_MSG=""; top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) || return 0; [[ -n $top ]] || return 0
+  nw=$1; shift; for r in "$@"; do [[ -n $r && $r != /* ]] && refs+=("$r"); done
+  ign() { (cd "$ROOT" && printf '%s\0' "$@" | GIT_OPTIONAL_LOCKS=0 git check-ignore --no-index --stdin -z 2>/dev/null | tr '\0' '\n'); }
+  x=$(ign "${probes[@]/#/$nw/}")
+  for p in "${probes[@]}"; do grep -qxF "$nw/$p" <<<"$x" || exp+=("$p"); done
+  (( ${#exp[@]} )) || return 0   # 新工位下探针全被忽略
+  if (( ${#refs[@]} )); then
+    local -a still=(); for p in "${exp[@]}"; do ok=0
+      x=$(ign "${refs[@]/%//$p}"); for r in "${refs[@]}"; do grep -qxF "$r/$p" <<<"$x" || { ok=1; break; }; done   # 有一条现有工位下同名探针也看得见 ⇒ 一致
+      (( ok )) || still+=("$p"); done
+    (( ${#still[@]} )) || return 0; exp=("${still[@]}"); why="现有 ${#refs[@]} 条线的工位下这些都被忽略"
+  else x=$(ign "zz-cs-probe-$$/probe"); [[ -n $x ]] && return 0; why="表里没有现有工位可参照,壳仓也不是白名单式(根下新目录里的无扩展名文件不被忽略)"; fi
+  rel=$(cd "$ROOT" && pwd -P); rel=${rel#"$(cd "$top" && pwd -P)"}
+  GATE_MSG="壳仓可见闸(B224):$top 是 git 仓,新工位 $nw/ 下的 ${exp[*]} 会显示成未跟踪文件(/save 的 git add -A 会收进壳仓);$why ⇒ 不开。由该区总控先往 $top/.gitignore 加一行「$rel/${nw%%/*}/」再来(⛔ 本工具不替你改 .gitignore)"
+  return 1; }
+latest_sid() {  # <对话分区> → 打印该用来 --resume 的 sid(B221):最新的 UUID 形记录;没有再退回最新的、文件名不以 _ 开头的一份
+  # Claude Code 自己的非会话文件以 _ 开头(_subagent-timestamps.jsonl 之类),绝不当 sid;旧冒烟夹具的 sid-* 仍认
+  local f
+  f=$(ls -t "$1"/*.jsonl 2>/dev/null | grep -E '/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$' | head -1 || true)
+  [[ -n $f ]] || f=$(ls -t "$1"/*.jsonl 2>/dev/null | grep -v '/_[^/]*$' | head -1 || true)
+  [[ -z $f ]] || { f=${f##*/}; echo "${f%.jsonl}"; }; }
+sid_name() {  # <对话分区> <角色> → 设 SID(分区里最新一份记录;SID_ARG 优先由调用处处理)与 NAME(记录里最后一次命名,没有 / 不合则角色名)
+  local n; NAME=$2
+  SID=$(latest_sid "$1")   # B226 优先 UUID 形;B221 退回时也不取 _ 开头的非会话文件
+  if [[ -n $SID ]]; then n=$(grep -o '"customTitle":"[^"\\]*"' "$1/$SID.jsonl" 2>/dev/null | tail -1 | cut -d'"' -f4 || true)
+    [[ -n $n ]] || n=$(grep -o '"agentName":"[^"\\]*"' "$1/$SID.jsonl" 2>/dev/null | tail -1 | cut -d'"' -f4 || true)
+    [[ -z $n || $n =~ [[:space:]/·@\'] ]] || NAME=$n; fi; }
+reopen_cmd() {  # <角色> <sid> <会话名> <新工位> → 打印接回命令(同 dispatch 给用户的那条;只打印 / 写 reopen.sh,不代开)
+  local r=$1 sid=$2 nm=$3 nw=$4 sock inner; local -a a
+  sock=${CS_TMUX_SOCKET:-/tmp/tmux-$(id -u)/default}
+  a=(claude --resume "$sid" --permission-mode bypassPermissions --name "$nm" --remote-control-session-name-prefix "$r")
+  [[ ! -f $BD/staff-settings.json ]] || a+=(--settings "$BD/staff-settings.json")
+  inner="umask 0002; unset CLAUDECODE \$(compgen -v CLAUDE_); exec $(printf %q "$B/line-hold")$(printf ' %q' "${a[@]}")"
+  echo "tmux -S $(printf %q "$sock") new-session -d -s $(printf %q "$(cs_tmux_fmt "$nm")") -c $(printf %q "$(cs_tmux_fmt "$nw")") $(printf %q "bash -c $(printf %q "$inner")") && tmux -S $(printf %q "$sock") set-option -p -t $(printf %q "=$nm:") remain-on-exit on"; }
+
+case $CMD in
+status) [[ ${#POS[@]} -eq 1 ]] || usage
+  if is_on; then echo "lines 布局:已开启($TSV)$( [[ $LN == "$CS_LINES_OLD" ]] || echo " · 容器目录 $LN/")"; grep -vE '^(#|$)' "$TSV" | awk -F'\t' -v r="$ROOT/" '{d=$2; sub("^" r, "", d); printf "  %s\t%s\n", $1, d}'
+  elif [[ -f $TSV ]]; then echo "lines 布局:没开(这个区有 roles.tsv 但没有 `# layout: lines` 行 —— 表式 / worktree 形态)"
+  else echo "lines 布局:没开(相对式:角色 = 根下第一级目录)"; fi ;;
+enable) [[ ${#POS[@]} -eq 1 ]] || usage
+  if is_on; then echo "lines-layout: $ROOT 已经开启,零改动"; exit 0; fi
+  TBL=0; if [[ -e $TSV ]]; then TBL=1   # B247:表式旧表 ⇒ 去掉 controller(= 根)行、加表头,其余行与行序照旧;不合的表仍拒
+    [[ -f $TSV && ! -L $TSV ]] || die 3 "$TSV 不是普通文件 ⇒ 不碰,请人工看"
+    bad=$(awk -F'\t' '/^[[:space:]]*(#|$)/ { next } NF != 2 || $1 !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2 !~ /^[\/~]/ { print NR; exit }' "$TSV")
+    [[ -z $bad ]] || die 3 "$TSV 第 $bad 行不是「角色<TAB>绝对路径」⇒ 不碰,请人工看"
+    while IFS=$'\t' read -r r d; do d=${d/#\~/$HOME}; [[ $(readlink -f "$d") == "$(readlink -f "$ROOT")" ]] || die 3 "表里 controller 行指着 $d,不是根 $ROOT(worktree 形态?)⇒ 不碰,请人工看"; done < <(grep -E $'^controller\t' "$TSV")
+  fi
+  # B222:新开的区容器叫 _lines(写表头 lines-dir);该区钉的那一版不认这行 ⇒ 仍用 lines、不写这行(升 v4.71 后可 --rename-container)
+  inst=$BD/bin/sessions-here; CONT=$CS_LINES_NEW; CNOTE=
+  cs_lines_probe "$( [[ -e $inst ]] && echo "$inst" || echo "$B/sessions-here")" || { CONT=$CS_LINES_OLD; CNOTE="(该区钉的 sessions-here 不认表头 lines-dir ⇒ 容器仍叫 $CS_LINES_OLD/;升到 v4.71 后可 lines-layout --rename-container 换成 $CS_LINES_NEW/)"; }
+  [[ ! -e $ROOT/$CONT || ( -d $ROOT/$CONT && ! -L $ROOT/$CONT ) ]] || die 3 "$ROOT/$CONT 已存在且不是真目录"
+  [[ ! -d $BD/$CONT ]] || die 3 "这个区已有一条叫 $CONT 的线(_beacons/$CONT/)⇒ 与容器目录撞名,不开"   # 版本闸(B214 第三步):该区钉的那一版认不认「没有 controller 行的表」?现测行为,不看版本号。不认就开 ⇒ 该区总控认不出自己
+  if [[ -e $inst ]]; then td=$(mktemp -d "${TMPDIR:-/tmp}/lines-enable.XXXXXX") && mkdir "$td/_beacons" && printf '# layout: lines\n' > "$td/_beacons/roles.tsv" || die 5 "建不了临时目录"
+    got=$("$inst" --root "$td" --dir controller 2>/dev/null); rm -f "$td/_beacons/roles.tsv"; rmdir "$td/_beacons" "$td" 2>/dev/null
+    [[ $got == "$td" ]] || die 5 "这个区钉的 sessions-here($(readlink -f "$inst"))不认「没有 controller 行的表」(v4.67 起才认)⇒ 现在开,总控会认不出自己。先升版:$B/upgrade $("$B/regname" "$ROOT" 2>/dev/null || basename "$ROOT"),再跑本命令;磁盘零改动"; fi
+  sc=$("$B/sessions-here" --root "$ROOT" --selfcheck 2>/dev/null) || die 5 "sessions-here --selfcheck 没过,不开"
+  (( TBL )) || [[ $sc == *" mode=relative "* ]] || die 5 "sessions-here 报的不是相对式:$sc"
+  roles=${sc#*roles=}; roles=${roles%% reg=*}
+  body="# layout: lines"$'\n'; [[ $CONT == "$CS_LINES_OLD" ]] || body+="# lines-dir: $CONT"$'\n'
+  body+="# lines-layout --enable $(date +%F)。新线工位 = <根>/$CONT/<角色>/;旧线照原目录登记,不搬。⛔ 不写 controller 行(总控 = 根,只认精确匹配)。"
+  n=0; GREFS=(); if (( TBL )); then
+    body+=$'\n'"$(grep -vE $'^controller\t' "$TSV")"
+    while IFS=$'\t' read -r r d; do n=$((n + 1)); d=${d/#\~/$HOME}; [[ $d == "$ROOT"/* ]] && GREFS+=("${d#"$ROOT"/}"); done < <(grep -vE $'^(controller\t|[[:space:]]*#|[[:space:]]*$)' "$TSV")
+  else for r in $roles; do [[ $r == controller ]] && continue
+    d=$("$B/sessions-here" --root "$ROOT" --dir "$r" 2>/dev/null) || continue
+    body+=$'\n'"$r"$'\t'"$d"; n=$((n + 1)); [[ $d == "$ROOT"/* ]] && GREFS+=("${d#"$ROOT"/}"); done; fi
+  probe_gate "$CONT/probe-role" ${GREFS[@]+"${GREFS[@]}"} || die 6 "拒绝 —— $GATE_MSG;磁盘零改动"   # B224
+  if (( DRY )); then echo "lines-layout: --dry-run,会写 $TSV($n 条旧线,不写总控行)并建 $ROOT/$CONT/$CNOTE;磁盘零改动:"; printf '%s\n' "$body" | sed 's/^/  /'; exit 0; fi
+  printf '%s\n' "$body" > "$TSV.tmp.$$" || die 3 "写不了 $BD"
+  if (( TBL )); then   # 改前副本 + 逐角色核对改前改后解析到同一处;对不上 ⇒ 还原
+    bk=$BD/archive/roles.tsv.pre-lines-enable_$(date +%F-%H%M%S); mkdir -p "$BD/archive" && cp -p "$TSV" "$bk" || { rm -f "$TSV.tmp.$$"; die 3 "备份不了 $TSV"; }
+    rl() { local r; for r in controller $(awk -F'\t' '!/^[[:space:]]*(#|$)/ && $1 != "controller" { print $1 }' "$bk" | sort -u); do echo "$r $("$B/sessions-here" --root "$ROOT" --dir "$r" 2>/dev/null)"; done; }
+    b0=$(rl); mv "$TSV.tmp.$$" "$TSV"; b1=$(rl)
+    grep -qE '^controller .' <<<"$b0" || { b0=$(sed "s#^controller .*#controller $ROOT#" <<<"$b0"); }   # 旧表没有 controller 行时老版可能给空 ⇒ 按根比
+    [[ $b0 == "$b1" ]] || { cp -p "$bk" "$TSV"; diff <(echo "$b0") <(echo "$b1") >&2; die 5 "改表后角色解析变了(见上)⇒ 已还原 $TSV"; }
+    mkdir -p "$ROOT/$CONT"; log "开启 lines 布局:表式旧表 $n 行照原样保留、去 controller 行,新线落 $CONT/ · 改前副本 $bk"
+    echo "lines-layout: 已开启 $ROOT —— 表式旧表 $n 行与行序照旧(没搬任何目录),新线工位落 $CONT/<角色>/$CNOTE;改前副本 $bk"; exit 0; fi
+  ln "$TSV.tmp.$$" "$TSV" 2>/dev/null || { rm -f "$TSV.tmp.$$"; die 3 "$TSV 刚被别人建了,不覆盖"; }   # 硬链接落位:目标已存在就失败,不覆盖
+  rm -f "$TSV.tmp.$$"; mkdir -p "$ROOT/$CONT"
+  log "开启 lines 布局:$n 条旧线照原目录登记,新线落 $CONT/"
+  echo "lines-layout: 已开启 $ROOT —— $n 条旧线照原目录登记(没搬任何目录),新线工位落 $CONT/<角色>/$CNOTE;关掉 = 关完 $CONT/ 下的线后删 $TSV" ;;
+add) [[ ${#POS[@]} -eq 2 ]] || usage; R=${POS[1]}
+  # B219-①:只建过总控的区(promote 不带 --role、看板「建工作区」按钮)长第一条线时,缺的多线骨架在这里补;只补没有的,已有的一个字不动
+  SKB=${B%/reference/bin}; SKB=${SKB%%/releases/*}; TP=$SKB/reference/templates/_beacons; MISS=(); MLINK=(); TD=
+  for f in PROTOCOL.md staff-common.md staff-settings.json; do [[ -e $BD/$f || -L $BD/$f || ! -f $TP/$f ]] || MISS+=("$f"); done
+  for x in "$BD"/bin/*; do [[ -L $x ]] || continue; t=$(readlink "$x"); case $t in */reference/bin/*|*/releases/v*/bin/*) TD=${t%/*}; break ;; esac; done   # 新链接指向该区现在钉的那一版
+  if [[ -n $TD ]]; then for f in sessions-here dispatch line-clear line-close verify-delivery origin-of; do [[ -e $BD/bin/$f || -L $BD/bin/$f || ! -e $TD/$f ]] || MLINK+=("$f"); done; fi
+  why=$(cs_role_ok "$R") || die 2 "$why"   # B219-②:与 promote --role 同一份规矩(以 line 开头的许)
+  [[ $R != "$LN" ]] || die 2 "角色名「$R」与容器目录同名"
+  is_on || die 3 "$ROOT 没开 lines 布局(先 lines-layout --enable;相对式的区新线照旧 mkdir <根>/<角色>)"
+  grep -qE "^$R"$'\t' "$TSV" && die 3 "角色 $R 已在表里:$(grep -E "^$R"$'\t' "$TSV" | cut -f2)"
+  d=$("$B/sessions-here" --root "$ROOT" --new-dir "$R" 2>/dev/null) || die 5 "sessions-here --new-dir 没给出路径"
+  [[ $d == "$LD/$R" ]] || die 5 "sessions-here --new-dir 给的是 $d,不是 $LD/$R"
+  [[ ! -e $d && ! -L $d ]] || die 3 "$d 已存在"
+  GREFS=(); while IFS= read -r x; do [[ $x == "$ROOT"/* ]] && GREFS+=("${x#"$ROOT"/}"); done < <(awk -F'\t' '!/^#/ && NF >= 2 { print $2 }' "$TSV")
+  probe_gate "$LN/$R" ${GREFS[@]+"${GREFS[@]}"} || die 6 "拒绝 —— $GATE_MSG;磁盘零改动"   # B224
+  if (( DRY )); then echo "lines-layout: --dry-run,会建 $d/ 并在 $TSV 追一行$( (( ${#MISS[@]} + ${#MLINK[@]} )) && echo ";补多线骨架:${MISS[*]} ${MLINK[*]}");磁盘零改动"; exit 0; fi
+  mkdir -p "$d" || die 3 "建不了 $d"
+  for f in ${MISS[@]+"${MISS[@]}"}; do cat "$TP/$f" > "$BD/$f" || die 3 "写不了 $BD/$f"; done
+  if (( ${#MLINK[@]} )); then for f in "${MLINK[@]}"; do ln -s "$TD/$f" "$BD/bin/$f" || die 3 "挂不了 $BD/bin/$f"; done
+    v=live; [[ $TD != */releases/* ]] || { v=${TD%/bin}; v=${v##*/}; }
+    "$SKB/reference/bin/upgrade" "$ROOT" "$v" 2>&1 | grep -E '补依赖|⚠️|缺' | sed 's/^/  | /'; fi   # 依赖闭包由 upgrade 按同一版补
+  (( ${#MISS[@]} + ${#MLINK[@]} == 0 )) || { log "补多线骨架(第一条线):${MISS[*]} ${MLINK[*]}"; echo "lines-layout: 这个区原来只有总控 ⇒ 补了 ${MISS[*]:-(文件不缺)} · 工具链接 ${MLINK[*]:-(不缺)}$( [[ " ${MISS[*]} " != *" staff-common.md "* ]] || echo ";staff-common.md 里的 <…> 由总控填")"; }
+  # B233:表按行序前缀匹配(第一个命中算)⇒ 新行插在第一个「目录是它前缀」的行(手写的 controller 行等)之前;没有就追加
+  awk -F'\t' -v r="$R" -v d="$d" -v h="$HOME" 'BEGIN { done = 0 }
+    !done && !/^[[:space:]]*#/ && NF >= 2 { p = $2; sub(/^~/, h, p); sub(/\/+$/, "", p); if (d == p || index(d, p "/") == 1) { print r "\t" d; done = 1 } }
+    { print } END { if (!done) print r "\t" d }' "$TSV" > "$TSV.tmp.$$" && mv "$TSV.tmp.$$" "$TSV" || { rm -f "$TSV.tmp.$$"; die 3 "表没改成($TSV);$d/ 已建,手补一行「$R<TAB>$d」"; }
+  log "登记新线 $R → $LN/$R"
+  echo "lines-layout: 已登记 $R,工位 $d/(信标与工单照旧:dispatch $R …)" ;;
+move|move-back) [[ ${#POS[@]} -eq 2 ]] || usage; R=${POS[1]}
+  [[ $R =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $R != controller && $R != "$LN" ]] || die 2 "角色名「$R」不合(总控在根上,不换)"
+  is_on || die 3 "$ROOT 没开 lines 布局(先 lines-layout --enable)"
+  if [[ $CMD == move ]]; then OLD=$ROOT/$R; NEW=$LD/$R; else OLD=$LD/$R; NEW=$ROOT/$R; fi
+  nrow=$(awk -F'\t' -v r="$R" '$1 == r' "$TSV" | wc -l); cur=$(awk -F'\t' -v r="$R" '$1 == r { print $2; exit }' "$TSV")
+  (( nrow == 1 )) || die 3 "角色 $R 在表里有 $nrow 行(要恰一行;别名行请人工看)"
+  if [[ $cur == "$NEW" && ! -e $OLD && ! -L $OLD ]]; then echo "lines-layout: $R 已在 $NEW,零改动"; exit 0; fi
+  [[ $cur == "$OLD" ]] || die 3 "表里 $R 登记在 $cur,不是 $OLD(--$CMD 只换 <根>/<角色> ↔ <根>/$LN/<角色>)"
+  # B218 续:容器只在有线时才在(第一次开线才建、最后一条线关掉后删)⇒ 不在就先建;本次没换成(闸没过 / dry-run / 失败)⇒ 退出时把这个空目录撤掉
+  if [[ ! -e $LD && ! -L $LD ]]; then mkdir "$LD" || die 3 "建不了 $LD"; trap 'rmdir -- "$LD" 2>/dev/null' EXIT; fi
+  [[ -d $LD && ! -L $LD ]] || die 3 "$LD 不是真目录"
+  PY=$(command -v python3) || die 5 "没有 python3(reorg 要用)"
+  enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+  OLDP=$(cd "$ROOT" && pwd -P)${OLD#"$ROOT"}; PART=$HOME/.claude/projects/$(enc "$OLDP"); NPART=$HOME/.claude/projects/$(enc "$(cd "$ROOT" && pwd -P)${NEW#"$ROOT"}")
+  GONE=0; [[ -e $OLD || -L $OLD ]] || GONE=1   # 空工位已被关线删掉:只剩对话分区与表要换
+  if (( GONE )) && [[ -d $NEW && ! -L $NEW && ! -e $PART ]]; then   # 目录与对话分区都已在目标处、只有表还指着旧位置(undo 之后 / 上次改表那一步没成)⇒ 只改表
+    if (( DRY )); then echo "lines-layout: --dry-run,$R 的目录与对话分区已在 $NEW,只改表那一行;磁盘零改动"; exit 0; fi
+    awk -F'\t' -v OFS='\t' -v r="$R" -v n="$NEW" '$1 == r { $2 = n } { print }' "$TSV" > "$TSV.tmp.$$" && mv "$TSV.tmp.$$" "$TSV" || die 7 "表没改成($TSV)"
+    log "换工位 只改表 · $R → $NEW(目录与对话分区已在那里)"; echo "lines-layout: $R 的目录与对话分区已在 $NEW,只改表那一行"; exit 0; fi
+  # ---- 1 登记 ----
+  SID=$SID_ARG
+  if [[ -z $SID ]]; then SID=$(latest_sid "$PART")   # B221:同 --rename-container(UUID 形优先;_subagent-timestamps 之类不是会话)
+  else [[ -f $PART/$SID.jsonl ]] || die 3 "--sid $SID:$PART/ 里没有这份对话记录"; fi
+  NAME=$R; NTR=$(ls "$PART"/*.jsonl 2>/dev/null | wc -l)
+  if [[ -n $SID ]]; then n=$(grep -o '"customTitle":"[^"\\]*"' "$PART/$SID.jsonl" 2>/dev/null | tail -1 | cut -d'"' -f4 || true)
+    [[ -n $n ]] || n=$(grep -o '"agentName":"[^"\\]*"' "$PART/$SID.jsonl" 2>/dev/null | tail -1 | cut -d'"' -f4 || true)
+    [[ -z $n || $n =~ [[:space:]/·@\'] ]] || NAME=$n; fi
+  REGLINE="$R · sid ${SID:-无对话记录} · cwd $OLD → $NEW · 会话名 $NAME · 对话记录 $NTR 份"
+  echo "lines-layout: 1 登记 —— $REGLINE"
+  [[ -z $SID ]] || echo "    取的是分区里最新的一份($(date -r "$PART/$SID.jsonl" '+%F %H:%M') 最后写入);不对就用 --sid 点名"
+  # ---- 2 闸 ----
+  REF=()
+  lp=$("$B/sessions-here" --root "$ROOT" --pid "$R" 2>/dev/null); lrc=$?
+  case $lrc in 0|3) REF+=("① 有活会话在这条线上(pid ${lp//$'\n'/,})⇒ 先 line-close $R --for-move(常驻线再加 --force;--for-move = 临时关,分支线不标「已收」),再跑本命令") ;; 2|6) ;; *) REF+=("① sessions-here 读不出 $R 的活性(退出 $lrc)⇒ 不换") ;; esac
+  [[ ! -e $NEW && ! -L $NEW ]] || REF+=("② 目标 $NEW 已存在")
+  [[ ! -e $NPART ]] || REF+=("② 目标对话分区已存在:$NPART(要先人工合并)")
+  WT=0   # B220:工位本身是 linked worktree ⇒ 走 worktree 工位那套闸(其余形态的 worktree 照旧拒)
+  if (( ! GONE )) && [[ -d $OLD && ! -L $OLD && -f $OLD/.git && ! -L $OLD/.git ]] && grep -q '^gitdir:.*/worktrees/' "$OLD/.git" 2>/dev/null; then WT=1; fi
+  if (( ! GONE )); then
+    if [[ -L $OLD || ! -d $OLD ]]; then REF+=("工位 $OLD 是符号链接或不是目录 ⇒ 不换")
+    elif (( WT )); then
+      [[ $(stat -c %d "$OLD") == "$(stat -c %d "$LD")" ]] || REF+=("工位与 $LD 不在同一文件系统(只做同文件系统内改名)")
+      wt_gates
+    else
+      [[ $(stat -c %d "$OLD") == "$(stat -c %d "$LD")" ]] || REF+=("工位与 $LD 不在同一文件系统(只做同文件系统内改名)")
+      while IFS= read -r g; do [[ -n $g ]] || continue
+        if [[ -f $g ]] && grep -q '^gitdir:.*/worktrees/' "$g" 2>/dev/null; then REF+=("③ worktree:${g%/.git} 是 linked worktree($(head -1 "$g"))")
+        elif [[ -d $g/worktrees ]] && [[ -n $(ls -A "$g/worktrees" 2>/dev/null) ]]; then REF+=("③ worktree:主仓 ${g%/.git} 带着 $(ls -A "$g/worktrees" | wc -l) 棵 linked worktree($(ls -A "$g/worktrees" | head -3 | tr '\n' ' '))"); fi
+      done < <(find "$OLD" -maxdepth 4 -name .git -not -type l 2>/dev/null)
+      BIG=${LINES_MOVE_BIG_MB:-20}; kb=$(du -sk "$OLD" 2>/dev/null | cut -f1); kb=${kb:-0}
+      (( kb < BIG * 1024 )) || REF+=("④ 大件:工位合计 $((kb / 1024)) MB ≥ ${BIG} MB,不动(算例 / 结果 / 大件一律不搬)。最大几项:$(du -sk "$OLD"/* "$OLD"/.[!.]* 2>/dev/null | sort -rn | head -4 | awk -v o="$OLD/" '{ p = $2; sub(o, "", p); printf "%s %d MB · ", p, $1 / 1024 }')")
+    fi
+  fi
+  # reorg 干跑:它自己的闸(/proc 里的活 claude、撞名、分区已存在)与计划
+  TMPD=$(mktemp -d "${TMPDIR:-/tmp}/lines-move.XXXXXX") || die 5 "建不了临时目录"
+  printf 'old\tnew\tnote\n%s\t%s\t%s\n' "$OLD" "$NEW" "lines-layout --$CMD $R" > "$TMPD/mapping.tsv"
+  RARGS=(--no-compat-link --partitions-by-cwd)
+  if (( GONE )); then plan="      (工位目录 $OLD 已不在:只改对话分区与表,新工位建空目录)"; prc=0
+  else plan=$("$PY" -I "$B/reorg" "$TMPD/mapping.tsv" --dry-run --state-dir "$TMPD/state" "${RARGS[@]}" 2>&1); prc=$?; fi
+  rm -f "$TMPD/mapping.tsv"; rmdir "$TMPD" 2>/dev/null
+  if (( prc != 0 )); then while IFS= read -r l; do REF+=("reorg:${l#"${l%%[![:space:]]*}"}"); done < <(grep -E '⛔|✗' <<<"$plan"); (( ${#REF[@]} )) || REF+=("reorg 干跑退出 $prc:$(tail -1 <<<"$plan")"); fi
+  if (( ${#REF[@]} )); then echo "lines-layout: 拒绝 —— $R 的工位不换,磁盘零改动:" >&2; printf '    %s\n' "${REF[@]}" >&2; exit 6; fi
+  if (( WT )); then echo "lines-layout: 2 四道闸过(无活会话 · 目标不存在 · $WT_NOTE)"
+  else echo "lines-layout: 2 四道闸过(无活会话 · 目标不存在 · 无 worktree · 无大件$( (( GONE )) || echo ",工位 $(( $(du -sk "$OLD" | cut -f1) )) KB"))"; fi
+  # 接回命令(同 dispatch 给用户的那条;只打印 / 写 reopen.sh,不代开)
+  if [[ -n $SID ]]; then REOPEN=$(reopen_cmd "$R" "$SID" "$NAME" "$NEW"); else REOPEN=""; fi
+  if (( DRY )); then
+    echo "lines-layout: --dry-run,磁盘零改动。会做:"; [[ -z $plan ]] || sed 's/^/    /' <<<"$plan"
+    echo "    表:$R	$OLD  →  $R	$NEW"
+    [[ -n $REOPEN ]] && { echo "    接回(换完后在任一终端跑;tmux 会话名 = $NAME):"; echo "      $REOPEN"; } || echo "    这条线没有对话记录,换完后照常 dispatch 开新线"
+    exit 0; fi
+  # ---- 3 搬 ----
+  if (( WT )); then   # 搬前快照(B220):搬后逐项比,不同就自动退回
+    WT_BEFORE=$(wt_snap "$OLD") || die 6 "worktree 工位 $OLD 取不到搬前快照(git status / stash 跑不动)⇒ 不换,磁盘零改动"
+    WT_PRUNE0=$(GIT_OPTIONAL_LOCKS=0 git -C "$WTMAIN" worktree prune --dry-run -v 2>&1); fi
+  STATE=${LINES_MOVE_STATE:-$HOME/.local/state/controller-staff/moves}/$(basename "$ROOT")-$R-$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$STATE" || die 5 "建不了状态目录 $STATE"
+  (( ! WT )) || printf '%s\n== prune --dry-run(主仓 %s)\n%s\n' "$WT_BEFORE" "$WTMAIN" "$WT_PRUNE0" > "$STATE/wt-before.txt"
+  printf 'old\tnew\tnote\n%s\t%s\t%s\n' "$OLD" "$NEW" "lines-layout --$CMD $R" > "$STATE/mapping.tsv"
+  printf 'role\tsid\told\tnew\tname\ttime\n%s\t%s\t%s\t%s\t%s\t%s\n' "$R" "$SID" "$OLD" "$NEW" "$NAME" "$(date '+%F %T')" > "$STATE/register.tsv"
+  log "换工位 登记 · $REGLINE · 状态目录 $STATE"
+  (( ! GONE )) || mkdir "$OLD" || die 7 "建不了 $OLD"
+  out=$("$PY" -I "$B/reorg" "$STATE/mapping.tsv" --apply --state-dir "$STATE" "${RARGS[@]}" 2>&1); rrc=$?
+  sed 's/^/    /' <<<"$out"
+  if (( rrc != 0 )) || [[ ! -d $NEW || -e $OLD || -L $OLD ]]; then
+    if (( WT )); then wt_rollback; log "换工位 失败 · $R · reorg 退出 $rrc · worktree 工位自动退回:$RB · 表没改 · 流水 $STATE"
+      die 7 "reorg 退出 $rrc(或搬完后目录不对)⇒ worktree 工位已自动退回:$RB。表没改;流水 $STATE/MOVE-LOG.tsv"; fi
+    log "换工位 失败 · $R · reorg 退出 $rrc · 表没改 · 逆序还原 $STATE/undo.sh"
+    die 7 "reorg 退出 $rrc(或搬完后目录不对)。表没改;已做的步骤见 $STATE/MOVE-LOG.tsv,逆序还原:bash $STATE/undo.sh"; fi
+  echo "lines-layout: 3 已搬(旧路径不留软链);状态目录 $STATE"
+  if (( WT )); then
+    if vout=$(wt_verify "$NEW"); then echo "lines-layout: 3b worktree 核对过 —— HEAD · 分支 · stash · status(含忽略)逐项同搬前;主仓 git worktree list 指 $NEW;prune --dry-run 同搬前"
+    else echo "$vout" >&2; wt_rollback; log "换工位 失败 · $R · worktree 核对没过 · 自动退回:$RB · 表没改"
+      die 7 "worktree 工位搬后核对没过 ⇒ 已自动退回:$RB。表没改;快照 $STATE/wt-before.txt"; fi; fi
+  # ---- 4 改表 ----
+  awk -F'\t' -v OFS='\t' -v r="$R" -v n="$NEW" '$1 == r { $2 = n } { print }' "$TSV" > "$TSV.tmp.$$" && mv "$TSV.tmp.$$" "$TSV" || die 7 "表没改成($TSV);目录已搬到 $NEW —— 手改该行,或 bash $STATE/undo.sh 退回"
+  d=$("$B/sessions-here" --root "$ROOT" --dir "$R" 2>/dev/null)
+  [[ $d == "$NEW" ]] && echo "lines-layout: 4 表已改,sessions-here --dir $R = $NEW" || echo "lines-layout: ⚠️ 表改了但 sessions-here --dir $R 给的是「$d」" >&2
+  # ---- 5 接回 ----
+  if [[ -n $REOPEN ]]; then printf '#!/bin/bash\n# lines-layout --%s %s 的接回命令(%s 生成):在新工位按原会话 id 开回同名 tmux 会话;跑完 attach 进去看最后一条对话还在不在\n%s\n' "$CMD" "$R" "$(date '+%F %H:%M')" "$REOPEN" > "$STATE/reopen.sh"; chmod +x "$STATE/reopen.sh"
+    echo "lines-layout: 5 接回(没有代开;跑这一条,tmux 会话名 = $NAME):"; echo "    bash $STATE/reopen.sh"
+    echo "    等价于:cd $(printf %q "$NEW") && claude --resume $SID   ·   然后核:sessions-here 花名册里 $R 一行、cwd = 新工位、最后一条对话还在"
+  else echo "lines-layout: 5 这条线没有对话记录,照常 dispatch 开新线即可"; fi
+  # ---- 6 指针 ----
+  ptr=$("$B/check-pointers" --root "$ROOT" 2>/dev/null | awk -v o="$OLD" '{ i = index($0, o); if (i && substr($0, i + length(o), 1) !~ /[A-Za-z0-9_-]/) print }' || true)   # 旧路径后面不接名字字符(research 不带上 research-topic)
+  if [[ -n $ptr ]]; then echo "lines-layout: 6 还写着旧路径的指针 $(wc -l <<<"$ptr") 处(该区总控逐条改;全量:check-pointers --root $ROOT):"; sed 's/^/    /' <<<"$ptr" | head -30
+  else echo "lines-layout: 6 CLAUDE.md / 信标里没有指向旧路径的失效指针"; fi
+  log "换工位 完成 · $R · $OLD → $NEW · sid ${SID:-无} · 会话名 $NAME · 接回 bash $STATE/reopen.sh · 退回 lines-layout --$([[ $CMD == move ]] && echo move-back || echo move) $ROOT $R"
+  [[ $CMD != move-back ]] || rmdir -- "$LD" 2>/dev/null   # 换回去后容器空了 ⇒ 删(下次开线再建)
+  echo "lines-layout: 换完 $R:$OLD → $NEW。退回:lines-layout --$([[ $CMD == move ]] && echo move-back || echo move) $ROOT $R(刚换完也可 bash $STATE/undo.sh + 表行改回)" ;;
+rename-container) [[ ${#POS[@]} -eq 1 ]] || usage
+  is_on || die 3 "$ROOT 没开 lines 布局(没有容器可换名;新区由 promote / --enable 直接建 $CS_LINES_NEW/)"
+  if (( BACK )); then FN=$CS_LINES_NEW; TN=$CS_LINES_OLD; else FN=$CS_LINES_OLD; TN=$CS_LINES_NEW; fi
+  FROM=$ROOT/$FN; TO=$ROOT/$TN; DIRW=$( (( BACK )) && echo "--rename-container --back" || echo "--rename-container")
+  under() { awk -F'\t' -v f="$1/" '!/^#/ && NF >= 2 && index($2, f) == 1 { print $1 "\t" $2 }' "$TSV"; }   # 表里工位在 <$1>/ 下的行
+  own() { under "$FROM" | cut -f2; }   # B226:表里登记在容器下的工位 ⇒ 它们的分区(精确名)归本次改名,交 reorg --own-partitions
+  lastlive() {  # <角色> <sid> → 「上次活着(line-close HH:MM 关的)」或「一直关着(最后写入 …)」;判据 = 近两天流水里这个 sid 最后一次 line-close 带「临时关」标记(--for-move);正常收掉的线不算(B227)
+    local hit; hit=$(cat "$BD/log-$(date -d yesterday +%F).md" "$BD/log-$(date +%F).md" 2>/dev/null | grep -F ' · line-close · ' | grep -F "sid ${2:0:8}" | tail -1 | grep -F '临时关(--for-move' | sed -n 's/^- \([0-9:]*\) .*/\1/p')
+    if [[ -n $hit ]]; then echo "1|上次活着(line-close --for-move $hit 临时关的)"; else echo "0|一直关着(最后写入 $(date -r "$3" '+%F %H:%M' 2>/dev/null || echo ?))"; fi; }
+  nh=$(grep -cE '^#[[:space:]]*lines-dir:' "$TSV"); (( nh <= 1 )) || die 3 "$TSV 里有 $nh 行「# lines-dir:」⇒ 请人工看"
+  if [[ $LN == "$TN" ]]; then
+    [[ ( -e $FROM || -L $FROM ) || -n $(under "$FROM") ]] && die 3 "表头说容器已叫 $TN/,但 $FROM 还在或表里还有行指着它 ⇒ 状态不一致,请人工看"
+    echo "lines-layout: $ROOT 的容器已叫 $TN/,零改动"; exit 0; fi
+  [[ $LN == "$FN" ]] || die 3 "表头说容器叫 $LN/,不是 $FN/(--rename-container 只换 $CS_LINES_OLD/ ↔ $CS_LINES_NEW/)"
+  if (( ! BACK )) && [[ -e $BD/bin/sessions-here ]] && ! cs_lines_probe "$BD/bin/sessions-here"; then
+    die 5 "这个区钉的 sessions-here($(readlink -f "$BD/bin/sessions-here"))不认表头「# lines-dir:」(v4.71 起才认)⇒ 换了名该区工具会去 $FN/ 找工位。先升版:$B/upgrade $("$B/regname" "$ROOT" 2>/dev/null || basename "$ROOT"),再跑本命令;磁盘零改动"; fi
+  PY=$(command -v python3) || die 5 "没有 python3(reorg 要用)"
+  enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+  RP=$(cd "$ROOT" && pwd -P); FP=$HOME/.claude/projects/$(enc "$RP/$FN"); TP=$HOME/.claude/projects/$(enc "$RP/$TN")
+  ROWS=(); while IFS= read -r x; do ROWS+=("$x"); done < <(under "$FROM")
+  GONE=0; [[ -e $FROM || -L $FROM ]] || GONE=1
+  # ---- 1 登记 ----
+  REGLINE="$FROM/ → $TO/ · 表里 ${#ROWS[@]} 条线:$(for x in "${ROWS[@]+"${ROWS[@]}"}"; do printf '%s ' "${x%%$'\t'*}"; done)$( (( GONE )) && echo "· 容器不在(只改对话分区与表)" || echo "· 容器里 $(ls -A "$FROM" | wc -l) 项")"
+  echo "lines-layout: 1 登记 —— $REGLINE"
+  # ---- 2 闸 ----
+  REF=(); WTS=(); WTMS=()
+  for x in "${ROWS[@]+"${ROWS[@]}"}"; do r=${x%%$'\t'*}
+    lp=$("$B/sessions-here" --root "$ROOT" --pid "$r" 2>/dev/null); lrc=$?
+    case $lrc in 0|3) REF+=("① 有活会话在 $r 上(pid ${lp//$'\n'/,})⇒ 先 line-close $r --for-move(常驻线再加 --force;--for-move = 临时关,分支线不标「已收」),换完按 reopen.sh 原 sid 接回") ;; 2|6) ;; *) REF+=("① sessions-here 读不出 $r 的活性(退出 $lrc)⇒ 不换") ;; esac; done
+  # B225:壳仓按相对路径看「可见集合」(被跟踪 + 未跟踪未忽略;路径相对容器,带内容哈希)。白名单式壳仓里容器下本来就有被跟踪文件,不能要求新容器整个被忽略。
+  vis() {  # <容器名> → 「相对容器的路径<TAB>内容哈希」排序;被跟踪但工作区里已没有的(改名后的旧路径)不算;嵌套仓显示为「目录/」
+    [[ -n ${top:-} ]] || return 0
+    (cd "$ROOT" && GIT_OPTIONAL_LOCKS=0 git ls-files -c -o --exclude-standard -z -- "$1" 2>/dev/null) | while IFS= read -r -d '' q; do
+      [[ -e $ROOT/$q || -L $ROOT/$q ]] || continue
+      h=-; [[ -f $ROOT/$q && ! -L $ROOT/$q ]] && h=$(sha256sum < "$ROOT/$q" | cut -c1-16)
+      printf '%s\t%s\n' "${q#"$1"/}" "$h"; done | sort -u; }
+  ntracked() { (cd "$ROOT" && git ls-files -c -- "$1" 2>/dev/null | wc -l); }
+  top=; if top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) && [[ -n $top ]] && (( ! GONE )); then
+    VB=$(vis "$FN" | cut -f1)   # 搬前可见
+    IG=$(cd "$ROOT" && GIT_OPTIONAL_LOCKS=0 git ls-files -o -i --exclude-standard -z -- "$FN" 2>/dev/null | tr '\0' '\n' | sed "s#^$FN/##")   # 搬前被忽略
+    # 预测换名后:候选 = 可见 ∪ 被忽略;嵌套仓(目录/)check-ignore 判不准(白名单 `*` 会误判)⇒ 不预测、留给搬后对拍
+    VA=$(printf '%s\n' "$VB" "$IG" | grep -v '^$' | grep -v '/$' | sort -u | sed "s#^#$TN/#" | tr '\n' '\0' \
+         | (cd "$ROOT" && git check-ignore --no-index --stdin -z 2>/dev/null) | tr '\0' '\n' | sed "s#^$TN/##" | sort -u)   # = 换名后会被忽略的
+    VA=$( { printf '%s\n' "$VB" "$IG" | grep -v '^$' | grep -v '/$' | sort -u; printf '%s\n' "$VA" "$VA"; } | sort | uniq -u)   # 候选 − 会被忽略 = 换名后可见
+    VB0=$(grep -v '/$' <<<"$VB" | grep -v '^$' | sort -u)
+    gone=$(comm -23 <(printf '%s\n' "$VB0") <(printf '%s\n' "$VA") | grep -v '^$'); new=$(comm -13 <(printf '%s\n' "$VB0") <(printf '%s\n' "$VA") | grep -v '^$')
+    if [[ -n $gone$new ]]; then rel=${RP#"$(cd "$top" && pwd -P)"}
+      [[ -z $new ]] || REF+=("② 壳仓可见闸:换名后 $(wc -l <<<"$new") 个原被忽略的文件会在 $TN/ 下露出来(/save 的 git add -A 会收进壳仓):$(head -5 <<<"$new" | tr '\n' ' ')$( [[ -z $VB0 ]] && echo "⇒ 容器原来整个被忽略,由该区总控先往 $top/.gitignore 加一行「$rel/$TN/」再来")(⛔ 本工具不替你改 .gitignore)")
+      [[ -z $gone ]] || REF+=("② 壳仓可见闸:换名后 $(wc -l <<<"$gone") 个原可见 / 被跟踪的文件在 $TN/ 下会被忽略(会从壳仓里消失):$(head -5 <<<"$gone" | tr '\n' ' ')⇒ 由该区总控调 .gitignore 让 $TN/ 下同样可见再来"); fi; fi
+  [[ ! -e $TO && ! -L $TO ]] || REF+=("③ 目标 $TO 已存在")
+  for x in "$FP" "$FP"-*; do [[ -e $x ]] || continue; y=$TP${x#"$FP"}   # 只看「本区容器下的分区改名后会落到哪」:同前缀兄弟(<根>/lines-old 之类)本来就在,不算撞
+    [[ ! -e $y ]] || REF+=("③ 目标对话分区已存在:$y(${x##*/} 改名后会撞上;要先人工合并)"); done
+  if (( ! GONE )); then
+    if [[ -L $FROM || ! -d $FROM ]]; then REF+=("④ 容器 $FROM 是符号链接或不是目录 ⇒ 不换")
+    else [[ $(stat -c %d "$FROM") == "$(stat -c %d "$ROOT")" ]] || REF+=("④ 容器与根不在同一文件系统(只做同文件系统内改名)")
+      for x in "${ROWS[@]+"${ROWS[@]}"}"; do d=${x#*$'\t'}; [[ -d $d && ! -L $d ]] || continue
+        if [[ -f $d/.git && ! -L $d/.git ]] && grep -q '^gitdir:.*/worktrees/' "$d/.git" 2>/dev/null; then
+          WTMAIN=; n0=${#REF[@]}; wt_shape "$d"; (( ${#REF[@]} == n0 )) && { WTS+=("$d"); WTMS+=("$WTMAIN"); }
+        else while IFS= read -r g; do [[ -n $g ]] || continue
+            if [[ -f $g ]] && grep -q '^gitdir:.*/worktrees/' "$g" 2>/dev/null; then REF+=("③ worktree:${g%/.git} 是 linked worktree($(head -1 "$g"))—— 只认工位本身是 worktree")
+            elif [[ -d $g/worktrees ]] && [[ -n $(ls -A "$g/worktrees" 2>/dev/null) ]]; then REF+=("③ worktree:主仓 ${g%/.git} 带着 $(ls -A "$g/worktrees" | wc -l) 棵 linked worktree"); fi
+          done < <(find "$d" -maxdepth 4 -name .git -not -type l 2>/dev/null); fi; done
+    fi
+    TMPD=$(mktemp -d "${TMPDIR:-/tmp}/lines-rename.XXXXXX") || die 5 "建不了临时目录"
+    printf 'old\tnew\tnote\n%s\t%s\t%s\n' "$FROM" "$TO" "lines-layout $DIRW" > "$TMPD/mapping.tsv"; own > "$TMPD/own.txt"
+    plan=$("$PY" -I "$B/reorg" "$TMPD/mapping.tsv" --dry-run --state-dir "$TMPD/state" --no-compat-link --partitions-by-cwd --own-partitions "$TMPD/own.txt" 2>&1); prc=$?
+    rm -f "$TMPD/mapping.tsv" "$TMPD/own.txt"; rmdir "$TMPD" 2>/dev/null
+    if (( prc != 0 )); then n0=${#REF[@]}; while IFS= read -r l; do REF+=("reorg:${l#"${l%%[![:space:]]*}"}"); done < <(grep -E '⛔|✗' <<<"$plan"); (( ${#REF[@]} > n0 )) || REF+=("reorg 干跑退出 $prc:$(tail -1 <<<"$plan")"); fi
+  else plan="      (容器 $FROM 不在:只改对话分区与表)"; fi
+  if (( ${#REF[@]} )); then echo "lines-layout: 拒绝 —— 容器不换名,整区零改动:" >&2; printf '    %s\n' "${REF[@]}" >&2; exit 6; fi
+  echo "lines-layout: 2 四道闸过(无活会话 · 壳仓可见闸$( [[ -n ${top:-} ]] && echo "过(可见 $(grep -c . <<<"${VB:-}") 个、被跟踪 $(ntracked "$FN") 个,换名后按相对路径不变)" || echo "不适用(根不在 git 仓)") · 目标不存在 · 同文件系统$( (( ${#WTS[@]} )) && echo " · worktree 工位 ${#WTS[@]} 条"))"
+  newtsv() {  # 新表打到 stdout:容器下各行换前缀;表头 lines-dir 删掉,再按 TN 在开关行下补一行(TN = lines 就不补)
+    awk -F'\t' -v OFS='\t' -v f="$FROM/" -v t="$TO/" -v tn="$TN" -v old="$CS_LINES_OLD" '
+      /^#[[:space:]]*lines-dir:/ { next }
+      /^#/ { print; if (!done && $0 ~ /^#[[:space:]]*layout:[[:space:]]*lines[[:space:]]*$/) { if (tn != old) print "# lines-dir: " tn; done = 1 }; next }
+      NF >= 2 && index($2, f) == 1 { $2 = t substr($2, length(f) + 1) }
+      { print }' "$TSV"; }
+  if (( DRY )); then
+    echo "lines-layout: --dry-run,磁盘零改动。会做:"; sed 's/^/    /' <<<"$plan"
+    echo "    表(改后):"; newtsv | sed 's/^/      /'
+    for x in "${ROWS[@]+"${ROWS[@]}"}"; do r=${x%%$'\t'*}; d=${x#*$'\t'}; pd=$HOME/.claude/projects/$(enc "$RP${d#"$ROOT"}"); sid_name "$pd" "$r"
+      if [[ -z $SID ]]; then echo "    $r 没有对话记录,换完照常 dispatch"; continue; fi
+      st=$(lastlive "$r" "$SID" "$pd/$SID.jsonl"); LIVE=${st%%|*}; st=${st#*|}; nw=$TO/${x#*$'\t'"$FROM"/}
+      echo "    接回 $r · $st$( [[ -d $d ]] || echo " · 工位已删,命令先 mkdir -p")$( (( LIVE )) || echo " · reopen.sh 里注释掉,不默认开"):$( [[ -d $d ]] || printf 'mkdir -p %q && ' "$nw")$(reopen_cmd "$r" "$SID" "$NAME" "$nw")"; done
+    exit 0; fi
+  # ---- 3 搬 ----
+  STATE=${LINES_MOVE_STATE:-$HOME/.local/state/controller-staff/moves}/$(basename "$ROOT")-container-$TN-$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$STATE" || die 5 "建不了状态目录 $STATE"
+  printf 'old\tnew\tnote\n%s\t%s\t%s\n' "$FROM" "$TO" "lines-layout $DIRW" > "$STATE/mapping.tsv"
+  cp "$TSV" "$STATE/roles.tsv.before"
+  log "换容器名 登记 · $REGLINE · 状态目录 $STATE"
+  SNAPS=(); PRUNES=(); i=0
+  for d in "${WTS[@]+"${WTS[@]}"}"; do
+    SNAPS[i]=$(wt_snap "$d") || die 6 "worktree 工位 $d 取不到搬前快照 ⇒ 不换,磁盘零改动"
+    PRUNES[i]=$(GIT_OPTIONAL_LOCKS=0 git -C "${WTMS[i]}" worktree prune --dry-run -v 2>&1)
+    printf '== %s(主仓 %s)\n%s\n== prune --dry-run\n%s\n' "$d" "${WTMS[i]}" "${SNAPS[i]}" "${PRUNES[i]}" >> "$STATE/wt-before.txt"; i=$((i + 1)); done
+  SH0=$(vis "$FN"); NTR=$( [[ -n $top ]] && ntracked "$FN" || echo 0 )   # B225:搬前可见集合(相对路径 + 内容)与被跟踪数
+  [[ -z $top ]] || printf '%s\n' "$SH0" > "$STATE/shell-visible-before.tsv"
+  rc_verify() {  # <from 侧 | to 侧> → 0 = 各 worktree 工位快照 / list / prune 同搬前、壳仓里该侧容器的可见集合按相对路径同搬前
+    local side=$1 j=0 ok=1 d w
+    for d in "${WTS[@]+"${WTS[@]}"}"; do w=$d; [[ $side == to ]] && w=$TO/${d#"$FROM"/}
+      WT_BEFORE=${SNAPS[j]}; WTMAIN=${WTMS[j]}; [[ $WTMAIN == "$FROM"/* && $side == to ]] && WTMAIN=$TO/${WTMAIN#"$FROM"/}; WT_PRUNE0=${PRUNES[j]}
+      wt_verify "$w" || { echo "    ↑ $w"; ok=0; }; j=$((j + 1)); done
+    if [[ -n $top ]]; then local cn=$FN other=$TN now; [[ $side == to ]] && { cn=$TN; other=$FN; }
+      now=$(vis "$cn")
+      [[ $now == "$SH0" ]] || { echo "    壳仓里 $cn/ 下 git 可见的文件与搬前 $FN/ 下对不上(< 搬前有、搬后没有或内容变了 · > 搬后多出来):"; diff <(printf '%s\n' "$SH0") <(printf '%s\n' "$now") | grep '^[<>]' | head -10 | sed 's/^/      /'; ok=0; }
+      [[ -z $(cd "$ROOT" && git ls-files -o --exclude-standard -- "$other" 2>/dev/null) ]] || { echo "    壳仓里 $other/ 下还有可见的未跟踪文件"; ok=0; }; fi
+    (( ok )); }
+  rc_rollback() {
+    echo "lines-layout: 换容器名没成 ⇒ 自动退回" >&2
+    bash "$STATE/undo.sh" 2>&1 | sed 's/^/    /' >&2
+    local j=0 d; for d in "${WTS[@]+"${WTS[@]}"}"; do [[ -d $d ]] && git -C "${WTMS[j]}" worktree repair "$d" 2>&1 | sed 's/^/    /' >&2; j=$((j + 1)); done
+    (( ! GONE )) || rmdir -- "$FROM" 2>/dev/null
+    if [[ ! -e $TO && ! -L $TO ]] && { (( GONE )) || [[ -d $FROM ]]; } && rc_verify from >&2; then RB="已退回 $FROM,worktree 工位逐项与搬前相同"
+    else RB="⚠️ 退回后复核没过,请人工看 $STATE(MOVE-LOG.tsv / undo.sh / wt-before.txt)"; fi
+    echo "lines-layout: $RB" >&2; }
+  (( ! GONE )) || mkdir "$FROM" || die 7 "建不了 $FROM"
+  own > "$STATE/own-partitions.txt"
+  out=$("$PY" -I "$B/reorg" "$STATE/mapping.tsv" --apply --state-dir "$STATE" --no-compat-link --partitions-by-cwd --own-partitions "$STATE/own-partitions.txt" 2>&1); rrc=$?
+  sed 's/^/    /' <<<"$out"
+  if (( rrc != 0 )) || [[ ! -d $TO || -e $FROM || -L $FROM ]]; then rc_rollback; log "换容器名 失败 · reorg 退出 $rrc · 自动退回:$RB · 表没改"
+    die 7 "reorg 退出 $rrc(或搬完后目录不对)⇒ 已自动退回:$RB。表没改;流水 $STATE/MOVE-LOG.tsv"; fi
+  if ! vout=$(rc_verify to); then echo "$vout" >&2; rc_rollback; log "换容器名 失败 · 搬后核对没过 · 自动退回:$RB · 表没改"
+    die 7 "搬后核对没过 ⇒ 已自动退回:$RB。表没改;快照 $STATE/wt-before.txt"; fi
+  echo "lines-layout: 3 已改名 $FROM → $TO(旧路径不留软链)$( (( ${#WTS[@]} )) && echo ";worktree 工位 ${#WTS[@]} 条核对过(HEAD · 分支 · stash · status 同搬前,主仓 worktree list 指新路径)")$( [[ -n ${top:-} ]] && echo ";壳仓可见文件按相对路径对拍过($(grep -c . <<<"$SH0") 个)");状态目录 $STATE"
+  (( NTR == 0 )) || echo "lines-layout: 3c 壳仓里这 $NTR 个被跟踪的文件现在显示为改名(旧路径 $FN/… D · 新路径 $TN/… ??),下次提交时 git add -A 即记成 rename;本工具没替你 add / commit"
+  # ---- 4 改表 ----
+  newtsv > "$TSV.tmp.$$" && mv "$TSV.tmp.$$" "$TSV" || die 7 "表没改成($TSV);目录已改名 —— 手改表,或 bash $STATE/undo.sh 退回"
+  (( ! GONE )) || rmdir -- "$TO" 2>/dev/null   # 容器本来不在 ⇒ 改完名的空目录撤掉(下次开线再建)
+  bad=0; for x in "${ROWS[@]+"${ROWS[@]}"}"; do r=${x%%$'\t'*}; want=$TO/${x#*$'\t'"$FROM"/}; got=$("$B/sessions-here" --root "$ROOT" --dir "$r" 2>/dev/null)
+    [[ $got == "$want" ]] || { echo "lines-layout: ⚠️ sessions-here --dir $r 给的是「$got」,不是 $want" >&2; bad=1; }; done
+  (( bad )) || echo "lines-layout: 4 表已改(表头 $( [[ $TN == "$CS_LINES_OLD" ]] && echo "lines-dir 行已删 = $TN" || echo "# lines-dir: $TN"));sessions-here --dir 逐条 = 新路径(${#ROWS[@]} 条)"
+  # ---- 5 接回 ----
+  RBODY=; nre=0
+  for x in "${ROWS[@]+"${ROWS[@]}"}"; do r=${x%%$'\t'*}; nw=$TO/${x#*$'\t'"$FROM"/}; pd=$HOME/.claude/projects/$(enc "$RP${nw#"$ROOT"}"); sid_name "$pd" "$r"
+    [[ -n $SID ]] || continue
+    st=$(lastlive "$r" "$SID" "$pd/$SID.jsonl"); LIVE=${st%%|*}; st=${st#*|}; cmd=$( [[ -d $nw ]] || printf 'mkdir -p %q && ' "$nw")$(reopen_cmd "$r" "$SID" "$NAME" "$nw")   # B226:工位已删 ⇒ 先 mkdir -p
+    RBODY+="# $r · sid $SID · 会话名 $NAME · $st$( [[ -d $nw ]] || echo " · 工位已删(命令先 mkdir -p)")"$'\n'
+    if (( LIVE )); then RBODY+="$cmd"$'\n'; else RBODY+="# (一直关着,不默认开;要开就去掉下一行行首的 #)"$'\n'"# $cmd"$'\n'; fi; nre=$((nre + 1)); done
+  if (( nre )); then printf '#!/bin/bash\n# lines-layout %s 的接回命令(%s 生成):每条线两行;只跑要接回的那几条(注释掉其余),跑完 attach 进去看最后一条对话还在\n%s' "$DIRW" "$(date '+%F %H:%M')" "$RBODY" > "$STATE/reopen.sh"; chmod +x "$STATE/reopen.sh"
+    echo "lines-layout: 5 接回(没有代开;$nre 条线的命令在 $STATE/reopen.sh,逐条挑着跑)"
+  else echo "lines-layout: 5 没有要接回的对话记录"; fi
+  # ---- 6 指针 ----
+  ptr=$("$B/check-pointers" --root "$ROOT" 2>/dev/null | awk -v o="$FROM/" 'index($0, o)' || true)
+  if [[ -n $ptr ]]; then echo "lines-layout: 6 还写着旧容器路径的指针 $(wc -l <<<"$ptr") 处(该区总控逐条改):"; sed 's/^/    /' <<<"$ptr" | head -30
+  else echo "lines-layout: 6 CLAUDE.md / 信标里没有指向旧容器路径的失效指针"; fi
+  log "换容器名 完成 · $FROM → $TO · ${#ROWS[@]} 条线 · 接回 $( (( nre )) && echo "bash $STATE/reopen.sh(逐条)" || echo 无) · 退回 lines-layout --rename-container $ROOT$( (( BACK )) || echo " --back")"
+  echo "lines-layout: 换完容器名 $FN/ → $TN/。退回:lines-layout --rename-container $ROOT$( (( BACK )) || echo " --back")" ;;
+esac

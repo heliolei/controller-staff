@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""reorg —— 工作区搬家一体工具(v4.28;v4.30 加 worktree repair,v5 阶段 0 S2;起点 notes/attachments/workspace-reorg_2026-10-06/reorg.py)
+
+用法:python3 -I reorg <mapping.tsv> [--rows 1,3-5 | --old <旧路径>…] [--apply] [--state-dir <目录>] [--home <目录>] [--no-compat-link] [--partitions-by-cwd]
+  mapping.tsv:old<TAB>new[<TAB>note],首行 header,# 开头为注释;行号 = 数据行序号(1 起,不数 header)
+  缺省 --dry-run:只打印计划(每行:顺序 · 状态 · 搬法 · 闸 · 分区键 · 分区目录 · memory 命中),磁盘零改动
+  --apply:按依赖序逐行做(下面 ①–⑦);每一步追加 <state>/MOVE-LOG.tsv 并重生成 <state>/undo.sh(逆序可逆)
+  --state-dir 缺省 = mapping.tsv 所在目录下 reorg-state/;--home 只供测试(假 HOME:workspace、.claude.json、.claude/projects 都从它算)
+  两个开关(B214 第三步;都缺省关,不带时行为与 v4.30 逐字相同;`lines-layout --move` 两个都带):
+    --no-compat-link     跳过 ④:旧路径不留兼容软链(旧路径从此不存在;MOVE-LOG 记 type nolink)
+    --own-partitions <文件>(B226;`lines-layout --rename-container` 带):文件里一行一个绝对路径(表里登记在旧路径下的工位),
+                         分区目录名**精确等于** enc(该路径) 的直接认领改名,不看记录里的 cwd —— 一条线搬过一次后,记录开头的 cwd 永远是老地方,
+                         按 cwd 判会把它当成同前缀兄弟漏掉(B226:head 的 research-a / research2)。只认精确名,同前缀兄弟仍走 --partitions-by-cwd。
+    --partitions-by-cwd  ② 里「名字以旧分区名加 - 开头」的分区(子目录分区与**同前缀兄弟**的分区名字分不开:<根>/work2/ch3 与 <根>/work2-ch3
+                         都编成 …-work2-ch3)不再只靠文件系统解码,改看该分区对话记录里记的 cwd:在旧路径之下才改名;不在、或没有对话记录可证 ⇒ 不动并注一行。
+                         (搬回去时记录里是上次搬之前的 cwd = 本次新路径一侧:换算到旧路径一侧后与分区名对得上也算)
+                         (不带时:兄弟目录已被删掉的分区会被当成子目录分区一起改名 —— 关线删空工位之后的区会踩到)
+
+每行做的事(--apply):
+  ⑥ 闸:任何 claude 进程(/proc/*/cwd)在旧路径下 ⇒ 拒该行,打印 pid · 会话名 · cwd;`.claude.json` 首次改前自动 `.bak-<时间>`
+  ① 搬:新位置不在 ⇒ 整目录;在 ⇒ 逐个子项并入(撞名 ⇒ 拒该行)。同文件系统 os.rename;跨文件系统 rsync -aHAX 两遍
+     (第二遍 --checksum),再 -n --checksum -i 零差异才删源
+  ④ 旧路径留兼容软链 → 新路径(父目录不存在则建)
+  ② `~/.claude.json` projects 里所有以旧路径开头的键(含派生分区)改为新路径;`~/.claude/projects/<旧目录名>` 改新目录名
+     目录名规则 = Claude Code 的:路径里每个非 [A-Za-z0-9] 字符换成 -(维护者本机的现存分区实证过;单元测试未随公开版发布);
+     没有键的分区目录:沿文件系统逐级解码目录名到真实路径,落在旧路径下才改(前缀相同的兄弟目录不误伤)
+  ③ memory:所有分区 memory/**/*.md 里该行旧路径的各种写法(绝对 / ~ / ~/data 与 /mnt/data 两种)换成新路径,
+     改名分区的目录名引用(/<旧目录名>/)换新;改前备份到 <state>/backups/,逐文件记 MOVE-LOG
+     B217-②:替换后指向不存在路径的(旧写法 + 后缀、新写法 + 后缀两处都不在 = memory 本来就指着已不在的东西)逐条列出「⚠️ memory 替换后不存在」,只列不改
+  ⑤ worktree(v4.30 B92):搬完扫新位置(深度 ≤ REORG_WT_DEPTH=6,不跟软链)的主仓 .git/worktrees/ 与 .git 文件,
+     逐棵 git -C <主仓> worktree repair <树>,再 git -C <树> status -sb 验,结果记 MOVE-LOG(type worktree);验不过 ⇒ 停在该行
+     干跑列出会修哪几棵;已完成的行重跑只修 status 失败的
+  ⑦ 幂等:重跑已完成的行只报「已在新位置」;每步各自幂等(搬完但键没改的行重跑会补键)
+  末尾复核:等 REORG_RECHECK_S(3)秒重读 .claude.json,改过的键被别的活进程写回 ⇒ ⚠️ 并计错误
+  干跑的 memory 计数按改前文本算,父子两行(如一个旧目录与它的子目录)会重复计;--apply 时各行按当时文本只改一次
+退出码:0 · 1 有错误(行不合法 / 源不在 / --apply 中途失败)· 2 有拒绝项(活会话 / 撞名;其余行照做)· 4 用法
+"""
+import argparse, json, os, re, shutil, subprocess, sys, time
+
+ap = argparse.ArgumentParser(add_help=False)
+ap.add_argument('mapping', nargs='?'); ap.add_argument('--rows'); ap.add_argument('--old', action='append')
+ap.add_argument('--apply', action='store_true'); ap.add_argument('--dry-run', action='store_true')
+ap.add_argument('--state-dir'); ap.add_argument('--home'); ap.add_argument('-h', '--help', action='store_true')
+ap.add_argument('--no-compat-link', action='store_true'); ap.add_argument('--partitions-by-cwd', action='store_true')
+ap.add_argument('--own-partitions')   # B226:文件,一行一个绝对路径;enc(路径) 精确等于的分区直接认领(不看记录里的 cwd)
+A = ap.parse_args()
+if A.help or not A.mapping:
+    print(__doc__); sys.exit(0 if A.help else 4)
+
+HOME = os.path.abspath(A.home or os.path.expanduser('~'))
+CJ = os.path.join(HOME, '.claude.json')
+PROJ = os.path.join(HOME, '.claude', 'projects')
+SESS = os.path.join(HOME, '.claude', 'sessions')
+STATE = os.path.abspath(A.state_dir or os.path.join(os.path.dirname(os.path.abspath(A.mapping)), 'reorg-state'))
+FORCE_RSYNC = os.environ.get('REORG_FORCE_RSYNC') == '1'          # 测试:同盘也走 rsync 路径
+FAKE_PROCS = os.environ.get('REORG_FAKE_PROCS')                    # 测试:"pid:name:cwd;…" 代替 /proc 扫描
+STAMP = time.strftime('%Y%m%d-%H%M%S')
+NAMECH = r'(?:[A-Za-z0-9_-]|\.[A-Za-z0-9])'                          # 后边界:路径名还没完(foo-lab、foo.bak;句末的「foo.」不算)
+PREB = r'(?<![A-Za-z0-9_.~-])'                                      # 前边界(B90):/备份盘/home/… 里的 /home/… 不是旧路径
+
+
+def enc(p):  # Claude Code 分区目录名
+    return re.sub(r'[^A-Za-z0-9]', '-', p)
+
+
+# ---------- 路径写法(~/data → /mnt/data 这类 HOME 顶层软链两种写法都认)----------
+ALIASES = []  # [(逻辑前缀, 物理前缀)]
+for n in sorted(os.listdir(HOME)) if os.path.isdir(HOME) else []:
+    p = os.path.join(HOME, n)
+    if os.path.islink(p) and os.path.isdir(p):
+        ALIASES.append((p, os.path.realpath(p)))
+
+
+def phys(p):
+    """规范物理路径;只解析到已存在的最深祖先,其余原样拼回(新路径搬前不存在)。末段不解析(旧路径搬后是兼容软链)。"""
+    p = os.path.abspath(p); head, tail = os.path.dirname(p), [os.path.basename(p)]
+    while head != '/' and not os.path.exists(head):
+        head, t = os.path.dirname(head), os.path.basename(head); tail.insert(0, t)
+    return os.path.join(os.path.realpath(head), *tail)
+
+
+def forms(p):
+    """一个路径在文本里可能的写法 → {样式: 字符串}"""
+    ph = phys(p); out = {'abs': ph}
+    for lo, pp in ALIASES:
+        if ph == pp or ph.startswith(pp + '/'):
+            out['alias'] = lo + ph[len(pp):]
+    for k in list(out):
+        v = out[k]
+        if v == HOME or v.startswith(HOME + '/'):
+            out['~' + k] = '~' + v[len(HOME):]
+    if os.path.abspath(p) != ph:  # 原样写法(含未解析的软链段)
+        out['given'] = os.path.abspath(p)
+        if out['given'].startswith(HOME + '/'):
+            out['~given'] = '~' + out['given'][len(HOME):]
+    return out
+
+
+def text_pairs(old, new):
+    fo, fn = forms(old), forms(new)
+    pairs = {}
+    for k, v in fo.items():
+        nv = fn.get(k) or (fn.get('~abs') if k.startswith('~') else None) or fn.get('alias' if k == 'given' else 'abs') or fn['abs']
+        if k.startswith('~') and not nv.startswith('~'):
+            nv = fn.get('~abs') or fn.get('~alias') or fn['abs']
+        pairs[v] = nv
+    return pairs
+
+
+def sub_paths(text, pairs):
+    if not pairs:
+        return text, 0
+    keys = sorted(pairs, key=len, reverse=True)
+    rx = re.compile(PREB + '(' + '|'.join(re.escape(k) for k in keys) + ')(?!' + NAMECH + ')')
+    return rx.subn(lambda m: pairs[m.group(1)], text)
+
+
+# ---------- 映射 ----------
+def load_rows(path):
+    rows, errs = [], []
+    with open(path, encoding='utf-8') as f:
+        for i, line in enumerate(f):
+            line = line.rstrip('\n')
+            if i == 0 and line.startswith('old\t'):
+                continue
+            if not line.strip() or line.startswith('#'):
+                continue
+            c = line.split('\t')
+            n = len(rows) + 1
+            if len(c) < 2 or not c[0].startswith('/') or not c[1].startswith('/'):
+                errs.append(f'行 {n}:格式不对({line[:80]})'); rows.append(None); continue
+            rows.append({'n': n, 'old': os.path.normpath(c[0]), 'new': os.path.normpath(c[1]), 'note': c[2] if len(c) > 2 else ''})
+    return rows, errs
+
+
+def under(p, root):
+    return p == root or p.startswith(root + '/')
+
+
+def order(rows):
+    """依赖序:B 的新路径是 A 新路径的祖先 ⇒ B 先(先有壳再放进去);A 的旧路径在 B 旧路径之下 ⇒ A 先(先把子项搬出)。
+    两条冲突时(如旧目录与其子项都映射到同一个新目录下)新路径规则优先 —— 子项随父搬走后经父级软链判「已在新位置」。"""
+    rs = [r for r in rows if r]
+    after = {r['n']: set() for r in rs}  # n → 必须先做的行
+    for a in rs:
+        for b in rs:
+            if a is b:
+                continue
+            if b['new'] != a['new'] and under(a['new'], b['new']):
+                after[a['n']].add(b['n'])
+    for a in rs:
+        for b in rs:
+            if a is not b and a['old'] != b['old'] and under(a['old'], b['old']) and a['n'] not in after[b['n']] and b['n'] not in after[a['n']]:
+                after[b['n']].add(a['n'])
+    done, out = set(), []
+    while len(out) < len(rs):
+        ready = [r for r in rs if r['n'] not in done and after[r['n']] <= done]
+        if not ready:
+            raise SystemExit('reorg: mapping 有环依赖')
+        r = min(ready, key=lambda r: r['n']); out.append(r); done.add(r['n'])
+    return out
+
+
+# ---------- 闸:活 claude 进程 ----------
+def claude_procs():
+    if FAKE_PROCS is not None:
+        out = []
+        for x in filter(None, FAKE_PROCS.split(';')):
+            pid, name, cwd = x.split(':', 2); out.append((int(pid), name, cwd))
+        return out
+    out = []
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            comm = open(f'/proc/{d}/comm').read().strip()
+            argv = open(f'/proc/{d}/cmdline', 'rb').read().split(b'\0')
+            a0 = os.path.basename(argv[0].decode(errors='replace')) if argv else ''
+            if comm != 'claude' and a0 != 'claude':
+                continue
+            cwd = os.readlink(f'/proc/{d}/cwd')
+        except OSError:
+            continue
+        name = ''
+        try:
+            name = json.load(open(os.path.join(SESS, d + '.json'))).get('name', '')
+        except (OSError, ValueError):
+            pass
+        out.append((int(d), name or comm, cwd))
+    return out
+
+
+# ---------- 分区目录解码 ----------
+_ls = {}
+
+
+def lsdir(d):
+    if d not in _ls:
+        try:
+            _ls[d] = sorted(os.listdir(d), key=len, reverse=True)
+        except OSError:
+            _ls[d] = []
+    return _ls[d]
+
+
+def decode(dn):
+    """分区目录名 → (最深的真实路径, 剩余尾巴);逐级在文件系统里找 enc(子项) 匹配的最长者,软链不解析。"""
+    cur, rest = '/', dn
+    while rest:
+        hit = None
+        for c in lsdir(cur):
+            e = '-' + enc(c)
+            if rest == e or rest.startswith(e + '-'):
+                hit = c; break
+        if not hit:
+            break
+        cur = os.path.join(cur, hit); rest = rest[len('-' + enc(hit)):]
+        if not os.path.isdir(cur):
+            break
+    return cur, rest
+
+
+# ---------- 日志 / undo ----------
+LOG = os.path.join(STATE, 'MOVE-LOG.tsv')
+UNDO = os.path.join(STATE, 'undo.sh')
+
+
+def log(row, typ, old, new):
+    os.makedirs(STATE, exist_ok=True)
+    new_file = not os.path.exists(LOG)
+    with open(LOG, 'a', encoding='utf-8') as f:
+        if new_file:
+            f.write('time\trow\ttype\told\tnew\n')
+        f.write(f'{time.strftime("%F %T")}\t{row}\t{typ}\t{old}\t{new}\n')
+    write_undo()
+
+
+def q(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def write_undo():
+    ents = []
+    with open(LOG, encoding='utf-8') as f:
+        next(f)
+        for line in f:
+            t, row, typ, old, new = line.rstrip('\n').split('\t')
+            ents.append((row, typ, old, new))
+    L = ['#!/usr/bin/env bash', f'# reorg undo(按 {LOG} 逆序生成;每次 --apply 记一步就重生成)。先通读再跑;跑完 MOVE-LOG 不会自动清。',
+         'set -u; fail=0; step() { echo "undo: $*"; }; bad() { echo "undo: ✗ $*" >&2; fail=1; }',
+         f'CJ={q(CJ)}; PROJ={q(PROJ)}']
+    for row, typ, old, new in reversed(ents):
+        L.append(f'# 行 {row} · {typ}')
+        if typ == 'symlink':
+            L.append(f'[[ -L {q(old)} ]] && rm {q(old)} && step "删兼容软链 {old}" || bad "软链 {old} 不在"')
+        elif typ == 'mv':
+            L.append(f'[[ -e {q(old)} || -L {q(old)} ]] && bad "{old} 已存在,不覆盖" || {{ mv -T {q(new)} {q(old)} && step "mv {new} → {old}" || bad "mv {new}"; }}')
+        elif typ == 'rsync':
+            L.append(f'if [[ -e {q(old)} ]]; then bad "{old} 已存在,不覆盖"; else mkdir -p {q(os.path.dirname(old))} && rsync -aHAX {q(new + "/")} {q(old + "/")} && rsync -aHAX --checksum {q(new + "/")} {q(old + "/")} '
+                     f'&& [[ -z $(rsync -aHAXn --checksum -i {q(new + "/")} {q(old + "/")}) ]] && rm -rf {q(new)} && step "rsync {new} → {old}" || bad "rsync {new} → {old}"; fi')
+        elif typ == 'rmdir':
+            L.append(f'mkdir -p {q(old)} && step "重建 {old}"')
+        elif typ == 'mkdir':
+            L.append(f'rmdir {q(old)} 2>/dev/null && step "删空目录 {old}" || true')
+        elif typ == 'key':
+            L.append(f'python3 -I - {q(CJ)} {q(new)} {q(old)} <<\'PY\' && step "键 {new} → {old}" || bad "键 {new}"\n'
+                     'import json,os,sys\nf,a,b=sys.argv[1:4]; d=json.load(open(f)); p=d.get("projects",{})\n'
+                     'if a in p and b not in p:\n    d["projects"]={(b if k==a else k):v for k,v in p.items()}\n'
+                     '    t=f+".reorg-undo-tmp"; open(t,"w").write(json.dumps(d,indent=2,ensure_ascii=False)); os.chmod(t,os.stat(f).st_mode&0o777); os.replace(t,f)\n'
+                     'elif b in p: pass\nelse: sys.exit(1)\nPY')
+        elif typ == 'partition':
+            L.append(f'[[ -e "$PROJ"/{q(old)} ]] && bad "分区 {old} 已存在" || {{ mv -T "$PROJ"/{q(new)} "$PROJ"/{q(old)} && step "分区 {new} → {old}" || bad "分区 {new}"; }}')
+        elif typ == 'memory':  # old = 文件,new = 备份
+            L.append(f'cp -p {q(new)} {q(old)} && step "memory 还原 {old}" || bad "memory {old}"')
+        elif typ == 'worktree':  # 不逆:搬回后指针又旧了,搬回之后在旧位置重修
+            L.append(f': # worktree {old}:undo 跑完后在旧位置重修 git -C <旧主仓> worktree repair <旧树>({new.split(" · ")[0]})')
+        elif typ == 'nolink':
+            L.append(f': # {old}:没留兼容软链(--no-compat-link),无可撤')
+        elif typ == 'json-backup':
+            L.append(f': # .claude.json 改前备份在 {new}(整份还原 = cp -p 它 {CJ},会丢之后的所有改动,一般不用)')
+    L.append('exit $fail')
+    with open(UNDO, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(L) + '\n')
+    os.chmod(UNDO, 0o755)
+
+
+# ---------- 各步 ----------
+def same_fs(a, b):
+    def dev(p):
+        while not os.path.exists(p):
+            p = os.path.dirname(p)
+        return os.stat(p).st_dev
+    return (not FORCE_RSYNC) and dev(a) == dev(b)
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f'{" ".join(cmd)} 失败 rc={r.returncode}: {r.stderr.strip()[:300]}')
+    return r.stdout
+
+
+def mkdirs(p, row):
+    miss = []
+    while not os.path.exists(p):
+        miss.insert(0, p); p = os.path.dirname(p)
+    for m in miss:
+        os.mkdir(m); log(row, 'mkdir', m, '-')
+
+
+def move_one(src, dst, row):
+    mkdirs(os.path.dirname(dst), row)
+    if same_fs(src, os.path.dirname(dst)):
+        os.rename(src, dst); log(row, 'mv', src, dst); return 'mv'
+    s, d = src + '/' if os.path.isdir(src) and not os.path.islink(src) else src, dst + ('/' if os.path.isdir(src) and not os.path.islink(src) else '')
+    run(['rsync', '-aHAX', s, d]); run(['rsync', '-aHAX', '--checksum', s, d])
+    diff = run(['rsync', '-aHAXn', '--checksum', '-i', s, d]).strip()
+    if diff:
+        raise RuntimeError(f'rsync 两遍后仍有差异,不删源 {src}:{diff[:300]}')
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.rmtree(src)
+    else:
+        os.remove(src)
+    log(row, 'rsync', src, dst); return 'rsync'
+
+
+def load_cj():
+    with open(CJ, encoding='utf-8') as f:
+        return json.load(f)
+
+
+JSON_BACKED = []
+DONE_KEYS = []
+
+
+def save_cj(d, row):
+    if not JSON_BACKED:
+        b = f'{CJ}.bak-{STAMP}'; shutil.copy2(CJ, b); JSON_BACKED.append(b); log(row, 'json-backup', CJ, b)
+    t = CJ + '.reorg-tmp'
+    with open(t, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(d, indent=2, ensure_ascii=False))
+    os.chmod(t, os.stat(CJ).st_mode & 0o777); os.replace(t, CJ)
+
+
+def key_moves(r):
+    """[(旧键, 新键)];键按物理路径比(Claude Code 记的是进程 cwd = 物理路径),也认原样写法。"""
+    try:
+        keys = list(load_cj().get('projects', {}))
+    except (OSError, ValueError):
+        return []
+    op, np_ = phys(r['old']), phys(r['new'])
+    olds = {r['old']: r['new']}; olds[op] = np_   # 同串时物理写法优先(键 = 物理 cwd)
+    out = []
+    for k in keys:
+        if k in CLAIM_KEYS:
+            continue
+        for o, n in sorted(olds.items(), key=lambda x: -len(x[0])):
+            if under(k, o):
+                out.append((k, n + k[len(o):])); break
+    return out
+
+
+_CWD_RX = re.compile(r'"cwd":"((?:[^"\\]|\\.)*)"')
+
+
+def part_cwds(dn, nfiles=5, nlines=200):
+    """分区目录里对话记录记的 cwd 集合(取最新 nfiles 份 .jsonl 各前 nlines 行;只读)"""
+    d = os.path.join(PROJ, dn); out = set()
+    try:
+        fs = sorted((f for f in os.listdir(d) if f.endswith('.jsonl')), key=lambda f: os.stat(os.path.join(d, f)).st_mtime, reverse=True)
+    except OSError:
+        return out
+    for f in fs[:nfiles]:
+        try:
+            with open(os.path.join(d, f), encoding='utf-8', errors='replace') as fh:
+                for i, line in enumerate(fh):
+                    if i >= nlines:
+                        break
+                    for m in _CWD_RX.finditer(line):
+                        try:
+                            out.add(json.loads('"' + m.group(1) + '"'))
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+    return out
+
+
+OWN = set()   # B226:--own-partitions 认领的分区目录名(精确)
+if A.own_partitions:
+    try:
+        for _l in open(A.own_partitions, encoding='utf-8'):
+            _l = _l.strip()
+            if _l.startswith('/'):
+                OWN.add(enc(phys(_l)))
+    except OSError as e:
+        print(f'reorg: --own-partitions 读不了:{e}', file=sys.stderr); sys.exit(4)
+
+
+def partition_moves(r, kmoves, notes=None):
+    """[(旧目录名, 新目录名, 依据)];notes(list)收「没动的同前缀分区」说明"""
+    out, seen = [], set()
+    if not os.path.isdir(PROJ):
+        return out
+    names = set(os.listdir(PROJ))
+    for ko, kn in kmoves:
+        if enc(ko) in CLAIM_DIRS:
+            continue
+        if enc(ko) in names and enc(ko) != enc(kn):
+            out.append((enc(ko), enc(kn), '键')); seen.add(enc(ko))
+    op, np_ = phys(r['old']), phys(r['new'])
+    pre = enc(op)
+    for dn in sorted(names):
+        if dn in seen or dn in CLAIM_DIRS or not (dn == pre or dn.startswith(pre + '-')):
+            continue
+        if A.partitions_by_cwd and dn != pre and dn not in OWN:   # 子目录分区还是同前缀兄弟?名字分不开 ⇒ 看对话记录里的 cwd(B226:表里登记的工位分区按精确名认领,不看 cwd)
+            cw = part_cwds(dn)
+            # 记录里的 cwd 是「当时」的:分区被上一次搬动改过名的话,里面记的还是那次搬之前的路径(本次的新路径一侧)⇒ 换算回旧路径一侧,且要与分区名对得上
+            if not any(under(c, op) or under(c, r['old']) or (under(c, np_) and enc(op + c[len(np_):]) == dn) for c in cw):
+                if notes is not None:
+                    notes.append(f'分区 {dn} 不动:' + ('对话记录的 cwd 不在旧路径下(同前缀的兄弟目录:' + sorted(cw)[0] + ')' if cw else '没有对话记录可证它在旧路径下'))
+                continue
+        p, tail = decode(dn)
+        if under(p, op):
+            nn = enc(np_ + p[len(op):]) + tail
+            if nn != dn:
+                out.append((dn, nn, '解码')); seen.add(dn)
+        elif under(op, p):  # 解码停在旧路径的祖先:旧路径本身没找到(已搬走且无软链)⇒ 按前缀
+            nn = enc(np_) + dn[len(pre):]
+            out.append((dn, nn, '前缀')); seen.add(dn)
+    return out
+
+
+def memory_files():
+    out = []
+    if not os.path.isdir(PROJ):
+        return out
+    for dn in sorted(os.listdir(PROJ)):
+        m = os.path.join(PROJ, dn, 'memory')
+        for root, _, fs in os.walk(m):
+            for f in fs:
+                if f.endswith('.md'):
+                    out.append(os.path.join(root, f))
+    return out
+
+
+MEM_DANG = {}  # B217-②:memory 文件 → [(行号, 替换后的路径)] —— 替换后指向不存在的路径(只列不改)
+TAIL = re.compile(r'[^\s`\'"()<>\[\]{}|,;*，。、；：（）「」『』《》！？]*')
+
+
+def mem_dangling(s, pairs):
+    """替换点后面接着的路径尾巴拼上:旧写法 + 尾巴、新写法 + 尾巴都不存在 ⇒ 列出(干跑时旧的还在、--apply 后新的在;都不在 = 本来就指着不在的东西)"""
+    if not pairs:
+        return []
+    keys = sorted(pairs, key=len, reverse=True)
+    rx = re.compile(PREB + '(' + '|'.join(re.escape(k) for k in keys) + ')(?!' + NAMECH + ')')
+    out, seen = [], set()
+    for m in rx.finditer(s):
+        tail = re.sub(r'(:\d+)+$', '', TAIL.match(s, m.end()).group(0)).rstrip('.:')
+        short = re.match(r'[\x21-\x7e]*', tail).group(0).rstrip('.:')  # 路径后面紧跟中文(「…/notes里」)时,截到第一个非 ASCII 字符再试一次
+        o, nw = m.group(1) + tail, pairs[m.group(1)] + tail
+        ex = lambda q: os.path.lexists(os.path.expanduser(q))
+        if not any(ex(k + t) for k in (m.group(1), pairs[m.group(1)]) for t in {tail, short}) and nw not in seen:
+            seen.add(nw); out.append((s.count('\n', 0, m.start()) + 1, nw))
+    return out
+
+
+def memory_plan(r, pmoves):
+    pairs = text_pairs(r['old'], r['new'])
+    prx = None
+    if pmoves:
+        pm = {a: b for a, b, _ in pmoves}
+        prx = (re.compile('(?<=/)(' + '|'.join(re.escape(a) for a in sorted(pm, key=len, reverse=True)) + ')(?=/)'), pm)
+    out = []
+    for f in memory_files():
+        try:
+            s = open(f, encoding='utf-8').read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        t, n = sub_paths(s, pairs)
+        if n:
+            MEM_DANG[f] = mem_dangling(s, pairs)
+        if prx:
+            t, k = prx[0].subn(lambda m: prx[1][m.group(1)], t); n += k
+        if n:
+            out.append((f, n, t))
+    return out
+
+
+# ---------- 主流程 ----------
+CLAIM_KEYS, CLAIM_DIRS = set(), set()  # 干跑时前面行已认领的键 / 分区目录(--apply 时真改名了,自然不再匹配)
+VIRT = []  # 干跑时前面行「将要」做的搬动 [(新, 旧)],后面的行按它判存在 / 撞名(--apply 时为空,磁盘就是真相)
+
+
+def vpath(p):
+    for nw, od in reversed(VIRT):
+        if under(p, nw):
+            return od + p[len(nw):]
+    return p
+
+
+def vexists(p):
+    return os.path.lexists(vpath(p))
+
+
+def plan_row(r, procs):
+    """→ dict(status, ...);不改磁盘"""
+    o, n = r['old'], r['new']
+    P = {'row': r, 'refuse': [], 'error': None, 'notes': []}
+    op, np_ = phys(o), phys(n)
+    o_ex = os.path.lexists(o)
+    if under(np_, op) and np_ != op:
+        P['error'] = '新路径在旧路径之内'; return P
+    if os.path.islink(o) and os.path.realpath(o) == os.path.realpath(n) or (op == np_) or (not o_ex and os.path.exists(n)):
+        P['status'] = 'done'
+    elif o_ex and os.path.realpath(vpath(n)) == os.path.realpath(o):
+        P['status'] = 'done'; P['notes'].append('随前面行的父目录一起搬过去(经父级软链可达)')
+    elif not o_ex:
+        P['error'] = '旧路径不在,新路径也不在'; return P
+    else:
+        P['status'] = 'todo'
+        if vexists(n):
+            kids = sorted(os.listdir(o)) if os.path.isdir(o) and not os.path.islink(o) else None
+            if kids is None:
+                P['refuse'].append(f'新路径已存在且旧路径不是目录'); kids = []
+            clash = [k for k in kids if vexists(os.path.join(n, k))]
+            if clash:
+                P['refuse'].append('并入撞名:' + ' '.join(clash[:8]) + (' …' if len(clash) > 8 else ''))
+            P['how'] = f'并入 {len(kids)} 项' + ('(并入前面行建的目录)' if vpath(n) != n else '')
+            P['kids'] = kids
+        else:
+            P['how'] = '整目录'
+        P['fs'] = '同盘 rename' if same_fs(o, os.path.dirname(n)) else '跨盘 rsync×2+校验'
+        rp = os.path.realpath(o)
+        for pid, name, cwd in procs:
+            if under(cwd, rp) or under(cwd, o):
+                P['refuse'].append(f'有活会话 pid {pid} · {name} · {cwd}')
+    P['wtpre'] = wt_prefixes(o)
+    if P['status'] == 'todo' and os.path.isdir(o) and not os.path.islink(o):
+        P['wt'] = wt_pairs(o, n, P['wtpre'])
+    d = os.path.dirname(o)
+    if os.path.lexists(d) and under(os.path.join(os.path.realpath(d), os.path.basename(o)), os.path.realpath(n)):
+        P['notes'].append('父目录已链到新位置 ⇒ 不建兼容链(B84)')
+    P['keys'] = key_moves(r)
+    P['parts'] = partition_moves(r, P['keys'], P['notes'])
+    names = set(os.listdir(PROJ)) if os.path.isdir(PROJ) else set()
+    for a, b, _ in P['parts']:
+        if b in names:
+            P['refuse'].append(f'分区目录 {b} 已存在(要先合并)')
+        if len(b) > 200:
+            P['refuse'].append(f'分区目录名 {len(b)} 字符 > 200(Claude Code 截断 + 哈希规则未实证)')
+    if P['keys']:
+        try:
+            have = set(load_cj().get('projects', {}))
+            for a, b in P['keys']:
+                if b in have:
+                    P['refuse'].append(f'.claude.json 已有新键 {b}')
+        except (OSError, ValueError):
+            pass
+    P['mem'] = memory_plan(r, P['parts'])
+    return P
+
+
+def show_dang(mem, pre='      '):  # B217-②
+    for f, _, _ in mem:
+        for ln, q in MEM_DANG.get(f, []):
+            print(f'{pre}⚠️ memory 替换后不存在(只列不改,请人工看):{f}:{ln} → {q}')
+
+
+def show(P, i):
+    r = P['row']
+    head = f'[{i:2d}] 行 {r["n"]:2d}  {r["old"]}  →  {r["new"]}' + (f'   ({r["note"]})' if r['note'] else '')
+    print(head)
+    if P['error']:
+        print(f'      ✗ 错误:{P["error"]}'); return
+    st = '已在新位置' if P['status'] == 'done' else f'{P["how"]} · {P["fs"]}'
+    print(f'      搬:{st}' + ('' if P['status'] == 'done' else ' · 不留兼容软链' if A.no_compat_link else ' · 留兼容软链'))
+    for x in P['refuse']:
+        print(f'      ⛔ 拒绝:{x}')
+    print(f'      分区键 {len(P["keys"])} 个 · 分区目录 {len(P["parts"])} 个 · memory {len(P["mem"])} 个文件 {sum(m[1] for m in P["mem"])} 处')
+    for a, b, why in P['parts']:
+        print(f'        分区 {a} → {b}({why})')
+    if not A.apply:  # --apply 时按改完的文本在 apply_row 里列,不在计划里重复列
+        show_dang(P['mem'])
+    for x in P['notes']:
+        print(f'      注:{x}')
+    for m, w in P.get('wt', []):
+        print(f'      worktree:搬后 git -C {m} worktree repair {w}(B92)')
+
+
+# ---------- worktree(v4.30 B92)----------
+# 搬含 worktree 的目录后,主仓 .git/worktrees/<id>/gitdir 与树的 .git 文件都还写着旧绝对路径 ⇒ git 两头都找不到对方。
+# 搬完逐棵 `git -C <主仓> worktree repair <树>`(主仓、树都搬了也能双向修好),再 `git -C <树> status -sb` 验,结果进 MOVE-LOG。
+WT_SKIP = {'.git', 'node_modules', '__pycache__', '.venv', 'venv'}
+WT_DEPTH = int(os.environ.get('REORG_WT_DEPTH', '6'))
+
+
+def wt_prefixes(o):  # 旧路径在 git 指针里可能的写法(绝对 / 物理 / 软链别名),长的先
+    return sorted({v for k, v in forms(o).items() if not k.startswith('~')} | {os.path.abspath(o)}, key=len, reverse=True)
+
+
+def _gitfile(d):  # d/.git 是文件 ⇒ 其 gitdir: 指向;否则 None
+    try:
+        with open(os.path.join(d, '.git'), encoding='utf-8') as f:
+            s = f.readline().strip()
+    except OSError:
+        return None
+    return s[7:].strip() if s.startswith('gitdir:') else None
+
+
+def wt_pairs(scan, nw, pre):
+    """scan 下(不跟软链,深度 ≤ WT_DEPTH)的主仓与 linked worktree → [(主仓新路径, 树新路径)];指针里落在旧路径下的按 旧→nw 换算。
+    子模块的 .git 文件指 .git/modules/,不算"""
+    def m(p):
+        p = os.path.normpath(p if os.path.isabs(p) else os.path.join(scan, p))
+        for x in pre:
+            if under(p, x):
+                return nw + p[len(x):]
+        return p
+    out, base = set(), scan.rstrip('/').count('/')
+    for d, subs, _ in os.walk(scan):
+        wd = os.path.join(d, '.git', 'worktrees')
+        if os.path.isdir(wd):
+            for i in sorted(os.listdir(wd)):
+                try:
+                    g = open(os.path.join(wd, i, 'gitdir'), encoding='utf-8').readline().strip()
+                except OSError:
+                    continue
+                if g:
+                    out.add((m(d), m(os.path.dirname(g))))
+        g = _gitfile(d)
+        if g and '/.git/worktrees/' in g:
+            out.add((m(g.split('/.git/worktrees/')[0]), m(d)))
+        subs[:] = [x for x in subs if x not in WT_SKIP] if d.count('/') - base < WT_DEPTH else []
+    return sorted(out)
+
+
+def wt_ok(w):
+    r = subprocess.run(['git', '-C', w, 'status', '-sb'], capture_output=True, text=True)
+    return r.returncode == 0, (r.stdout.splitlines() or [''])[0] if r.returncode == 0 else r.stderr.strip().splitlines()[-1:]
+
+
+def wt_repair(P, only_broken=False):
+    n, nw = P['row']['n'], P['row']['new']
+    if not os.path.isdir(nw):
+        return
+    for m, w in wt_pairs(nw, nw, P['wtpre']):
+        if not (os.path.isdir(m) and os.path.isdir(w)):
+            log(n, 'worktree', w, f'{m} · 跳过:主仓或树不在(等它那一行搬完再修)'); continue
+        if only_broken and wt_ok(w)[0]:
+            continue
+        r = subprocess.run(['git', '-C', m, 'worktree', 'repair', w], capture_output=True, text=True)
+        ok, st = wt_ok(w)
+        gp = _gitfile(w) or ''
+        stale = '' if under(os.path.realpath(gp), os.path.realpath(m)) else f' · ⚠️ 树的 .git 仍指 {gp}(旧路径经父级软链可达,git 不改)'
+        msg = f'{m} · repair rc={r.returncode} · status ' + (f'ok {st}' if ok else f'✗ {" ".join(st)}') + stale
+        log(n, 'worktree', w, msg.replace('\t', ' ').replace('\n', ' '))
+        print(f'      worktree:{w} ⇐ {m} · {"ok" if ok else "✗ 修后 git status 仍失败"}')
+        if not ok:
+            raise RuntimeError(f'worktree repair 后 git -C {w} status 仍失败:{" ".join(st)}')
+
+
+def compat_link(o, nw, n):
+    """旧路径 o 留兼容软链 → nw(--no-compat-link ⇒ 不留,只记一行)。v4.29 B84:o 的父目录(或更上层)已是软链、解析后落在 nw 之内 ⇒ 链会建在新位置里指向自己
+    (旧目录本身已是指向新位置的软链 ⇒ 会出现 a/a 无限循环)⇒ 跳过并记一行;旧路径经父级链已可达"""
+    if A.no_compat_link:
+        log(n, 'nolink', o, '-'); return
+    d = os.path.dirname(o)
+    land = os.path.join(os.path.realpath(d), os.path.basename(o)) if os.path.lexists(d) else o
+    if under(land, os.path.realpath(nw)):
+        log(n, 'skip', o, f'父目录已链,跳过(会落在 {land},在新位置之内)'); return
+    mkdirs(d, n); os.symlink(nw, o); log(n, 'symlink', o, nw)
+
+
+def apply_row(P):
+    r = P['row']; n = r['n']; o, nw = r['old'], r['new']
+    if P['status'] == 'todo':
+        if 'kids' in P:
+            for k in P['kids']:
+                move_one(os.path.join(o, k), os.path.join(nw, k), n)
+            os.rmdir(o); log(n, 'rmdir', o, '-')
+        else:
+            move_one(o, nw, n)
+        wt_repair(P)                     # 先修再建兼容链:链在时旧指针经它仍可达,git worktree repair 会当没坏、不改
+        compat_link(o, nw, n)
+    elif not os.path.lexists(o) and not os.path.islink(o) and os.path.exists(nw):
+        compat_link(o, nw, n)
+    if P['status'] == 'done':
+        wt_repair(P, only_broken=True)   # 幂等:搬完但没修就中断的行,重跑补修
+    if P['keys']:
+        d = load_cj(); p = d.get('projects', {}); m = dict(P['keys'])
+        d['projects'] = {m.get(k, k): v for k, v in p.items()}
+        save_cj(d, n)
+        for a, b in P['keys']:
+            log(n, 'key', a, b); DONE_KEYS.append((a, b))
+    for a, b, _ in P['parts']:
+        os.rename(os.path.join(PROJ, a), os.path.join(PROJ, b)); log(n, 'partition', a, b)
+    _ls.clear()
+    mp = memory_plan(r, P['parts'])  # 分区已改名 ⇒ 按新位置重算
+    for f, cnt, t in mp:
+        rel = os.path.relpath(f, HOME)
+        b = os.path.join(STATE, 'backups', STAMP, rel)
+        os.makedirs(os.path.dirname(b), exist_ok=True); shutil.copy2(f, b)
+        with open(f, 'w', encoding='utf-8') as fh:
+            fh.write(t)
+        log(n, 'memory', f, b)
+    show_dang(mp)
+
+
+def main():
+    rows, errs = load_rows(A.mapping)
+    sel = [r for r in rows if r]
+    if A.rows:
+        want = set()
+        for part in A.rows.split(','):
+            a, _, b = part.partition('-'); want.update(range(int(a), int(b or a) + 1))
+        sel = [r for r in sel if r['n'] in want]
+    if A.old:
+        olds = {os.path.normpath(x) for x in A.old}
+        sel = [r for r in sel if r['old'] in olds]
+    seq = order(sel)
+    procs = claude_procs()
+    mode = 'APPLY' if A.apply else 'DRY-RUN'
+    print(f'# reorg {mode} {time.strftime("%F %T")} · mapping {A.mapping} · {len(seq)} 行(依赖序)· HOME {HOME} · state {STATE}')
+    print(f'# 分区目录名规则 enc = 非 [A-Za-z0-9] → - · 软链写法 {ALIASES} · 活 claude 进程 {len(procs)} 个')
+    for e in errs:
+        print(f'✗ {e}')
+    nerr, nref = len(errs), 0
+    for i, r in enumerate(seq, 1):
+        _ls.clear()
+        P = plan_row(r, procs)
+        show(P, i)
+        if P['error']:
+            nerr += 1; continue
+        if P['refuse']:
+            nref += 1; continue
+        if not A.apply:
+            if P['status'] == 'todo':
+                VIRT.append((r['new'], r['old']))
+            CLAIM_KEYS.update(a for a, _ in P['keys']); CLAIM_DIRS.update(a for a, _, _ in P['parts'])
+        if A.apply:
+            try:
+                apply_row(P); print('      ✓ 完成')
+            except Exception as ex:  # 停在这一行;已做的步骤都在 MOVE-LOG / undo.sh 里
+                print(f'      ✗ 失败:{ex} —— 停。已做的步骤见 {LOG},逆序还原 {UNDO}'); nerr += 1; break
+    if A.apply and DONE_KEYS:  # 别的活 claude 进程拿着旧的内存副本写回 .claude.json 会把键改回去 ⇒ 等几秒复核
+        time.sleep(float(os.environ.get('REORG_RECHECK_S', '3')))
+        have = set(load_cj().get('projects', {}))
+        lost = [(a, b) for a, b in DONE_KEYS if b not in have or a in have]
+        for a, b in lost:
+            print(f'⚠️ 复核:键 {a} → {b} 被写回了(有活 claude 进程在写 .claude.json?)⇒ 关掉它后重跑本命令(幂等,只补键)')
+        nerr += bool(lost)
+    print(f'# 合计:{len(seq)} 行 · 错误 {nerr} · 拒绝 {nref}' + (f' · MOVE-LOG {LOG} · undo {UNDO}' if A.apply else ''))
+    sys.exit(1 if nerr else 2 if nref else 0)
+
+
+if __name__ == '__main__':
+    main()

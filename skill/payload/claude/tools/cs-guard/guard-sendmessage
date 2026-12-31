@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+# guard-sendmessage (B95, 2026-10-26; v4.33) — PreToolUse hook on SendMessage inside a controller-staff workspace: refuse a `to`
+# that is a protocol ROLE NAME instead of an address. Reads the hook JSON on stdin; exit 2 + stderr = deny (stderr goes back to
+# the model); exit 0 = allow.
+# Why: a staff line sent {"to": "controller"} four times (10-14 … 10-26, three workspaces). Claude Code finds no session of that
+# name, fuzzy-matches over the WHOLE machine and proposes `controller-staff` — the head workspace's controller. One confirmation
+# away from a cross-workspace misdelivery. The roster's first column is a role, not an address; the address is the uds column
+# or `<beacons>/bin/sessions-here --addr <role>`.
+# Scope: only when an ancestor of cwd has `_beacons/` (a controller-staff workspace); any other directory ⇒ exit 0, untouched.
+# Rule: deny iff `to` (case-insensitive, no [ref]) ∈ ROLES ∪ roles registered in that workspace (`_beacons/roles.tsv` first
+# column, `_beacons/<dir>/` names) AND no live registered session (~/.claude/sessions/<pid>.json) carries exactly that name.
+# `uds:…`, `name [ref]`, any other name ⇒ allow. Never raises: any internal error ⇒ allow (exit 0), like guard-blast.
+# B100 (2026-10-27; v4.36): a STAFF line (cwd strictly below a workspace root) may only message (a) its own controller (a live
+# session whose cwd = that root), (b) a line its assignment.md `协作方` row names, (c) `main`. Anything else that resolves
+# (uds path or exact session name in ~/.claude/sessions/) to another session ⇒ deny: chain of command, report to your own
+# controller. Why: instance staff lines kept writing straight to the head controller and to other workspaces (10-22, 10-27).
+# A `to` that resolves to nothing ⇒ allow (no guessing, as B95). The controller (cwd = root) is never restricted.
+# B269 (2026-12-09; v4.97): a branch line's superior is its PARENT line. (d) a staff line and its parent / its branch may message
+# each other, both directions — proof: the branch's `岔自: <parent>` (its beacon.md or assignment.md) OR the parent beacon's
+# `## branches` row `- <date> · 岔出 <branch>`; either one is enough. Same workspace only (out-of-area stays controller-only).
+# Parent gone (the `to` matches only a dead registry entry whose cwd is the parent's directory, or the parent order's `name`) ⇒
+# deny and point at the controller. Any error inside the B269 code ⇒ that code says nothing and the pre-B269 rule decides.
+import json, os, re, sys, time
+
+ROLES = {"controller", "monitor", "research", "research2", "fix", "fix1", "fix2", "dev1"}
+LOG = os.path.expanduser(os.environ.get("CS_GUARD_LOG") or "~/.cache/cs-guard/guard.log")   # B255: smoke tests point this elsewhere
+
+
+def workspace_root(cwd):
+    d = os.path.abspath(cwd or os.getcwd())
+    while True:
+        if os.path.isdir(os.path.join(d, "_beacons")): return d
+        p = os.path.dirname(d)
+        if p == d: return None
+        d = p
+
+
+def registered_roles(root):
+    b = os.path.join(root, "_beacons"); out = set()
+    try:
+        with open(os.path.join(b, "roles.tsv"), encoding="utf-8") as f:
+            for l in f:
+                l = l.strip()
+                if l and not l.startswith("#"): out.add(l.split("\t")[0].strip().lower())
+    except OSError: pass
+    try:
+        for n in os.listdir(b):
+            if os.path.isdir(os.path.join(b, n)) and not n.startswith((".", "_")) and n not in ("bin", "archive", "story"):
+                out.add(n.lower())
+    except OSError: pass
+    return out
+
+
+def live_session_names():
+    reg = os.path.expanduser(os.environ.get("CS_GUARD_SESSIONS") or "~/.claude/sessions"); names = set()
+    try: files = os.listdir(reg)
+    except OSError: return names
+    for f in files:
+        if not f.endswith(".json"): continue
+        pid = f[:-5]
+        if not pid.isdigit(): continue
+        try: os.kill(int(pid), 0)
+        except OSError: continue
+        try:
+            n = json.load(open(os.path.join(reg, f))).get("name")
+            if n: names.add(str(n))
+        except Exception: pass
+    return names
+
+
+def live_sessions():
+    reg = os.path.expanduser(os.environ.get("CS_GUARD_SESSIONS") or "~/.claude/sessions"); out = []
+    try: files = os.listdir(reg)
+    except OSError: return out
+    for f in files:
+        if not f.endswith(".json") or not f[:-5].isdigit(): continue
+        try: os.kill(int(f[:-5]), 0)
+        except OSError: continue
+        try: out.append(json.load(open(os.path.join(reg, f))))
+        except Exception: pass
+    return out
+
+
+def first_seg(root, cwd):
+    rel = os.path.relpath(os.path.abspath(cwd), root)
+    return None if rel == "." or rel.startswith("..") else rel.split(os.sep, 1)[0]
+
+
+# B255 (2026-12-07; v4.85): who am I = the session's START directory, not the shell's current one. The hook JSON `cwd` follows
+# every `cd` in Bash, so a controller whose shell sat in <root>/_beacons (or issues/, its code repo …) was judged a staff line
+# "_beacons" and every reply to head was refused (demo_ws 12-07 13:45; 17 of 27 real B100 refusals 10-27…12-07 had such a
+# cwd). Same source as `sessions-here --whoami`: the registry entry ~/.claude/sessions/<pid>.json — matched by the hook's
+# session_id, else by walking up from the hook's parent pid; neither ⇒ fall back to the hook cwd. B257: in that fallback the v4.84
+# rule holds unchanged (any directory below the root, `_beacons/` included, is a staff line) — role_of() no longer relaxes it.
+def self_cwd(d):
+    reg = os.path.expanduser(os.environ.get("CS_GUARD_SESSIONS") or "~/.claude/sessions")
+    sid = d.get("session_id")
+    if sid:
+        for s in live_sessions():
+            if s.get("sessionId") == sid and s.get("cwd"): return s["cwd"], "registry:session_id"
+    p = os.getppid()
+    for _ in range(12):
+        if p <= 1: break
+        f = os.path.join(reg, f"{p}.json")
+        if os.path.isfile(f):
+            try:
+                c = json.load(open(f)).get("cwd")
+                if c: return c, "registry:ancestor"
+            except Exception: pass
+        try:
+            with open(f"/proc/{p}/stat") as fh: p = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except Exception: break
+    return d.get("cwd") or os.getcwd(), "hook-cwd"
+
+
+def role_table(root):
+    """roles.tsv rows [(role, dir, realdir)]; None = no table (relative mode)."""
+    f = os.path.join(root, "_beacons", "roles.tsv"); rows = []
+    try:
+        for l in open(f, encoding="utf-8"):
+            if not l.strip() or l.lstrip().startswith("#"): continue
+            parts = l.rstrip("\n").split("\t")
+            if len(parts) < 2: continue
+            d = os.path.abspath(os.path.expanduser(parts[1].strip()))
+            rows.append((parts[0].strip(), d, os.path.realpath(d)))
+    except OSError: return None
+    return rows
+
+
+def role_of(root, cwd):
+    """Staff role of a directory, or None = the controller. B257 (2026-12-07): only the root itself is the controller (plus a
+    roles.tsv row literally named `controller`, worktree form — mirrors sessions-here); ANY directory below the root is a staff
+    line, registered or not (v4.84 rule). Role name: the first matching roles.tsv row, else the first path segment (old reading).
+    v4.85 had made every unregistered subdirectory the controller, so a staff line STARTED in one (in an area with no
+    roles.tsv) escaped B100; the controller-whose-shell-wandered case is solved by self_cwd() reading the START directory."""
+    c = os.path.abspath(cwd); cr = os.path.realpath(c)
+    if c == root or cr == os.path.realpath(root): return None
+    rows = role_table(root)
+    for r, d, dr in rows or ():
+        for x in (c, cr):
+            if x == d or x.startswith(d + os.sep) or x == dr or x.startswith(dr + os.sep):
+                return None if r == "controller" else r
+    return first_seg(root, c) or first_seg(os.path.realpath(root), cr)
+
+
+def collaborators(root, role):
+    try:
+        for l in open(os.path.join(root, "_beacons", role, "assignment.md"), encoding="utf-8"):
+            if "协作方" in l:
+                v = l.split(":", 1)[-1].split("·", 1)[0]
+                return {t.lower() for t in re.findall(r"[\w.-]+", v) if t.lower() != "none"}
+    except OSError: pass
+    return set()
+
+
+BRANCH_RE = re.compile(r"^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?岔自(?:\*\*)?[ \t]*[:：][ \t]*`?([A-Za-z0-9_.-]+)", re.M)   # = branch-line parent_of
+
+
+def _text(f):
+    try:
+        with open(f, encoding="utf-8", errors="replace") as h: return h.read()
+    except OSError: return ""
+
+
+def branch_parent(root, role):
+    """B269: the parent a line names in its own `岔自` (beacon.md first, then assignment.md); None = not a branch line."""
+    b = os.path.join(root, "_beacons")
+    for f in (os.path.join(b, role, "beacon.md"), os.path.join(b, role, "assignment.md")):
+        m = BRANCH_RE.search(_text(f))
+        if m: return m.group(1)
+    return None
+
+
+def is_parent(root, parent, child):
+    """B269: parent → child registered by either side (child's 岔自, or the parent beacon's `## branches` row)."""
+    if not parent or not child or parent.lower() == child.lower(): return False
+    if (branch_parent(root, child) or "").lower() == parent.lower(): return True
+    b = os.path.join(root, "_beacons")
+    fs = [os.path.join(b, "controller.md")] if parent == "controller" else [os.path.join(b, parent, "beacon.md"), os.path.join(b, parent + ".md")]
+    row = re.compile(rf"^[ \t]*-[ \t]*\d{{4}}-\d\d-\d\d[ \t]*·[ \t]*岔出[ \t]+{re.escape(child)}(?![A-Za-z0-9_.-])", re.M)
+    return any(row.search(_text(f)) for f in fs)
+
+
+def branch_pair(root, a, b):
+    """B269 (d): a and b are parent and branch, either way round. Errors ⇒ False (the pre-B269 rule decides)."""
+    try: return bool(a and b) and (is_parent(root, a, b) or is_parent(root, b, a))
+    except Exception: return False
+
+
+def parent_gone(root, me, bare):
+    """B269: I am a branch line and `to` (which resolves to no live session) is my parent's old address ⇒ the parent's role; else None."""
+    try:
+        p = branch_parent(root, me)
+        if not p or p == "controller": return None
+        m = re.search(r"^[ \t]*[-*]?[ \t]*(?:\*\*)?name(?:\*\*)?[ \t]*[:：][ \t]*`?([^`\s·]+)", _text(os.path.join(root, "_beacons", p, "assignment.md")), re.M)
+        if m and not bare.startswith("uds:") and m.group(1) == bare: return p
+        reg = os.path.expanduser(os.environ.get("CS_GUARD_SESSIONS") or "~/.claude/sessions")
+        for f in os.listdir(reg):
+            if not f.endswith(".json"): continue
+            try: s = json.load(open(os.path.join(reg, f)))
+            except Exception: continue
+            if (s.get("messagingSocketPath") == bare[4:]) if bare.startswith("uds:") else (s.get("name") == bare):
+                c = os.path.abspath(s.get("cwd") or "/")
+                if c.startswith(root + os.sep) and (role_of(root, c) or "").lower() == p.lower(): return p
+    except Exception: pass
+    return None
+
+
+def ctl_addr(root, sess):
+    ctl = [s.get("messagingSocketPath") for s in sess if os.path.abspath(s.get("cwd") or "/") == root and s.get("messagingSocketPath")]
+    return "uds:" + ctl[0] if ctl else "(no live controller)"
+
+
+def staff_reach(to, cwd, root):
+    """B100: None = allowed; else the deny message. cwd = the session's start directory (B255)."""
+    me = role_of(root, cwd)
+    if not me or to == "main": return None
+    bare = to.split(" [", 1)[0].strip(); sess = live_sessions()
+    if bare.startswith("uds:"):
+        hits = [s for s in sess if s.get("messagingSocketPath") == bare[4:]]
+    else:
+        hits = [s for s in sess if s.get("name") == bare]
+    if not hits:                                 # resolves to nothing: don't guess — except a branch line's gone parent (B269)
+        p = parent_gone(root, me, bare)
+        if not p: return None
+        return (f"guard-sendmessage: to={to!r} is your parent line {p}, which is not running now (closed / asleep); a branch line then "
+                f"reports to the controller instead. Controller address: {ctl_addr(root, sess)} (or run {root}/_beacons/bin/sessions-here "
+                f"--addr controller). (B269)\n")
+    ok = collaborators(root, me)
+    for s in hits:
+        c = os.path.abspath(s.get("cwd") or "/")
+        if c == root: return None                # own controller
+        tr = role_of(root, c) if (c == root or c.startswith(root + os.sep)) else None
+        if tr and tr.lower() in ok: return None  # declared 协作方 in this workspace (role via roles.tsv, B255)
+        if first_seg(root, c) and first_seg(root, c).lower() in ok: return None   # old relative-mode reading, kept
+        if tr and branch_pair(root, me, tr): return None   # B269: branch line ↔ its parent, both directions
+    ctl = [s.get("messagingSocketPath") for s in sess if os.path.abspath(s.get("cwd") or "/") == root and s.get("messagingSocketPath")]
+    where = ", ".join(sorted({s.get("cwd") or "?" for s in hits}))
+    return (f"guard-sendmessage: to={to!r} is a session outside your chain of command (cwd {where}); a staff line only messages its own "
+            f"controller — put the question in your report / pending and let your controller forward it. Controller address: "
+            f"{'uds:' + ctl[0] if ctl else '(no live controller)'} (or run {root}/_beacons/bin/sessions-here --addr controller). (B100)\n")
+
+
+def log(kind, to, cwd):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} pid={os.getppid()} hook {kind}(SendMessage to={to!r}) cwd={cwd}\n")
+    except Exception: pass
+
+
+def main():
+    d = json.load(sys.stdin)
+    if d.get("tool_name") != "SendMessage": return 0
+    to = str((d.get("tool_input") or {}).get("to") or "").strip()
+    cwd = d.get("cwd") or os.getcwd()
+    root = workspace_root(cwd)
+    if not root or not to: return 0
+    if b95_role_name(to, root): return role_name_denied(to, cwd, root, to.lower())
+    me_cwd, how = self_cwd(d)                    # B255: chain of command by START directory, not the shell's current one
+    me_root = workspace_root(me_cwd)
+    if not me_root: return 0
+    msg = staff_reach(to, me_cwd, me_root)
+    if msg is None: return 0
+    log("REFUSED-B269" if msg.rstrip().endswith("(B269)") else "REFUSED-B100", to, f"{me_cwd} ({how}; shell {cwd})")
+    sys.stderr.write(msg)
+    return 2
+
+
+def b95_role_name(to, root):
+    bare = to.split(" [", 1)[0].strip()          # "name [ref]" → "name"
+    if bare != to: return False                  # an explicit [ref] came from a listing or an error: not a bare role name
+    if bare.startswith("uds:") or "/" in bare: return False
+    key = bare.lower()
+    if key not in ROLES and key not in registered_roles(root): return False
+    return bare not in live_session_names()      # a live session really is named that: deliverable as is
+
+
+def role_name_denied(to, cwd, root, key):
+    log("REFUSED", to, cwd)
+    sys.stderr.write(
+        f"guard-sendmessage: to={to!r} 是角色名,不是地址 —— SendMessage 查无此名会在全机模糊匹配、推荐别的工作区的会话(例:controller → head 的 controller-staff)。"
+        f"\n改用:跑 {root}/_beacons/bin/sessions-here --addr {key} ,把输出(uds:…)原样填进 to;给总控回报也可用派工消息里的 from= 原文。⛔ 不按「你是不是指 X」的推荐确认。(B95)\n")
+    return 2
+
+
+try: sys.exit(main())
+except SystemExit: raise
+except Exception: sys.exit(0)

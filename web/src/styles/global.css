@@ -1,0 +1,158 @@
+/* Reset, page background, and the parts that are not component markup: the host's window chrome (drag strips, window
+   buttons), and the markup made outside React (chat messages from md(), the flow SVG, KaTeX). Values come from tokens.css. */
+@import "./tokens.css";
+@import "katex/dist/katex.min.css";
+
+@layer base {
+  *, ::before, ::after { box-sizing: border-box; border-color: var(--line); }
+  html, body, #root { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 12.5px/1.45 -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  [hidden] { display: none !important; }
+  :root { --f-ok: var(--flow-link); --f-warn: var(--warn); --f-bad: var(--bad); --f-busy: var(--busy); --f-idle: var(--mute); }
+}
+
+@layer components {
+  /* sidebar toggle */
+  .sbt { width: 28px; height: 28px; border-radius: 8px; color: var(--mute); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+  .sbt:hover { color: var(--fg); background: var(--hover); }
+
+  /* #204: the Files header's right padding lives here, not in a utility class, so the hosts below can widen it for the window buttons */
+  #files .fhd { padding-right: 8px; }
+
+  /* shell host: the page draws the title bar (#66); --wcr = width of the window buttons */
+  #drag { display: none; }
+  #wbtn { display: none; }
+  html.shell { --wcr: calc(108px / var(--zf, 1)); }   /* --zf: the window's zoom factor, from the Electron host (#93) */
+  html.shell #drag { display: block; position: fixed; z-index: 8; top: 0; left: 0; width: 100%; height: 33px; }
+  html.shell #tabs, html.shell .sbhd, html.shell .fhd, html.shell #drag { cursor: default; }
+  html.shell #tabs { border-right: var(--wcr) solid var(--panel); }
+  html.shell .files-open #tabs { border-right-width: 0; }   /* #204: the Files panel is open beside the tabs (not folded away by a narrow window, B305): the window buttons sit over its header */
+  html.shell #files .fhd { padding-right: var(--wcr); }
+  html.shell #wbtn { display: flex; position: fixed; z-index: 10; top: 0; right: 0; height: calc(33px / var(--zf, 1)); padding-right: calc(6px / var(--zf, 1)); user-select: none; -webkit-app-region: no-drag; app-region: no-drag; }
+  #wbtn span { width: calc(34px / var(--zf, 1)); display: flex; align-items: center; justify-content: center; color: var(--fg); cursor: default; transition: opacity 200ms cubic-bezier(.25,.46,.45,.94); }
+  html.bs-max #wbtn { padding-right: 0; }
+  html.bs-max #wbtn span[data-w=close] { padding-right: calc(6px / var(--zf, 1)); }
+  #wbtn svg { box-sizing: border-box; width: calc(24px / var(--zf, 1)); height: calc(24px / var(--zf, 1)); padding: calc(8px / var(--zf, 1)); border-radius: 50%; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.5;
+    background: color-mix(in srgb, currentColor 10%, transparent); transition: background-color 200ms cubic-bezier(.25,.46,.45,.94); }
+  #wbtn span:hover svg { background: color-mix(in srgb, currentColor 15%, transparent); }
+  #wbtn span:active svg { background: color-mix(in srgb, currentColor 30%, transparent); }
+  html.bs-blur #wbtn span:not(:hover) { opacity: .5; }
+  html.shell :is(#cmenu, #ask) { -webkit-app-region: no-drag; app-region: no-drag; }
+
+  /* chat: messages are md() output */
+  .chat .jump { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 2; display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--mute); font-size: 11px; padding: 5px 13px 5px 10px; cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,.25); }
+  .chat .jump:hover { color: var(--fg); border-color: var(--acc); }
+  .chat .jump.new { background: var(--acc); border-color: var(--acc); color: #fff; }
+  .chat.dropping::after { content: 'Drop images to attach'; position: absolute; inset: 8px; border: 2px dashed var(--acc); border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--acc); font-size: 15px; background: color-mix(in srgb, var(--bg) 80%, transparent); pointer-events: none; z-index: 5; }
+  .chat .chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--bg); border: 1px solid var(--line); border-left: 3px solid var(--acc); border-radius: 8px; padding: 3px 6px 3px 9px; font-size: 11px; color: var(--mute); }
+  .chat .chip .q { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 520px; }
+  .chat .chip .n { color: var(--dim); white-space: nowrap; }
+  .chat .chip .x { cursor: pointer; color: var(--dim); padding: 0 3px; border-radius: 4px; }
+  .chat .chip .x:hover { color: var(--fg); background: var(--line); }
+  .chat .chip.img { padding-left: 4px; }
+  .chat .chip.img img { height: 34px; max-width: 60px; object-fit: cover; border-radius: 4px; display: block; }
+  .chat .chip.img.err { border-left-color: var(--u-over); }
+  .chat .usage .sep { color: var(--dim); }
+  .chat .usage .w { color: var(--u-over); font-weight: 700; }
+  /* chat day separators and outline (#189): small and faint, never louder than the messages */
+  .chat .day { display: flex; align-items: center; gap: 10px; margin: 4px 0 14px; font-size: 11px; color: var(--dim); user-select: none; }
+  .chat .day::before, .chat .day::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+  .chat .earlier { display: block; margin: 0 auto 14px; border: 1px solid var(--line); border-radius: 999px; background: none; color: var(--dim); font-size: 11px; padding: 3px 12px; cursor: pointer; }
+  .chat .earlier:hover { color: var(--fg); border-color: var(--acc); }
+  .chat .olbtn { position: absolute; top: 6px; right: 18px; z-index: 3; display: flex; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--dim); padding: 3px; cursor: pointer; }
+  .chat .olbtn:hover, .chat .olbtn.on { color: var(--fg); }
+  /* #205: the outline is a page of the right sidebar (#files), no longer a column inside the Chat view */
+  #files .outline { height: 100%; display: flex; flex-direction: column; }
+  #files .outline .oh { padding: 9px 12px 5px 12px; font-size: 11px; color: var(--dim); }
+  #files .outline .ob { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 12px; }
+  #files .outline .day { display: flex; align-items: center; gap: 10px; margin: 10px 6px 4px; font-size: 11px; color: var(--dim); user-select: none; }
+  #files .outline .day::before, #files .outline .day::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+  #files .outline .oh .ols { float: right; border: 0; background: none; padding: 0 2px; font-size: 11px; color: var(--dim); cursor: pointer; }
+  #files .outline .oh .ols:hover, #files .outline .oh .ols.on { color: var(--acc); }
+  #files .outline .oi .st { border: 0; background: none; padding: 0; font-size: 12px; line-height: 1.4; color: var(--dim); cursor: pointer; visibility: hidden; }
+  #files .outline .oi:hover .st, #files .outline .oi.starred .st { visibility: visible; }
+  #files .outline .oi.starred .st { color: var(--acc); }
+  #files .outline .oi .r { grid-column: 3 / 4; font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #files .outline .oi { display: grid; grid-template-columns: 12px 40px 1fr 14px; padding: 3px 4px; border-radius: 4px; cursor: pointer; color: var(--mute); line-height: 1.4; }
+  #files .outline .oi:hover { background: var(--sel); color: var(--fg); }
+  #files .outline .oi .m { color: var(--acc); }
+  #files .outline .oi .t { color: var(--dim); font-size: 11px; padding-top: 1px; }
+  #files .outline .oi .s { white-space: pre-line; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #files .outline .none { padding: 12px; color: var(--dim); font-size: 11px; }
+  .msg { margin: 0 0 14px; font-size: 15px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: var(--sel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-left: 80px; }
+  .msg.assistant { padding: 2px 4px; }
+  .msg.tool { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--mute); padding: 3px 10px; border-left: 2px solid var(--line); margin: 0 0 6px; }
+  .msg.result { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--dim); padding: 0 10px 0 22px; margin: 0 0 10px; max-height: 5.6em; overflow: hidden; }
+  .msg .ts { display: block; font-size: 11px; color: var(--dim); margin-top: 4px; user-select: none; }
+  .msg code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 4px; }
+  .msg pre.code { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: rgba(127,127,127,.12); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 6px 0; overflow: auto; white-space: pre; }
+  .msg b.h { display: block; font-size: 15px; margin: 8px 0 2px; }
+  .msg table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 8px 0; font-size: 12.5px; line-height: 1.45; white-space: normal; }
+  .msg th, .msg td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+  .msg th { background: rgba(127,127,127,.1); font-weight: 600; }
+  .msg ul, .msg ol { margin: 4px 0 6px; padding-left: 24px; white-space: normal; }
+  .msg ul { list-style: disc; } .msg ol { list-style: decimal; }
+  .msg li { margin: 2px 0; }
+  .msg .katex { font-size: 1.1em; } .msg .katex-display { margin: 6px 0; overflow-x: auto; overflow-y: hidden; white-space: normal; } .msg code.tex { color: var(--mute); }
+  .msg a { color: var(--acc); text-decoration: none; } .msg a:hover { text-decoration: underline; }
+  .msg .sess { color: var(--acc); cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; } .msg .sess:hover { text-decoration-style: solid; }   /* #143 */
+  .msg .fpath { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; } .msg .fpath:hover { color: var(--acc); text-decoration-style: solid; }   /* #222 */
+  /* #206: a file tab. Markdown through the Chat renderer (.msg), with the file's own images; code in a numbered column */
+  .fvmd img { max-width: 100%; vertical-align: middle; }
+  .fvcode pre { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; margin: 0; tab-size: 4; }
+  .fvimg { background: repeating-conic-gradient(rgba(127,127,127,.18) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+  .tools { margin: 0 0 12px; font-size: 12.5px; color: var(--dim); }
+  .tools summary { cursor: pointer; list-style: none; user-select: none; padding: 2px 4px; }
+  .tools summary::-webkit-details-marker { display: none; }
+  .tools summary::before { content: '▸'; display: inline-block; width: 14px; font-size: 11px; opacity: .7; }
+  .tools[open] summary::before { content: '▾'; }
+  .tools summary:hover { color: var(--mute); }
+  .tools[open] { padding-bottom: 4px; }
+  .tools .msg { margin-left: 8px; }
+  .msg.thinking { font-size: 12.5px; font-style: italic; color: var(--dim); padding: 1px 10px; margin: 0 0 6px; }
+  .working { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 2px 4px; font-size: 12.5px; color: var(--mute); font-variant-numeric: tabular-nums; user-select: none; }
+  .working .dots { display: inline-flex; gap: 3px; } .working .dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--acc); animation: w-pulse 1.2s ease-in-out infinite; }
+  .working .dots i:nth-child(2) { animation-delay: .2s; } .working .dots i:nth-child(3) { animation-delay: .4s; }
+  @keyframes w-pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
+
+  /* message flow (#33): SVG and its panel, built by makeFlow */
+  .flow { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; min-height: 420px; }
+  .flow .fbar { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
+  .fseg { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+  .fseg span { padding: 3px 10px; font-size: 12.5px; cursor: pointer; color: var(--mute); user-select: none; } .fseg span:hover { color: var(--fg); }
+  .fseg span.on { background: var(--sel); color: var(--fg); font-weight: 600; }
+  .flow input, .flow select { font: inherit; font-size: 11px; background: var(--panel2); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
+  .flow .fclock { font-variant-numeric: tabular-nums; color: var(--fg); } .flow .fmeta { margin-left: auto; color: var(--dim); }
+  .flow .fbody { flex: 1; display: flex; min-height: 0; }
+  .flow .fgraph { flex: 1; min-width: 0; position: relative; }
+  .flow svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; user-select: none; } .flow svg.drag { cursor: grabbing; }
+  .flow svg text { fill: var(--fg); font-family: inherit; paint-order: stroke; stroke: var(--panel); stroke-width: 3px; stroke-linejoin: round; }
+  .flow .fzm { position: absolute; left: 10px; top: 10px; display: flex; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; user-select: none; }
+  .flow .fzm span { padding: 3px 10px; cursor: pointer; color: var(--mute); text-align: center; font-size: 12.5px; } .flow .fzm span:hover { color: var(--fg); background: var(--hover); }
+  .flow .fzm .fzv { min-width: 40px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); font-size: 11px; line-height: 20px; }
+  .flow .flg { position: absolute; left: 10px; bottom: 10px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; font-size: 11px; max-width: calc(100% - 20px); }
+  .flow .flg summary { cursor: pointer; padding: 4px 10px; color: var(--mute); list-style: none; user-select: none; } .flow .flg summary::before { content: "▸ "; } .flow .flg[open] summary::before { content: "▾ "; }
+  .flow .flg .lgb { display: flex; flex-wrap: wrap; gap: 4px 22px; padding: 2px 12px 8px; line-height: 1.9; }
+  .flow .flg h5 { margin: 0; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  .flow .flg svg { position: static; width: auto; height: auto; vertical-align: middle; margin-right: 6px; cursor: default; } .flow .flg .n { color: var(--dim); }
+  .flow .fside { width: 300px; border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .flow .fh { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .6px; font-weight: 600; padding: 8px 12px 4px; }
+  .flow .fevs { overflow: auto; padding: 0 12px 10px; font-size: 11px; }
+  .flow .fevs:empty::after { content: 'No messages this day'; color: var(--dim); }
+  .flow .ev { padding: 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .flow .ev b { font-weight: 600; } .flow .ev .tm { color: var(--dim); } .flow .ev.lost, .flow .ev.error, .flow .ev.nosend { color: var(--f-bad); }
+  .flow .ev.noreply { color: var(--f-warn); } .flow .ev.dispatch { color: var(--acc); }
+  .flow .clu { cursor: default; } .flow .clu.go { cursor: pointer; } .flow .clu.go:hover text { fill: var(--acc); }
+  .flow .fn.go { cursor: pointer; } .flow .fn.go:hover text { fill: var(--acc); } .flow .fn.go:hover > circle:not(.breathe) { stroke: var(--acc); stroke-width: 2.5px; }
+  @keyframes f-march { to { stroke-dashoffset: -28; } } .flow .fe.on .march { stroke-dasharray: 10 4; animation: f-march linear infinite; }
+  .flow .fe:not(.on) .rider { display: none; }
+  @keyframes f-breathe { 0% { transform: scale(1); opacity: .8; } 100% { transform: scale(1.7); opacity: 0; } } .flow .breathe { animation: f-breathe 1.6s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+  @keyframes f-flash { from { transform: scale(1.9); } to { transform: scale(1); } } .flow .flash { animation: f-flash .6s ease-out; transform-box: fill-box; transform-origin: center; }
+  @media (max-width: 760px) { .flow .fbody { flex-direction: column; } .flow .fgraph { height: 420px; flex: none; } .flow .fside { width: auto; border-left: 0; border-top: 1px solid var(--line); max-height: 240px; } }
+}

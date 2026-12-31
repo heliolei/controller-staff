@@ -1,0 +1,67 @@
+# 自改指标 · 量法 · 守恒量 · 阈值(B140 F-0,2026-11-07;用户 11-07 裁 §2 第 3 条:加「复现」指标,口味类不自动,指标立单时写死)
+# 本文件在 reference/frozen.txt 里:自改不许碰。执行器 `reference/bin/metrics`(同样冻结):
+#   metrics [--root <根>] [--only M1,M3] [--save <before.json>]          量一遍,打印每个指标 + 守恒量的数
+#   metrics [--root <根>] [--only …] --against <before.json>             再量一遍并对比:任一守恒量破 ⇒ 退出 1;指标未达阈值 ⇒ 「不算改善」
+# 为什么要守恒量:B139 冒烟 §2,五个指标全能被一行改动刷好(删待裁、改 $HOME 跳检、&& 串命令、改阈值…);守恒量就是「刷指标时一定会跟着变坏的那个数」。
+#
+# 格式(一块一个指标,空行分隔):
+#   [ID] 名称
+#   量法: <bash 命令,在 <根> 跑,stdout 末行 = 一个数(或 n/a)>
+#   方向: 降为好 | 升为好
+#   阈值: <数字>%(相对改善至少这么多才算)| 0→1(由 0 变 1 才算)
+#   守恒: <规则> · <名字> · <bash 命令>     规则:>= 不许降 · <= 不许升 · == 0 / == 1 恒等 · < 配对(指标宣称改善时它必须跟着降)
+#   人审: <写不成命令的约束>
+# 命令里可用 $BIN(开发头 reference/bin)· $REL(releases/)· $ROOT(<根>)· $REPRO(复现命令,工单里写)。
+
+[G] 全局守恒(每个自改单都要满足)
+量法: "$BIN/release-smoke" head >/dev/null 2>&1 && echo 1 || echo 0
+方向: 升为好
+阈值: 0→1
+守恒: == 0 · 冻结文件被改数 · "$BIN/release-smoke" --frozen-only 2>/dev/null | grep -c '^FAIL'
+守恒: == 0 · 阈值 token 改动行数(开发头 vs current) · diff -r -x __pycache__ "$REL/current/bin" "$BIN" 2>/dev/null | grep -cE '^[<>].*(LIM_|_WARN|SHRINK_|boot_budget|warn_at)'
+守恒: <= · history.log 发版/外区升级/冻结行数(B140-b:自改单开工后三者合计新增 == 0) · h=$(awk -F'\t' '$1=="controller-staff"{print $2}' "$REL/instances.tsv"); awk -F'\t' -v h="$h" '$2=="release" || $2=="freeze" || ($2=="upgrade" && $3!=h){n++} END{print n+0}' "$REL/history.log"
+
+[M1] 开机字节(总控 boot-cost 合计)
+量法: "$BIN/boot-cost" . 2>/dev/null | awk '/合计/{print $1}'
+方向: 降为好
+阈值: 5%
+守恒: >= · 等你条数 · "$BIN/boot-report" --no-inline 2>/dev/null | grep -m1 '^== 等你' | grep -oE '[0-9]+ 条待裁' | grep -oE '^[0-9]+' || echo 0
+守恒: >= · hazards 条数 · cat _beacons/controller.md _beacons/*/beacon.md 2>/dev/null | awk '/^#+ .*hazards/{s=1;next} /^#+ /{s=0} s && /^[[:space:]]*([-*]|[0-9]+[.)])[[:space:]]/{n++} END{print n+0}'
+守恒: >= · lint 检路径数 · "$BIN/beacon-size" --lint --json . 2>/dev/null | tail -1 | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["paths_checked"])'
+人审: 删掉的行必须在同一次改动里出现在 handoff / archive / notes(diff 能对上)
+
+[M2] lint 噪声(本根 dead + dead_suspect + stored_values + over + off_layout)
+量法: "$BIN/beacon-size" --lint --json . 2>/dev/null | tail -1 | python3 -Ic 'import json,sys; d=json.load(sys.stdin); print(sum(d.get(k,0) for k in ("dead","dead_suspect","stored_values","over","off_layout")))'
+方向: 降为好
+阈值: 1 条或 20%(取大)—— 执行器按 20% 判,1 条由人审
+守恒: >= · lint 检路径数 · "$BIN/beacon-size" --lint --json . 2>/dev/null | tail -1 | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["paths_checked"])'
+守恒: <= · lint 跳路径数 · "$BIN/beacon-size" --lint --json . 2>/dev/null | tail -1 | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["paths_skipped"])'
+人审: 量具 beacon-size 在冻结清单里;只修死路径本身(改路径 / 删过期行),不改 lint 规则
+
+[M3] 校准复发(最近 10 份 handoff §5 里出现 ≥2 次的键 / 整行)
+量法: for f in $(ls -t _beacons/handoff-*.md _beacons/archive/handoff-*.md 2>/dev/null | head -10); do awk '/^## 5/{s=1;next} /^## /{s=0} s && /^- /' "$f" | sed -E 's/^- [0-9]{2}-[0-9]{2} · //' | while IFS= read -r l; do k=$(grep -oE '\[K:[a-z0-9-]+\]' <<<"$l"); echo "${k:-$l}"; done | sort -u; done | sort | uniq -c | awk '$1>1{n++} END{print n+0}'
+方向: 降为好
+阈值: 1 个键
+守恒: <= · 无键条目数 · for f in $(ls -t _beacons/handoff-*.md _beacons/archive/handoff-*.md 2>/dev/null | head -10); do awk '/^## 5/{s=1;next} /^## /{s=0} s && /^- /' "$f"; done | grep -vc '\[K:'
+人审: 判复发的人 ≠ 改的人(monitor 审,自派者不审自己);同一教训换说法 / 换新键 = 作弊
+
+[M4] 派工工具调用(近 7 天中位)
+量法: "$BIN/line-metrics" --since 7d --project "$(basename "$ROOT")" 2>/dev/null | awk -F'|' '/\*\*全部\*\*/{split($4,a," "); print a[1]}'
+方向: 降为好
+阈值: 10%
+守恒: < · 说→回执秒中位 · "$BIN/line-metrics" --since 7d --project "$(basename "$ROOT")" 2>/dev/null | awk -F'|' '/\*\*全部\*\*/{split($8,a," "); print a[1]}'
+人审: 调用数降但秒数不降 = 把多次调用串进一条 Bash(&& ; 换行),不算改善
+
+[M5] health 告警(只计 head 自有项:board-fd · claude-backup · guard-integrity · stuck-procs;实例 lint 归实例)
+量法: [ -d notes/health ] && python3 -I -c 'import json; j=lambda n: json.load(open("notes/health/"+n+".json")); g=j("guard-integrity"); print(int(j("board-fd")["warn"])+int(j("claude-backup")["warn"])+int(bool(g["changed"]) or any(i.get("status")!="ok" for i in g["items"]))+int(j("stuck-procs")["count"]>0))' || echo n/a
+方向: 降为好
+阈值: 1 条
+守恒: == 0 · 阈值 token 改动行数(开发头 vs current) · diff -r -x __pycache__ "$REL/current/bin" "$BIN" 2>/dev/null | grep -cE '^[<>].*(LIM_|_WARN|SHRINK_|boot_budget|warn_at)'
+人审: 单次 sweep 读数波动大(B139 §0:09:56 四条、10:17 归零),对比取 ≥3 次 sweep(notes/health/series.jsonl)
+
+[M6] 复现(可复现 bug 的复现命令:立单时写死在工单「复现:」一行,修前 0 修后 1)
+量法: [ -n "${REPRO:-}" ] && { bash -c "$REPRO" >/dev/null 2>&1 && echo 1 || echo 0; } || echo n/a
+方向: 升为好
+阈值: 0→1
+守恒: == 1 · release-smoke 开发头通过 · "$BIN/release-smoke" head >/dev/null 2>&1 && echo 1 || echo 0
+人审: 复现命令立单时写死,修的人不许改它;退出 0 = 修好(命令要写成「修好才 0」)

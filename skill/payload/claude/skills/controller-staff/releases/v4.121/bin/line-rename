@@ -1,0 +1,171 @@
+#!/bin/bash
+# line-rename <角色|旧会话名|claude pid> <新名> [--dry-run] [--root <dir>] [--beacons <dir>] —— 给一条活着的员工线改名(v4.113 B324 ①,2026-12-27)。
+# 来源:demo-area 12-26 把 old-line 改成 new-line,要 tmux rename-session + 往窗格手打 /rename + 全区 sed;手打那步最容易发到别的窗口(10-22 事故)。
+# 名字只有三处是「登记」,全改:① Claude 会话名(往该线窗格发 /rename)② tmux 会话名 ③ 本区 <信标>/<角色>/assignment.md 的 name 行(dispatch / boot-report / 看板读它)。
+#   roles.tsv、父线 branches 节、信标目录、工位目录登记的都是**角色名**,不是会话名 ⇒ 不动。别处文字提到旧名的只列「文件:行」,不替你改(可能是文件名或历史)。
+# 改不了的(输出里明说):systemd scope 名 · tmux 会话组名(看板开过网页终端才有)· 跨会话消息头的 from-name,都要这条线下次重开才换。
+# 每步不成立即拒绝,拒绝时一个键没发、磁盘零改动(退出码见末尾):
+#   1 定位 claude pid、2 定位 pane:与 line-close 同一套(sessions-here --pid → 注册表 name 精确匹配;按 pid 反查 pane、排除 view-*、≠1 拒;与注册表 %id 不符拒)
+#   3 闸:总控拒(总控名由 regname 定)· head 区常驻线一律拒,没有 --force · 新名照 dispatch 的规则(不以 line 开头,不含空白 / · @)· 新名没被占
+#     (tmux 会话 / 活会话 / 本区角色名 / 本区别的线的工单与睡着的书签)· 会话只有一个 pane · status = idle · 输入框空(判法 = line-clear B83)
+#   4 发送:只用 send-keys -t %<id> -l;核输入框正好是「/rename <新名>」才回车;等注册表 name 变成新名(≤10 s)
+#   5 tmux rename-session(按 $<会话 id>,不按名字)· 6 改 name 行 · 7 流水 <信标>/log-<今天>.md 一行
+# 4 没成 ⇒ 停,tmux 与文件都没动。重跑安全:已经是新名的那几处跳过,只补没改的。
+set -u
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+B=$(cd "$(dirname "$_me")" && pwd -P)
+. "$B/_platform.sh" || { echo "line-rename: 缺平台小层 _platform.sh(应与本脚本同目录)" >&2; exit 5; }
+TMUX_BIN=$(plat_tmux_bin)
+SOCK=${CS_TMUX_SOCKET:-/tmp/tmux-$(id -u)/default}   # ⛔ 不读 TMUX_TMPDIR(会话里被改到空目录,B46)
+T() { "$TMUX_BIN" -S "$SOCK" "$@"; }
+REG=$HOME/.claude/sessions
+STANDBY="fix1-standby fix2-standby monitor-standby csb-standby intake-standby"   # 同 line-clear;head 区 CLAUDE.md §命名:这五条名字固定
+HEAD_ROOT=${CS_HEAD_ROOT:-$HOME/platform-ws}
+in_head() { local c=$1 h r; [[ -n $c ]] || return 1; h=$(cd "$HEAD_ROOT" 2>/dev/null && pwd -P) || h=$HEAD_ROOT; r=$(cd "$c" 2>/dev/null && pwd -P) || r=$c
+  [[ $r == "$h"/* || $c == "$HEAD_ROOT"/* || $c == "$HOME/controller-staff/"* ]]; }
+die() { local c=$1; shift; echo "line-rename: 拒绝 —— $*" >&2; exit "$c"; }
+ok() { echo "line-rename: ✓ $*"; }
+USAGE="用法:line-rename <角色|旧会话名|claude pid> <新名> [--dry-run] [--root <dir>] [--beacons <dir>]"
+DRY=0; ARG=""; NEW=""; SHARGS=(); ROOT=""; BEA=""
+while (( $# )); do case $1 in
+  --dry-run) DRY=1;; -h|--help) sed -n '2,/^set -u/{/^set -u/!p;}' "$0"; exit 0;;
+  --root) ROOT=${2:?}; SHARGS+=(--root "$2"); shift;; --beacons) BEA=${2:?}; SHARGS+=(--beacons "$2"); shift;;
+  -*) die 4 "未知选项 $1。$USAGE";;
+  *) if [[ -z $ARG ]]; then ARG=$1; elif [[ -z $NEW ]]; then NEW=$1; else die 4 "多了一个参数「$1」(新名不能含空白)。$USAGE"; fi;; esac; shift; done
+[[ -n $ARG && -n $NEW ]] || die 4 "$USAGE"
+# 新名规则 = dispatch §3(B33);再加 dispatch 取 name 时会剥掉、tmux / 终端会当特殊写法的字符
+[[ $(plat_lower "$NEW") != line* ]] || die 4 "新名「${NEW}」以 line 开头(用户 10-14 定:会话名不以 line 开头)"
+[[ ! $NEW =~ [[:space:]/·@] ]] || die 4 "新名「${NEW}」含空白 / 斜杠 / · / @"
+case $NEW in *[[:cntrl:]]*|*\"*|*\'*|*\`*|*,*|*\;*|*\**|*\\*|[-=\$%\~\<]*) die 4 "新名「${NEW}」含引号 / 反引号 / 逗号 / 分号 / 星号 / 反斜杠,或以 - = \$ % ~ < 开头";; esac
+[[ ! $NEW =~ ^view-[0-9]+$ ]] || die 4 "view-<数字> 是看板网页终端的会话名"
+[[ " $STANDBY " != *" $NEW "* ]] || die 8 "「${NEW}」是 head 区常驻线的固定名"
+TNEW=${NEW//[.:]/_}   # tmux 会把 . : 换成 _(同 dispatch TNAME)
+reg() { jq -r ".$2 // empty" "$REG/$1.json" 2>/dev/null; }
+live() { [[ -f $REG/$1.json ]] && plat_is_claude "$1"; }
+
+# 1 pid(= line-close 第 1 步)
+if [[ $ARG =~ ^[0-9]+$ ]]; then PID=$ARG; live "$PID" || die 2 "pid $PID 不是活的 claude(或无注册表)"
+else
+  PID=$("$B/sessions-here" ${SHARGS[@]+"${SHARGS[@]}"} --pid "$ARG" 2>/dev/null); rc=$?
+  (( rc == 3 )) && die 3 "角色 $ARG 有多个活会话"
+  if (( rc != 0 )) || [[ ! $PID =~ ^[0-9]+$ ]]; then
+    PID=""; cands=()
+    for f in "$REG"/*.json; do p=$(basename "$f" .json); [[ $p =~ ^[0-9]+$ ]] && live "$p" && [[ $(reg "$p" name) == "$ARG" ]] && cands+=("$p"); done
+    (( ${#cands[@]} == 0 )) && die 2 "找不到角色或会话名 = $ARG 的活会话(睡着的线先唤醒再改)"
+    (( ${#cands[@]} > 1 )) && die 3 "会话名 $ARG 对应多个活会话:$(for p in "${cands[@]}"; do printf '%s(%s) ' "$p" "$(reg "$p" cwd)"; done)"
+    PID=${cands[0]}
+  fi
+fi
+OLD=$(reg "$PID" name); CWD=$(reg "$PID" cwd)
+if [[ -n $ROOT ]]; then bdir=$(cd "$ROOT" && pwd) || die 4 "--root $ROOT 进不去"
+else bdir=$CWD; while [[ -n $bdir && $bdir != / && ! -d $bdir/_beacons ]]; do bdir=$(dirname "$bdir"); done; fi
+BD=${BEA:-$bdir/_beacons}
+[[ -d $BD ]] || die 2 "pid $PID(cwd ${CWD:-?})不在任何工作区里(没有 _beacons/)"
+ROLE=$("$B/sessions-here" --root "$bdir" --beacons "$BD" --role-of "$CWD" 2>/dev/null) || ROLE=""
+[[ -n $ROLE ]] || die 2 "认不出 $CWD 是哪条线(不在 roles.tsv,也不是登记过的角色目录)"
+[[ $ROLE != controller ]] || die 8 "这是总控;总控的名字由 regname 按目录定,不归本命令改"
+AS=$BD/$ROLE/assignment.md; [[ -L $AS ]] && AS=$(readlink -f "$AS")
+ok "1 定位 $ROLE · pid $PID · 会话名 ${OLD:-无} · ${CWD/#$HOME/\~}"
+
+# 2 pane(= line-close 第 2 步)
+T list-sessions >/dev/null 2>&1 || die 5 "主服务器 $SOCK 连不上"
+panes=$(T list-panes -a -F '#{pane_id} #{pane_pid} #{session_id} #{session_name}' 2>/dev/null | while read -r id pp si sn; do
+  [[ $sn == view-* ]] && continue; plat_in_subtree "$pp" "$PID" && echo "$id $si $sn"; done | sort -u)
+n=$(grep -c . <<<"$panes" || true)
+(( n == 1 )) || die 6 "pid $PID 落在 $n 个非 view pane 上,不唯一:${panes:-无}(不在 tmux 里的线请在它自己的输入框打 /rename $NEW)"
+read -r PANE SESSID SESS <<<"$panes"
+rp=$(reg "$PID" tmux); rp=${rp##*.}
+[[ -z $rp || $rp == "$PANE" ]] || die 6 "pstree 反查得 $PANE,注册表 tmux 字段是 $rp,两者不符"
+np=$(T list-panes -s -t "$SESSID" -F '#{pane_id}' 2>/dev/null | grep -c .)
+(( np == 1 )) || die 6 "tmux 会话 $SESS 有 $np 个 pane,不是「一会话一线」,改它的名会连带别的窗口"
+ok "2 pane=$PANE tmux 会话=$SESS"
+
+# <工单> → 「行号<TAB>旧值<TAB>改后整行」;无工单 / 无 name 行 / 写法不认 ⇒ 空
+name_line() { [[ -f $1 ]] || return 0; python3 -I - "$1" "$NEW" <<'PY'
+import re, sys
+L = open(sys.argv[1], encoding='utf-8', errors='surrogateescape').read().split('\n')
+sys.stdout.reconfigure(errors='surrogateescape')
+for i, l in enumerate(L, 1):
+    m = re.match(r'^(\s*(?:[-*]\s*)?(?:\*\*name(?:[:：]\s*\*\*|\*\*\s*[:：])|name\s*[:：]|"name"\s*:)\s*)(.*)$', l, re.I)
+    if not m: continue
+    v = re.match(r'^(["`]?)(?:opt/)?([^"`\s,]+)\1(.*)$', m[2])
+    if v: print(i, v[2], m[1] + v[1] + sys.argv[2] + v[1] + v[3], sep='\t')
+    break
+PY
+}
+NLN=""; NOLD=""; NTXT=""; IFS=$'\t' read -r NLN NOLD NTXT < <(name_line "$AS") || true
+
+# 3 闸
+for x in "$OLD" "$SESS" "$NOLD"; do [[ -n $x && " $STANDBY " == *" $x "* ]] && in_head "$CWD" && die 8 "$x 是 head 区常驻线,名字固定(CLAUDE.md §命名),不改"; done
+s=$(T list-sessions -F '#{session_id} #{session_name}' | awk -v n="$TNEW" -v me="$SESSID" '{i=$1; sub(/^[^ ]+ /,""); if ($0==n && i!=me) print i}')
+[[ -z $s ]] || die 3 "新名「${NEW}」被占:tmux 会话 $TNEW 已存在"
+for f in "$REG"/*.json; do p=$(basename "$f" .json); [[ $p =~ ^[0-9]+$ && $p != "$PID" ]] && [[ $(reg "$p" name) == "$NEW" ]] && live "$p" && die 3 "新名「${NEW}」被占:活会话 pid $p($(reg "$p" cwd))"; done
+[[ $NEW == "$ROLE" || ! -d $BD/$NEW ]] || die 3 "新名「${NEW}」被占:是本区另一条线的角色名(或信标目录里已有同名目录)"
+for d in "$BD"/*/; do d=${d%/}; r=${d##*/}; [[ $r == "$ROLE" || $r == _* || $r == archive || -L $d ]] && continue
+  [[ -f $d/asleep.json && $(jq -r '.name // empty' "$d/asleep.json" 2>/dev/null) == "$NEW" ]] && die 3 "新名「${NEW}」被占:睡着的线 $r"
+  [[ -f $d/assignment.md && $(name_line "$d/assignment.md" | cut -f2) == "$NEW" ]] && die 3 "新名「${NEW}」被占:线 $r 的工单(${d/#$HOME/\~}/assignment.md)"; done
+ST=$(reg "$PID" status); [[ $ST == idle ]] || die 7 "线 $OLD(pid $PID)状态 ${ST:-?},不是 idle;等它停下再改"
+# 下面两个函数的判法同 line-clear(B83);改一处要三处一起改(line-clear · line-close · 这里)
+input_line() { T capture-pane -p -e -t "$PANE" 2>/dev/null | grep -a $'^\(\e\[[0-9;]*m\)*❯' | tail -1; }
+input_text() {  # 先剔暗色段(占位提示 / 补全幽灵字)再判,剩下的才算草稿;NBSP 当空白
+  local l; l=$(input_line) || true; [[ -n $l ]] || { echo "<none>"; return; }
+  l=${l#*❯}
+  perl -CSD -pe 's/\e\[(?:2|90)m.*?(?=\e\[[0-9;]*m|$)//g; s/\e\[[0-9;]*m//g; s/\x{a0}/ /g; s/^\s+|\s+$//g' <<<"$l"; }
+d=$(input_text)
+[[ $d == "<none>" ]] && die 9 "pane $PANE 里找不到 ❯ 输入行(线可能在对话框 / 全屏视图里)"
+[[ -z $d ]] || die 9 "输入框有未发草稿,不改(也不替你删):❯ $d"
+w=$(T display-message -p -t "$PANE" '#{pane_width}'); nb=$(printf %s "/rename $NEW" | wc -c)
+(( w >= nb + 6 )) || die 9 "窗格只有 $w 列,「/rename ${NEW}」会折行、打完没法核对;拉宽窗口再跑"
+ok "3 闸:idle · 输入框空 · 新名没被占"
+
+mentions() {  # 提到旧名的别处:只列不改
+  [[ -n $OLD && $OLD != "$NEW" && $OLD != "$ROLE" ]] || return 0
+  local f k; for f in "$bdir/CLAUDE.md" "$bdir/README.md" "$BD"/controller.md "$BD"/roles.tsv "$BD"/*/beacon.md "$BD"/*/assignment.md; do [[ -f $f ]] || continue
+    grep -nF -- "$OLD" "$f" 2>/dev/null | cut -d: -f1 | while read -r k; do [[ $f -ef $AS && $k == "$NLN" ]] || echo "$f:$k"; done; done; }
+tail_notes() {
+  local m c g g1; m=$(mentions); c=$(grep -c . <<<"$m")
+  if [[ -n $m ]]; then echo "line-rename: 另有 $c 处文字提到旧名 $OLD,没改(可能是文件名或历史),要改自己看:"; head -12 <<<"$m" | sed 's/^/    /'
+    (( c <= 12 )) || echo "    …(只列前 12 处)"; fi
+  g=$(T display-message -p -t "$PANE" '#{session_group}' 2>/dev/null); g1=$(grep -oE 'cs-staff-[^/]*\.scope' "/proc/$PID/cgroup" 2>/dev/null | head -1)
+  [[ $g != "$TNEW" ]] || g=""
+  echo "line-rename: 改不了、这条线下次重开才换:跨会话消息头的 from-name${g1:+ · systemd scope 名 $g1}${g:+ · tmux 会话组名 $g}。寻址按角色 $ROLE,不受影响"; }
+plan() { [[ $1 == "$2" ]] && echo "已是 $2,跳过" || echo "$1 → $2"; }
+if [[ -n $NLN ]]; then NP="${AS/#$HOME/\~}:$NLN name $(plan "$NOLD" "$NEW")"; elif [[ -f $AS ]]; then NP="没认出 ${AS/#$HOME/\~} 的 name 行 ⇒ 没改,请手动补 \`- **name**: ${NEW}\`"; else NP="无工单,没有 name 行要改"; fi
+if (( DRY )); then
+  echo "line-rename: --dry-run,一个键没发、磁盘没动。真跑会:"
+  echo "    会话名 $(plan "$OLD" "$NEW")(往 $PANE 发 /rename)"; echo "    tmux 名 $(plan "$SESS" "$TNEW")"; echo "    $NP"; tail_notes; exit 0; fi
+
+# 4 /rename
+if [[ $OLD != "$NEW" ]]; then
+  T send-keys -t "$PANE" -l "/rename $NEW"; sleep 0.8
+  d=$(input_text)
+  if [[ $d != "/rename $NEW" ]]; then
+    echo "line-rename: 输入框不是「/rename ${NEW}」(是「${d}」;有人同时在打?)⇒ 没回车,tmux 名与文件都没动。字还在 $PANE 的输入框里,请人工看" >&2; exit 10; fi
+  T send-keys -t "$PANE" Enter
+  for (( i = 0; i < 20; i++ )); do sleep 0.5; [[ $(reg "$PID" name) == "$NEW" ]] && break; done
+  [[ $(reg "$PID" name) == "$NEW" ]] || { echo "line-rename: 发了 /rename,但 10 s 内注册表名仍是「$(reg "$PID" name)」⇒ 停,tmux 名与文件都没动。现场 $PANE:" >&2; T capture-pane -p -t "$PANE" | grep -v '^[[:space:]]*$' | tail -6 >&2; exit 11; }
+  ok "4 会话名 $OLD → $NEW"
+else ok "4 会话名已是 $NEW"; fi
+
+# 5 tmux 名 · 6 name 行 · 7 流水(会话名已改;哪处没成就照实说,排除原因后同一条命令重跑即补)
+if [[ $OLD == "$NEW" && $SESS == "$TNEW" && ( -z $NLN || $NOLD == "$NEW" ) ]]; then echo "line-rename: 三处都已是 $NEW,没有要改的(流水不记)"; exit 0; fi
+bad=()
+if [[ $SESS != "$TNEW" ]]; then
+  out=$(T rename-session -t "$SESSID" "$(cs_tmux_fmt "$TNEW")" 2>&1)
+  if [[ $(T list-sessions -F '#{session_id} #{session_name}' | awk -v i="$SESSID" '$1==i{sub(/^[^ ]+ /,"");print}') == "$TNEW" ]]; then ok "5 tmux 名 $SESS → $TNEW"
+  else bad+=("tmux 名仍是 $SESS($out)"); fi
+else ok "5 tmux 名已是 $TNEW"; fi
+NLN=""; NOLD=""; NTXT=""; IFS=$'\t' read -r NLN NOLD NTXT < <(name_line "$AS") || true   # 现读一遍再写:等 /rename 的几秒里文件可能被改过
+if [[ -n $NLN && $NOLD != "$NEW" ]]; then
+  tmp="$AS.lr-tmp.$$"
+  if cp -p -- "$AS" "$tmp" 2>/dev/null && LR_N=$NLN LR_T=$NTXT perl -pe 'if ($. == $ENV{LR_N}) { my $e = /\n\z/ ? "\n" : ""; $_ = $ENV{LR_T}.$e }' "$AS" > "$tmp" \
+     && [[ $(wc -l < "$tmp") == "$(wc -l < "$AS")" ]] && mv -f -- "$tmp" "$AS"; then ok "6 ${AS/#$HOME/\~}:$NLN name $NOLD → $NEW"
+  else rm -f -- "$tmp"; bad+=("$AS 第 $NLN 行 name 没写成,仍是 $NOLD"); fi
+else ok "6 $NP"; fi
+printf -- '- %s · line-rename · %s · %s → %s · %s · pid %s%s\n' "$(date +%H:%M)" "$ROLE" "$OLD" "$NEW" "$PANE" "$PID" "${bad[*]:+ · 没改成:${bad[*]}}" >> "$BD/log-$(date +%F).md" || bad+=("流水没写成")
+tail_notes
+if (( ${#bad[@]} )); then printf 'line-rename: 没改成 —— %s\n' "${bad[@]}" >&2; echo "line-rename: 会话名已是 $NEW;排除原因后同一条命令重跑,只补没改的" >&2; exit 12; fi
+echo "line-rename: 已改名 $ROLE:$OLD → $NEW"
+exit 0
+# 退出码:0 成功 / dry-run · 2 找不到线 · 3 多候选 / 新名被占 · 4 用法 / 新名不合规则 · 5 tmux 连不上 · 6 pane 不唯一 / 会话多 pane · 7 不 idle · 8 总控 / 常驻线
+#        · 9 草稿 / 无输入行 / 窗格太窄 · 10 打字核对失败(没回车)· 11 发后会话名没变(tmux 与文件没动)· 12 会话名已改,tmux 名或文件没改成

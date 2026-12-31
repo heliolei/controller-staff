@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""cs-restore — bring the Claude lines back, by hand, after the main tmux server died (controller-staff B46, 2026-10-18).
+
+  cs-restore snapshot           write a manifest of every live Claude line in the main tmux server (cs-manifest.timer,
+                                every 30 s): ~/.claude/sessions/<pid>.json + /proc/<pid>/cmdline + one read-only
+                                `tmux list-panes`. Nothing is written when the server is unreachable or holds no line,
+                                so an outage never overwrites the last good picture. Ring of 240 (2 h).
+  cs-restore plan [--before T]  what a run would do, from the newest manifest taken before T (YYYYmmdd-HHMMSS;
+                                default: the outage time cs-outage-alert recorded, else now)
+  cs-restore run  [--before T]  do it. One tmux session per original session name, one window per line, each
+                                conversation resumed under its CURRENT name. Never forks: a sid still held by a live
+                                process is skipped, checked again just before each launch. No CLAUDE* / TMUX* variables
+                                reach the new processes. If there is no server, one is started through systemd-run
+                                (never from the caller's own process tree, whose cgroup could die with it).
+  cs-restore ack                the outage was handled some other way: clear the pending marker (the board's red bar)
+
+Not automatic on purpose (user ruling Q3, 10-18): resume-based auto-restore misfires on reboots and races
+desktop-restore. The main server is always named with -S: CS_TMUX_SOCKET, else ${TMUX_TMPDIR:-/tmp}/tmux-<uid>/default.
+Tests override CS_STATE_DIR / CS_SESSIONS_DIR / CS_PROJECTS_DIR / CS_CLAUDE / CS_RESTORE_STAGGER / CS_RESTORE_VERIFY.
+"""
+import fcntl, glob, json, os, re, shlex, subprocess, sys, time
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("CS_STATE_DIR") or f"{HOME}/.local/state/cs"
+MDIR = f"{STATE}/manifest"
+PENDING = f"{STATE}/outage.pending"
+LOG = f"{STATE}/outages.log"
+SESS = os.environ.get("CS_SESSIONS_DIR") or f"{HOME}/.claude/sessions"
+PROJ = os.environ.get("CS_PROJECTS_DIR") or f"{HOME}/.claude/projects"
+CLAUDE = os.environ.get("CS_CLAUDE") or (f"{HOME}/.local/bin/claude" if os.path.exists(f"{HOME}/.local/bin/claude") else "claude")
+SOCKET = os.environ.get("CS_TMUX_SOCKET") or f"{os.environ.get('TMUX_TMPDIR') or '/tmp'}/tmux-{os.getuid()}/default"
+STAGGER = float(os.environ.get("CS_RESTORE_STAGGER", "0.7"))   # s between launches: 22 lines ≈ 15 s, no CPU spike
+VERIFY = float(os.environ.get("CS_RESTORE_VERIFY", "8"))       # s to wait before checking every sid is held again
+KEEP = 240
+NAMED = {"--name", "-n", "--remote-control-session-name-prefix"}   # value replaced by the line's current name
+DROP_WITH_ARG = {"--resume", "-r", "--session-id", "--teleport"}
+DROP_FLAG = {"--continue", "-c", "--fork-session"}
+ENV = {k: v for k, v in os.environ.items() if not (k.startswith("CLAUDE") or k.startswith("TMUX"))}
+
+def tmux(*a): return subprocess.run(["tmux", "-S", SOCKET, *a], capture_output=True, text=True, env=ENV)
+def fmt(s):
+    """a folder or a name for -c / -s / -n, which tmux expands as a format (`#(command)` in it runs): '#' doubled, except in
+    front of '[', and a final ';' escaped. The same rule is cs_tmux_fmt in the skill's _platform.sh: change both (B345)."""
+    s = re.sub(r"#+(\[?)", lambda m: m[0] if m[1] else m[0] * 2, s)
+    return s[:-1] + "\\;" if s.endswith(";") else s
+def stamp(): return time.strftime("%Y%m%d-%H%M%S")
+def log(msg):
+    os.makedirs(STATE, exist_ok=True)
+    with open(LOG, "a") as f: f.write(f"{stamp()} cs-restore {msg}\n")
+
+def alive(pid):
+    try: return open(f"/proc/{pid}/comm").read().strip() == "claude"
+    except OSError: return False
+
+def sessions():
+    for f in glob.glob(f"{SESS}/*.json"):
+        try: d = json.load(open(f))
+        except Exception: continue
+        if d.get("pid") and alive(d["pid"]): yield d
+
+def held_sids(): return {d.get("sessionId"): d["pid"] for d in sessions()}
+
+def ppid(pid):
+    try: return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+    except Exception: return 0
+
+def panes():
+    """{pane pid: (session, window name)}, or None when the server cannot be reached. Grouped sessions list the same
+    pane once per member: keep the group's own name, never a board viewer (view-<pid>) or a -NN alias."""
+    r = tmux("list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}\t#{session_group}\t#{window_name}")
+    if r.returncode: return None
+    out = {}
+    def rank(s, g): return (bool(re.fullmatch(r"view-\d+", s)), bool(g) and g != s, bool(re.search(r"-\d+$", s)))
+    for l in r.stdout.splitlines():
+        p, s, g, w = (l.split("\t") + ["", "", ""])[:4]
+        if not p.isdigit(): continue
+        if int(p) not in out or rank(s, g) < rank(*out[int(p)][2:]): out[int(p)] = (s, w, s, g)
+    return {p: v[:2] for p, v in out.items()}
+
+def snapshot():
+    pm = panes()
+    if pm is None: return None
+    lines = []
+    for d in sessions():
+        if d.get("kind") != "interactive": continue
+        pid = d["pid"]
+        try: argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")[:-1]
+        except OSError: continue
+        a, loc = pid, None
+        for _ in range(8):                                # claude, or a shell above it, is the pane's process
+            if a in pm: loc = pm[a]; break
+            a = ppid(a)
+            if a <= 1: break
+        if loc: lines.append({"pid": pid, "sid": d.get("sessionId"), "name": d.get("name"), "cwd": d.get("cwd"),
+                              "argv": argv, "session": loc[0], "window": loc[1]})
+    if not lines: return None
+    os.makedirs(MDIR, exist_ok=True)
+    ts = stamp(); f = f"{MDIR}/{ts}.json"
+    with open(f + ".tmp", "w") as o: json.dump({"taken": ts, "socket": SOCKET, "lines": lines}, o, ensure_ascii=False, indent=1)
+    os.replace(f + ".tmp", f)
+    for old in sorted(glob.glob(f"{MDIR}/*.json"))[:-KEEP]: os.remove(old)
+    return ts, len(lines)
+
+def outage_time():
+    try: return open(PENDING).read().split()[0]
+    except Exception: return None
+
+def pick(before):
+    ms = [m for m in sorted(glob.glob(f"{MDIR}/*.json")) if os.path.basename(m)[:15] < before]
+    return json.load(open(ms[-1])) if ms else None
+
+def resume_argv(l):
+    a, out, i, named = l["argv"], [], 1, False
+    while i < len(a):
+        x, k = a[i], a[i].split("=", 1)[0]
+        if k in NAMED:
+            if l.get("name"): out += [k, l["name"]]; named |= k in ("--name", "-n")
+            i += 1 if "=" in x else 2; continue
+        if k in DROP_WITH_ARG:
+            i += 1 if "=" in x or i + 1 >= len(a) or a[i + 1].startswith("-") else 2; continue
+        if x in DROP_FLAG: i += 1; continue
+        out.append(x); i += 1
+    if l.get("name") and not named: out += ["--name", l["name"]]
+    return [CLAUDE] + out + ["--resume", l["sid"]]
+
+def plan(before):
+    m = pick(before)
+    if not m: sys.exit(f"cs-restore: no manifest taken before {before} in {MDIR}")
+    held, steps = held_sids(), []
+    for l in sorted(m["lines"], key=lambda l: (l["session"] != "controller-staff", l["session"], l.get("name") or "")):
+        tr = glob.glob(f"{PROJ}/*/{l['sid']}.jsonl")
+        why = (f"held by live pid {held[l['sid']]}" if l["sid"] in held else
+               "no transcript" if len(tr) != 1 else None)
+        steps.append((l, why))
+    return m["taken"], steps
+
+MARK = 'tmux -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE"'
+def pane_script(cwd, argv):
+    # @cs_claude on the pane while claude runs: the root C-z binding (controller-staff reference/tmux-ctrl-z.conf) swallows ctrl+z there.
+    # These panes' foreground group leader is bash, so the binding cannot tell them by pane_current_command (B209, 2026-11-27).
+    return (f"unset CLAUDECODE $(compgen -v CLAUDE_); cd {shlex.quote(cwd)} || exit 1; {MARK} @cs_claude 1 2>/dev/null; "
+            f"{shlex.join(argv)}; {MARK} -u @cs_claude 2>/dev/null; exec bash -l")
+
+def ensure_server():
+    os.makedirs(os.path.dirname(SOCKET), mode=0o700, exist_ok=True)   # /tmp is empty after a reboot; tmux -S never makes it (B209)
+    r = tmux("list-sessions", "-F", "#S")
+    if r.returncode == 0: return {s for s in r.stdout.split("\n") if s}
+    if not re.search(r"no server running|error connecting|No such file", r.stderr): sys.exit(f"cs-restore: tmux at {SOCKET}: {r.stderr.strip()}")
+    unit = "tmux-claude-" + time.strftime("%H%M%S")
+    print(f"no tmux server at {SOCKET}: starting one as user unit {unit}")
+    s = subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={unit}", "-p", "Type=forking",
+                        "--description=tmux server for claude sessions", "/usr/bin/tmux", "-S", SOCKET,
+                        "new-session", "-d", "-s", "_keep"], capture_output=True, text=True, env=ENV)
+    time.sleep(0.5)
+    r = tmux("list-sessions", "-F", "#S")
+    if s.returncode or r.returncode:
+        sys.exit(f"cs-restore: could not start a tmux server through systemd-run ({(s.stderr or r.stderr).strip()}).\n"
+                 f"  Start it so (not from a terminal inside tmux): systemd-run --user -p Type=forking /usr/bin/tmux -S {SOCKET} new-session -d -s _keep\n"
+                 f"  then run cs-restore run again.")
+    return {s for s in r.stdout.split("\n") if s}
+
+def run(steps):
+    os.makedirs(STATE, exist_ok=True)
+    lk = open(f"{STATE}/restore.lock", "w")
+    try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: sys.exit("cs-restore: another restore is running")
+    made, todo, where = ensure_server(), [l for l, why in steps if not why], {}
+    for l in todo:
+        if l["sid"] in held_sids(): print(f"  skip {l['name']}: its conversation was resumed meanwhile"); continue
+        s, cwd = l["session"] or l.get("name") or "claude", l["cwd"] if os.path.isdir(l.get("cwd") or "") else HOME
+        cmd = "bash -c " + shlex.quote(pane_script(cwd, resume_argv(l)))
+        wn = re.sub(r"[;\s]+$", "", l.get("window") or "")    # a trailing ';' is a tmux command separator: that line never started (B209)
+        w = ["-n", fmt(wn)] if wn else []
+        r = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={s}:", *w, "-c", fmt(cwd), cmd) if s in made else \
+            tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", fmt(s), *w, "-c", fmt(cwd), cmd)
+        if not r.returncode and r.stdout.strip(): where[l["sid"]] = r.stdout.strip()
+        made.add(s); print(f"  started {l['name']} in {s}" + (f"  !! {r.stderr.strip()}" if r.returncode else ""))
+        time.sleep(STAGGER)
+    time.sleep(VERIFY); held = held_sids()
+    ok = [l for l in todo if l["sid"] in held]
+    print(f"verify: {len(ok)}/{len(todo)} conversations are held by a live process again")
+    for l in todo:
+        if l["sid"] not in held:
+            print(f"  NOT BACK: {l['name']} {l['sid']}  — by hand: cd {shlex.quote(l['cwd'] or HOME)} && {shlex.join(resume_argv(l))}")
+            if l["sid"] in where:   # show where the pane stopped: a folder-trust prompt is not a failure (B209, 11-18 intake-desk)
+                txt = [x.strip() for x in tmux("capture-pane", "-p", "-t", where[l["sid"]]).stdout.splitlines() if x.strip()]
+                trust = any(re.search(r"trust", x, re.I) for x in txt)
+                print(f"    pane {where[l['sid']]}: " + ("waiting at the folder-trust prompt — look at it and answer there, do not type commands into it" if trust else
+                      "last line: " + (txt[-1][:100] if txt else "(empty)")))
+    log(f"run: {len(ok)}/{len(todo)} back")
+    if len(ok) == len(todo) and os.path.exists(PENDING): os.remove(PENDING); print("outage marker cleared")
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "plan"
+    if cmd == "snapshot":
+        r = snapshot(); print("manifest %s: %d lines" % r if r else "no line in the main tmux server: manifest not written"); return
+    if cmd == "ack":
+        if os.path.exists(PENDING): os.remove(PENDING); log("ack: marker cleared by hand")
+        print("outage marker cleared"); return
+    if cmd not in ("plan", "run"): sys.exit(__doc__)
+    before = sys.argv[sys.argv.index("--before") + 1] if "--before" in sys.argv else (outage_time() or "99999999-999999")
+    taken, steps = plan(before)
+    print(f"manifest {taken} (socket {SOCKET}): {len(steps)} lines; {sum(1 for _, w in steps if not w)} to resume")
+    for l, why in steps:
+        print(f"  {l['session'][:28]:28s} {str(l.get('name'))[:32]:32s} {l['sid'][:8]}  " + (f"SKIP ({why})" if why else shlex.join(resume_argv(l)[1:])[:100]))
+    if cmd == "run": run(steps)
+
+if __name__ == "__main__": main()

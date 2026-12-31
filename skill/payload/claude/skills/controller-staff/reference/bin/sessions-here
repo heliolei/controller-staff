@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# sessions-here — 花名册 / 寻址 / 自认(通用版;skill creating-controller-workspaces,2026-09-09 合并 wt line-addr + projb sessions-here)。
+# 角色 = 目录,不是名字(名字每次启动重掷、宿主会覆盖;pid/socket 每次启动都变;目录是唯一稳定键)。
+# 两种映射,表优先:
+#   ① 映射表 <beacons>/roles.tsv:每行 `role<TAB>dir`(同 role 多行 = 别名;dir 可用 ~)。线的目录不在工作区根下时用(worktree 形态)。
+#   ② 目录相对式(缺省):根 = 最近的含 _beacons/ 的祖先;cwd == 根 ⇒ controller;cwd 在根下 ⇒ 角色 = 相对路径的第一段(一子目录一线),
+#      且该段须是已登记角色(<beacons>/<段>/ 与 <根>/<段>/ 都在);否则 = 非角色目录(v4.27:壳根下的代码仓、issues/ 不是线)。
+# 用法:
+#   sessions-here                   活会话花名册:role | pid | perm | state | uds | transcript(KB/用户轮/助手回合/闲置分钟) | name
+#                                   首行是 `#` 开头的表头(v4.33 B95):第一列是角色不是地址;给 SendMessage 的 to 用 uds 列或 --addr。消费者按 `^#` 跳过
+#                                   state = 注册表 status(idle / busy;2.1.287 起有,旧版 ?)—— 只是现况一瞥;等交付用 SendMessage notify_when_idle,别轮询(N2,10-02)
+#   sessions-here --list            全部已知角色(roles.tsv 或 ls <beacons>/*/ 与 *.md),活的给 pid,死的给 -,歧义给 pid1,pid2
+#   sessions-here --idle            活会话的闲置读数(角色 TAB pid TAB 闲置分钟 TAB 会话名;v4.100,line-sleep --auto 的便宜第一步)
+#   sessions-here --addr <role>     SendMessage 的 to(uds:…;v4.6 B11:派工 / 转话前一律现跑它,⛔ 不用上下文里记着的地址;SendMessage 回 ENOENT / stale ⇒ 再跑一次取新地址重发;退出 2 = 线不在);--pid <role> 只给 pid;--json <role> 全字段;--dir <role> 该角色的目录(死活都给;dispatch 用)
+#   sessions-here --new-dir <role>  新线的工位该建在哪(只算路径,不建;B214 第二步):角色已在册 ⇒ 它现在的目录;roles.tsv 首部有 `# layout: lines` ⇒ <根>/<容器>/<role>(容器名问 _lines.sh:表头 lines-dir,没有 = lines;B222);否则 <根>/<role>
+#   sessions-here --role-of <dir>   这个目录会被认成哪个角色(只算,不看活性;和花名册 / dispatch 同一套判定;认不出 ⇒ 退出 4。B233:dispatch 等角色超时自诊、岔线冒烟用)
+#   sessions-here --whoami          本会话的角色(沿 $PPID 向上找第一个有活注册表条目的祖先)
+#   sessions-here --selfcheck       只做自检(每种模式开头也会自动做)
+#   sessions-here --reap [--check]  清空壳:被 Claude Code「续接到后台」后留在终端里的旧进程(2026-09-10 两总控同晚被搬,旧壳仍持 socket ⇒ 花名册 AMBIGUOUS)。
+#                                   空壳 = **对话已证实搬到后继**:① transcript 末尾有 continued-in ② 后继 pid 活着且**有自己的 transcript、其中有 continued-in 之后的对话**
+#                                   ③ 旧 transcript 在 continued-in 之后没有对话(bridge-session / cost-state 之类元数据不算)。三条不全 ⇒ 不是空壳,照常算活(2026-09-14 事故:worker2 线
+#                                   有 continued-in 但后继从未被用,用户一直用旧进程,v3.3 把它当空壳藏掉又杀掉,后继是它的子进程一起没了;postmortem #32)。
+#                                   杀的附加条件(全部成立才 SIGTERM):④ 后继不在旧 pid 的进程子树里(ppid 链)⑤ 后继由 daemon 托管(argv --bg-spare 或祖先 bg-pty-host)⑥ 旧 pid 不在
+#                                   `claude agents --json` ⑦ 旧 transcript 闲置 ≥ REAP_IDLE_MIN(10)分钟。杀后核后继仍活,不活 ⇒ ALERT。REAP_AUTO=0 ⇒ --reap 只报告不杀。
+#                                   --check 只判不杀。杀了在 <beacons>/log-<日期>.md 记一行。用户 2026-09-11 裁定总控可自清(第 2 层)。
+# 空壳(stale)在花名册单列 `STALE→<后继 pid>`,**不算活会话**:--addr / --pid / --list / --whoami 一律跳过它。有 continued-in 但不满足①②③的,花名册正常列出并在行尾注 `(continued-in 未生效)`。
+# 选项:--root <dir> · --beacons <dir>(缺省 <root>/_beacons)· 环境变量 SESSIONS_HERE_ROOT / SESSIONS_HERE_BEACONS · REAP_IDLE_MIN(缺省 10)· SESSIONS_HERE_AGENTS_JSON(测试钩子:文件代替 `claude agents --json`)
+# 退出码:0 · 2 该角色无活会话 · 6 --whoami 的 cwd 在根下但是非角色目录(v4.27)· 3 歧义(同角色目录 >1 活会话,全列不挑——停,报用户)· 4 用法 · 5 自检失败(Claude Code 内部布局变了;⛔ 此时空花名册不可信)
+# 依赖 Claude Code 私有实现(本文件是唯一知道这些的地方):~/.claude/sessions/<pid>.json 注册表(cwd/sessionId/name/kind/procStart/messagingSocketPath/version)
+#   · uds socket · ~/.claude/projects/<slug>/<sessionId>.jsonl transcript(slug = cwd 里每个非字母数字字符都换成 -,推不中按 sid 找,B270;末行 `{"type":"continued-in","continuedInSessionId":…}` = 会话已被续接走)· /proc/<pid>/cmdline 的权限 flag · `claude agents --json`(daemon 登记表,只在 --reap 用)。
+# 验证过的 Claude Code 版本:2.1.229(反解)、2.1.266(2026-09-09)、2.1.267(2026-09-10,57 条投递记录全部 ≤1 s)、2.1.268(2026-09-11,continued-in / --reap)、2.1.270 / 2.1.272(2026-09-15,注册表新增 `spare:true`;花名册/line-addr 其余语义未变)。
+set -euo pipefail
+# 2.1.278(09-21 花名册与注册表一致)、2.1.285(09-29/30 wt 用它开出 worker3/worker5 并收到回执;--selfcheck 两实例通过)于 2026-09-30 v4 复核加入。
+# 2.1.287(2026-10-02 B3:沙盒 `dispatch --bg` 真开线、注册表 / socket 投递 / `claude agents --json` 语义全对)于 v4.3 加入。
+# 2.1.289(2026-10-04 B15:fix 线开机读数 —— 总控 uds 地址与来信一致、research 活线 pid / transcript 读数正确、SendMessage 回执送达)于 v4.7.2 加入。
+# 2.1.317(2026-11-03 B119:注册表比 2.1.310 只多 asksForConvertedSkills,本工具用的 cwd/sessionId/name/kind/procStart/messagingSocketPath/version 全在;socket 仍在 /run/user/$UID/cc-socks;--addr controller 与来信 from 一致、--whoami/--pid 指本进程、SendMessage 回执送达)于 v4.40 加入。
+# 2.1.323(2026-11-13 B172:三份 2.1.323 注册表键集与 2.1.317 口径一致,cwd/sessionId/name/kind/procStart/messagingSocketPath/version 全在;socket 仍在 /run/user/$UID/cc-socks;--addr controller 与 2.1.323 总控来信 from 一致、花名册 pid/addr 对得上注册表、SendMessage 回执送达)加入。
+# 2.1.325(2026-11-14 B173 第 1 期 f:三份 2.1.325 注册表键集与 2.1.323 逐键相同,cwd/sessionId/name/kind/procStart/messagingSocketPath/version 全在;socket 仍在 /run/user/$UID/cc-socks;--addr controller 与 2.1.325 总控来信 from 一致、--whoami/--pid 指本进程、SendMessage 回执送达;Mac 上同版 d 期整圈已通)加入。
+# 2.1.326 起不再手改本行:claude-verify 自动复验登记进数据文件(B197),本行只作兜底。
+KNOWN_GOOD="2.1.229 2.1.266 2.1.267 2.1.268 2.1.270 2.1.272 2.1.278 2.1.282 2.1.285 2.1.287 2.1.289 2.1.317 2.1.323 2.1.325"
+REAP_IDLE_MIN=${REAP_IDLE_MIN:-10}; REAP_AUTO=${REAP_AUTO:-1}
+# B173 第 1 期 a(2026-11-14):平台小层。实例 bin 是逐文件 symlink ⇒ 先解链到正本 / 钉版目录再 source;本文件自此不用 bash 4 写法(macOS 只有 bash 3.2)。
+_me=${BASH_SOURCE[0]}; while [[ -L $_me ]]; do _l=$(readlink "$_me"); [[ $_l == /* ]] && _me=$_l || _me=$(dirname "$_me")/$_l; done
+. "$(cd "$(dirname "$_me")" && pwd -P)/_platform.sh" || { echo "sessions-here: 缺平台小层 _platform.sh(应与本脚本同目录)" >&2; exit 5; }
+. "$(cd "$(dirname "$_me")" && pwd -P)/_lines.sh" || { echo "sessions-here: 缺 _lines.sh(容器目录名;应与本脚本同目录)" >&2; exit 5; }   # B222
+REG=$HOME/.claude/sessions; SOCKS_DEFAULT=$(plat_socks_default)
+die() { echo "sessions-here: $*" >&2; exit "${CODE:-4}"; }
+usage() { sed -n '2,/^set -euo/p' "$0" | grep '^#' | cut -c3- >&2; exit 4; }
+
+# ---- 定位根与信标目录 ----
+ROOT=${SESSIONS_HERE_ROOT:-}; BEACONS=${SESSIONS_HERE_BEACONS:-}; ARGS=()
+while [[ $# -gt 0 ]]; do case $1 in
+  --root) ROOT=$2; shift 2 ;; --beacons) BEACONS=$2; shift 2 ;; *) ARGS+=("$1"); shift ;; esac; done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+if [[ -z $ROOT ]]; then
+  me=$(cd "$(dirname "$0")" && pwd); [[ $me == */_beacons/bin ]] && ROOT=${me%/_beacons/bin}
+  d=$PWD; while [[ -z $ROOT && $d != / ]]; do [[ -d $d/_beacons ]] && ROOT=$d; d=$(dirname "$d"); done
+fi
+[[ -n $ROOT ]] || { CODE=4 die "找不到工作区根(没有含 _beacons/ 的祖先目录);用 --root <dir>"; }
+ROOT=$(cd "$ROOT" && pwd); ROOT_REAL=$(cd "$ROOT" && pwd -P)   # ROOT_REAL(B173 第 1 期 f):注册表的 cwd 是真实路径,根写成符号链接路径(Mac 的 /tmp → /private/tmp)时拿真实根去比
+BEACONS=${BEACONS:-$ROOT/_beacons}; [[ -d $BEACONS ]] || { CODE=4 die "信标目录不存在:$BEACONS"; }
+
+# ---- 自检:内部布局还是不是这个样子;失败就响,不返回空表 ----
+selfcheck() {
+  command -v jq >/dev/null || { CODE=5 die "缺 jq"; }
+  [[ -d $REG ]] || { CODE=5 die "注册表目录不存在 $REG —— Claude Code 内部布局变了?空花名册不可信"; }
+  local n=0 ok=0 f v ver
+  if (( REG_FAST )); then   # B256:一遍 jq 读出的表里数(第 4 列 = 三键齐全)
+    for f in "$REG"/[0-9]*.json; do [[ -e $f ]] && n=$((n+1)); done
+    ok=$(awk -F'\t' '$4=="1"' <<<"$REGTSV" | wc -l | tr -d ' ')
+  else
+  for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue; n=$((n+1))
+    jq -e '.cwd and .sessionId and .procStart' "$f" >/dev/null 2>&1 && ok=$((ok+1)); done
+  fi
+  (( n == 0 || ok > 0 )) || { CODE=5 die "注册表 $n 份里没有一份带 cwd/sessionId/procStart —— schema 变了"; }
+  ver=$(claude --version 2>/dev/null | awk '{print $1}' || true)
+  # B197(2026-11-18):已验证 = 内置 KNOWN_GOOD ∪ 数据文件(claude-verify --register 登记;ws-sweep 每小时发现装机版不在清单才跑它)。整词精确匹配,不认前缀。
+  local vf=${CS_CLAUDE_VERIFIED:-$HOME/.local/state/controller-staff/claude-verified.tsv}
+  if [[ -n $ver && " $KNOWN_GOOD " != *" $ver "* ]] && ! { [[ -f $vf ]] && awk -F'\t' -v v="$ver" '$1==v{f=1} END{exit !f}' "$vf" 2>/dev/null; }; then
+    echo "sessions-here: ⚠️ Claude Code $ver 未在本工具验证过($KNOWN_GOOD + $vf);注册表/socket 语义未复验,拿不准就投探针看 transcript;复验并登记:claude-verify --register" >&2; fi
+  if (( REG_FAST )); then v=$(awk -F'\t' '$5!=""{print $5; exit}' <<<"$REGTSV"); [[ -z $v ]] || SOCKS=$(dirname "$v")
+  else
+  for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue; v=$(jq -r '.messagingSocketPath // ""' "$f"); [[ -n $v ]] && { SOCKS=$(dirname "$v"); break; }; done
+  fi
+  SOCKS=${SOCKS:-$SOCKS_DEFAULT}; [[ -d $SOCKS ]] || { CODE=5 die "socket 目录不存在 $SOCKS"; }
+}
+# B256(2026-12-07,v4.85):注册表一遍读完。旧做法每次调用对全机每份 <pid>.json 各跑约 8 个 jq(71 份 ≈ 570 个 jq ≈ 6 s),
+# dispatch 一次派工调 10 次 ⇒ 50–60 s(notes/dispatch-slowness-study_2026-12-07.md §1)。现在:一个 jq 出 TSV(pid · cwd · sessionId · 三键齐全 · socket),
+# live_here / stale_here 先按 role_of(cwd) 筛出本区的,只对它们验活 / 判空壳(全是 AND 条件、无副作用 ⇒ 结果与旧序相同)。
+# jq 失败(某份注册表正被写成半截 JSON 等)⇒ REG_FAST=0,整条退回逐份老路,不丢会话。SESSIONS_HERE_FAST=0 强制老路(比对 / 逃生口)。
+REGTSV=""; REG_FAST=0
+if [[ ${SESSIONS_HERE_FAST:-1} == 1 ]] && command -v jq >/dev/null; then
+  _regf=("$REG"/[0-9]*.json)
+  if [[ ! -e ${_regf[0]} ]]; then REG_FAST=1
+  elif REGTSV=$(jq -r '[(input_filename | split("/") | last | rtrimstr(".json")), (.cwd // "" | tostring), (.sessionId // "" | tostring),
+        (if (.cwd and .sessionId and .procStart) then "1" else "0" end), (.messagingSocketPath // "" | tostring)] | @tsv' "${_regf[@]}" 2>/dev/null); then REG_FAST=1
+  else REGTSV=""; fi
+fi
+selfcheck
+
+# ---- 注册表 / 活性 / 权限 / transcript ----
+reg() { jq -r "$2 // \"\"" "$REG/$1.json" 2>/dev/null || true; }
+sock_of() { local s; s=$(reg "$1" .messagingSocketPath); echo "${s:-$SOCKS/$1.sock}"; }
+alive() {
+  [[ -f $REG/$1.json && -S $(sock_of "$1") ]] && kill -0 "$1" 2>/dev/null || return 1
+  # daemon 预起的 bg-spare:argv 永远写 --bg-spare;被 `claude --bg` 认领后注册表才有 sessionId+name。未认领的排除。
+  # 2.1.270 起(2026-09-15 实测):被认领过一次的 spare 注册表会带 sessionId/name/cwd 却仍是空壳,
+  # 唯一可靠的标记是 `"spare":true` ⇒ 一律不算活(它把两个实例的 controller 都判成了 AMBIGUOUS)。
+  [[ $(reg "$1" .spare) == true ]] && return 1
+  if plat_proc_cmdline "$1" 2>/dev/null | grep -q -- '--bg-spare'; then
+    [[ -n $(reg "$1" .sessionId) && -n $(reg "$1" .name) ]] || return 1; fi
+  local want; want=$(reg "$1" .procStart)   # 防 pid 复用(比法按注册表 pidDomain 分,见 _platform.sh)
+  [[ -z $want ]] || plat_proc_same "$1" "$want" "$(reg "$1" .pidDomain)"
+}
+perm() {
+  local -a a=(); local x; plat_proc_exists "$1" || { echo unknown; return; }
+  while IFS= read -r -d '' x; do a+=("$x"); done < <(plat_proc_argv0 "$1" 2>/dev/null)
+  local i mode=""
+  for ((i = 0; i < ${#a[@]}; i++)); do case ${a[i]} in
+    --allow-dangerously-skip-permissions) echo bypass; return ;;
+    --permission-mode) mode=${a[i+1]-} ;; --permission-mode=*) mode=${a[i]#*=} ;; esac; done
+  case $mode in bypassPermissions) echo bypass; return ;; "") ;; *) echo prompting; return ;; esac
+  # 无启动 flag(被认领的 bg-spare)⇒ 读 transcript 最后一个 permissionMode;再没有 ⇒ bg?(读不出 ≠ 不是 bypass)
+  local f m; f=$(transcript_path "$1"); m=$(grep -o '"permissionMode":"[a-zA-Z]*"' "$f" 2>/dev/null | tail -1 | cut -d'"' -f4 || true)
+  case $m in bypassPermissions) echo "bypass(transcript)" ;; "") [[ $(reg "$1" .kind) == bg ]] && echo "bg?" || echo unknown ;; *) echo "prompting(transcript)" ;; esac
+}
+transcript_path() { cs_transcript_of "$(reg "$1" .cwd)" "$(reg "$1" .sessionId)"; }   # B270:分区名规则与 sid 兜底在 _platform.sh
+transcript() { local f; f=$(transcript_path "$1"); [[ -f $f ]] || { echo "no-transcript"; return; }
+  printf '%dK/u%d/a%d/idle%s' $(( $(plat_stat_size "$f")/1024 )) "$(grep -c '"type":"user"' "$f" || true)" "$(grep -c '"type":"assistant"' "$f" || true)" "$(conv_idle "$f")"; }
+# B28(2026-10-12):闲置 = 距最后一条 user/assistant 消息的分钟数;不用 mtime(整点备份 cron 会刷 transcript mtime,闲 2 天显示成 idle24m)。
+# 取不到消息时间戳才退回 mtime,并在数字后标 `~`(形如 idle37m~;boot-report 的 /idle[0-9]+m/ 仍匹配)。
+conv_idle() { local f=$1 t e; t=$(plat_tac "$f" 2>/dev/null | grep -m1 -E '"type":"(user|assistant)"' | grep -o '"timestamp":"[^"]*"' | head -1 | cut -d'"' -f4)
+  e=$([[ -n $t ]] && plat_date_epoch "$t" 2>/dev/null)
+  if [[ -n $e ]]; then echo "$(( ($(date +%s) - e)/60 ))m"; else echo "$(( ($(date +%s) - $(plat_stat_mtime "$f"))/60 ))m~"; fi; }
+
+# ---- 空壳:会话被「续接到后台」(continued-in)后留在终端里的旧进程 ----
+successor_sid() {  # <pid> → 续接去向的 sessionId(transcript 末 5 行找 continued-in);没有 ⇒ 返回 1
+  local f sid; f=$(transcript_path "$1"); [[ -f $f ]] || return 1
+  sid=$(tail -n 5 "$f" 2>/dev/null | grep -o '"type":"continued-in".*"continuedInSessionId":"[^"]*"' | tail -1 | sed 's/.*"continuedInSessionId":"\([^"]*\)".*/\1/')
+  [[ -n $sid ]] && echo "$sid"; }
+pid_of_sid() { local f p c x
+  if (( REG_FAST )); then while IFS=$'\t' read -r p c x _; do [[ -n $p && $x == "$1" ]] && { echo "$p"; return 0; }; done <<<"$REGTSV"; return 1; fi
+  for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue
+  [[ $(jq -r '.sessionId // ""' "$f") == "$1" ]] && { f=${f##*/}; echo "${f%.json}"; return 0; }; done; return 1; }
+marker_ts() { local f; f=$(transcript_path "$1"); tail -n 5 "$f" 2>/dev/null | grep -o '"type":"continued-in".*' | tail -1 | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4; }
+last_conv_ts() { grep -E '"type":"(user|assistant)"' "$1" 2>/dev/null | grep -o '"timestamp":"[^"]*"' | tail -1 | cut -d'"' -f4; }
+has_conv_after() { local t; t=$(last_conv_ts "$1"); [[ -n $t && $t > $2 ]]; }   # <transcript> <iso-ts>
+continued_to() { successor_sid "$1" >/dev/null; }
+stale() {  # <pid> 是空壳 ⇔ ①有 continued-in ②后继活、有 transcript、且其中有 marker 之后的对话 ③旧 transcript 在 marker 之后无对话。成立 ⇒ 打印后继 pid
+  local sid sp mts of sf; sid=$(successor_sid "$1") || return 1
+  sp=$(pid_of_sid "$sid") && alive "$sp" || return 1
+  mts=$(marker_ts "$1"); of=$(transcript_path "$1"); sf=$(transcript_path "$sp")
+  [[ -f $sf ]] && has_conv_after "$sf" "$mts" || return 1
+  ! has_conv_after "$of" "$mts" || return 1
+  echo "$sp"; }
+is_descendant() { local p=$1 a=$2; while [[ $p -gt 1 ]] && plat_proc_exists "$p"; do p=$(plat_proc_ppid "$p"); [[ $p == "$a" ]] && return 0; done; return 1; }   # <pid> 是否 <a> 的后代
+daemon_hosted() { local p=$1; plat_proc_cmdline "$p" 2>/dev/null | grep -q -- '--bg-spare' && return 0
+  while [[ $p -gt 1 ]] && plat_proc_exists "$p"; do p=$(plat_proc_ppid "$p"); plat_proc_cmdline "$p" 2>/dev/null | grep -q 'bg-pty-host' && return 0; done; return 1; }
+idle_min() { local f m; f=$(transcript_path "$1"); [[ -f $f ]] || { echo 0; return; }; m=$(conv_idle "$f"); m=${m%~}; echo "${m%m}"; }   # B28:同 transcript() 口径
+
+# ---- 角色映射 ----
+ROLES=(); DIRV=(); DI=0   # 平行数组(bash 3.2 没有关联数组):DIRV[i] = ROLES[i] 的 "dir1 dir2…";dirs_has <role> 命中 ⇒ DI = 下标
+dirs_has() { local i; for ((i = 0; i < ${#ROLES[@]}; i++)); do [[ ${ROLES[i]} == "$1" ]] && { DI=$i; return 0; }; done; return 1; }
+dirs_get() { dirs_has "$1" && echo "${DIRV[DI]}" || true; }
+if [[ -f $BEACONS/roles.tsv ]]; then
+  while IFS=$'\t' read -r r d; do [[ -z $r || $r == \#* ]] && continue; d=${d/#\~/$HOME}
+    dirs_has "$r" || { ROLES+=("$r"); DIRV+=(""); DI=$((${#ROLES[@]} - 1)); }; DIRV[DI]="${DIRV[DI]}${DIRV[DI]:+ }$d"
+    [[ -d $d ]] && dr=$(cd "$d" && pwd -P) && [[ $dr != "$d" ]] && DIRV[DI]="${DIRV[DI]} $dr"; done < "$BEACONS/roles.tsv"   # B173 第 1 期 f:目录经符号链接 ⇒ 真实路径也算它
+  MODE=table; CTL_SYNTH=0
+  # B214 第二步(2026-11-20):表里没有 controller 行 ⇒ 补一条「根 = controller,只认精确匹配」。lines 布局的表不写总控行:
+  # 写了的话 `controller<TAB><根>` 按前缀会把根下所有目录(旧线、代码仓、issues/)都认成总控(冒烟 fix2/smoke-b214-2 第一遍坑 1)。表里自己写了 controller 行的(worktree 形态)照旧。
+  dirs_has controller || { ROLES+=(controller); DIRV+=("$ROOT"); CTL_SYNTH=1; }
+else
+  MODE=relative; ROLES=(controller); DIRV=("$ROOT")
+  # 相对式:角色 = <beacons>/<n>/ 且 <root>/<n>/ 真存在(2026-09-30 修:此前把 <beacons>/ 顶层每个 *.md 都当角色,老 handoff / inbox / 参考文档全成了假角色)
+  for p in "$BEACONS"/*/ "$BEACONS"/*.md; do [[ -e $p ]] || continue; n=${p%/}; n=${n##*/}; n=${n%.md}
+    case $n in controller|staff-common|README|PROTOCOL|_role-template|archive|bin|story|handoff-*|log-*) continue ;; esac
+    [[ -d $ROOT/$n && ! -L $ROOT/$n ]] || continue
+    dirs_has "$n" || { ROLES+=("$n"); DIRV+=("$ROOT/$n"); }; done
+fi
+role_of() {  # <cwd> → role;表式按前缀+边界匹配;相对式按根/第一段
+  local c=$1 r d
+  [[ $ROOT_REAL != "$ROOT" && ( $c == "$ROOT_REAL" || $c == "$ROOT_REAL"/* ) ]] && c=$ROOT${c#"$ROOT_REAL"}   # B173 第 1 期 f:真实根下的 cwd 换回 --root 的写法再比(根不经符号链接时这行不走)
+  if [[ $MODE == table ]]; then
+    local i; for ((i = 0; i < ${#ROLES[@]}; i++)); do r=${ROLES[i]}; for d in ${DIRV[i]}; do [[ $c == "$d" || ( $c == "$d"/* && ! ( $CTL_SYNTH == 1 && $r == controller ) ) ]] && { echo "$r"; return 0; }; done; done; return 1
+  fi
+  [[ $c == "$ROOT" ]] && { echo controller; return 0; }
+  [[ $c == "$ROOT"/* ]] && { local rel=${c#$ROOT/}; rel=${rel%%/*}; dirs_has "$rel" && { echo "$rel"; return 0; }; }; return 1   # v4.27:根下未登记子目录(代码仓、issues/…)不是角色
+}
+live_here() { local f p r c
+  if (( REG_FAST )); then while IFS=$'\t' read -r p c _; do [[ -n $p ]] || continue; r=$(role_of "$c") || continue; alive "$p" || continue; stale "$p" >/dev/null && continue; echo "$r $p"; done <<<"$REGTSV"; return 0; fi
+  for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue; p=${f##*/}; p=${p%.json}; alive "$p" || continue; stale "$p" >/dev/null && continue; r=$(role_of "$(reg "$p" .cwd)") || continue; echo "$r $p"; done; true; }
+stale_here() { local f p r sp c
+  if (( REG_FAST )); then while IFS=$'\t' read -r p c _; do [[ -n $p ]] || continue; r=$(role_of "$c") || continue; alive "$p" || continue; sp=$(stale "$p") || continue; echo "$r $p $sp"; done <<<"$REGTSV"; return 0; fi
+  for f in "$REG"/[0-9]*.json; do [[ -e $f ]] || continue; p=${f##*/}; p=${p%.json}; alive "$p" || continue; sp=$(stale "$p") || continue; r=$(role_of "$(reg "$p" .cwd)") || continue; echo "$r $p $sp"; done; true; }
+reap() {  # [--check];三条件同时成立才 SIGTERM;每条打印 verdict;杀了记 log
+  local check=${1-} r p sp im dpids line killed=0 log
+  if [[ -n ${SESSIONS_HERE_AGENTS_JSON-} ]]; then dpids=$(jq -r '.[].pid' "$SESSIONS_HERE_AGENTS_JSON" 2>/dev/null | tr '\n' ' ' || true)   # 测试钩子:用文件代替 claude agents --json
+  else dpids=$(claude agents --json 2>/dev/null | jq -r '.[].pid' 2>/dev/null | tr '\n' ' ' || true); fi
+  [[ -n $dpids ]] || echo "sessions-here: ⚠️ claude agents --json 读不到 daemon 登记表,条件 ② 按「不满足」处理,本次不杀" >&2
+  while read -r r p sp; do [[ -n $p ]] || continue; im=$(idle_min "$p")
+    local why=()
+    is_descendant "$sp" "$p" && why+=("后继是旧 pid 的子进程,杀父连子")
+    daemon_hosted "$sp" || why+=("后继不是 daemon 托管")
+    grep -qw -- "$p" <<<"$dpids" && why+=("仍在 daemon 登记表"); [[ -n $dpids ]] || why+=("登记表读不到")
+    (( im >= REAP_IDLE_MIN )) || why+=("闲置 ${im}m < ${REAP_IDLE_MIN}m")
+    (( REAP_AUTO )) || why+=("REAP_AUTO=0,只报告")
+    if (( ${#why[@]} )); then printf '%s | %s | STALE→%s | keep | %s\n' "$r" "$p" "$sp" "$(IFS=,; echo "${why[*]}")"; continue; fi
+    if [[ $check == --check ]]; then printf '%s | %s | STALE→%s | would-kill | idle %dm, tty %s\n' "$r" "$p" "$sp" "$im" "$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' ')"; continue; fi
+    kill -TERM "$p" 2>/dev/null || true; local i; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$p" 2>/dev/null; then printf '%s | %s | STALE→%s | still-alive | SIGTERM 10 s 未退出,报用户\n' "$r" "$p" "$sp"; continue; fi
+    kill -0 "$sp" 2>/dev/null || printf '!!! ALERT %s | 后继 %s 随旧壳 %s 一起消失 —— 立刻报用户,transcript 在 %s,修复 claude --resume <sessionId>\n' "$r" "$sp" "$p" "$(transcript_path "$sp")"
+    killed=$((killed+1)); printf '%s | %s | STALE→%s | killed | idle %dm\n' "$r" "$p" "$sp" "$im"
+    log=$BEACONS/log-$(date +%F).md; [[ -f $log ]] || printf '# 流水 %s(append-only;派工 / 回执 / 事件;按日一份,旧份进 archive/)\n\n' "$(date +%F)" > "$log"
+    printf -- '- %s · 事件 · sessions-here --reap · 清空壳 %s pid %s(continued-in → pid %s;不在 daemon 登记表;闲置 %dm)\n' "$(date +%H:%M)" "$r" "$p" "$sp" "$im" >> "$log"
+  done < <(stale_here)
+  [[ $check == --check ]] || echo "reap: killed=$killed"; }
+candidates() { live_here | awk -v r="$1" '$1==r{print $2}'; }
+resolve() {  # → PID,或退出 2/3
+  local -a c=(); local x dv; while IFS= read -r x; do c+=("$x"); done < <(candidates "$1"); dv=$(dirs_get "$1")
+  case ${#c[@]} in 0) CODE=2 die "角色 '$1' 无活会话(目录:${dv:-未知})" ;; 1) PID=${c[0]} ;;
+    *) { echo "sessions-here: AMBIGUOUS —— 角色 '$1' 有 ${#c[@]} 个活会话。停,报用户,不挑:"; for p in "${c[@]}"; do echo "  pid=$p startedAt=$(reg "$p" .startedAt) name=$(reg "$p" .name) kind=$(reg "$p" .kind)"; done; } >&2; exit 3 ;; esac
+}
+whoami_role() { local p=$PPID
+  while [[ $p -gt 1 ]] && plat_proc_exists "$p"; do alive "$p" && ! stale "$p" >/dev/null && break; p=$(plat_proc_ppid "$p"); done
+  [[ $p -gt 1 ]] && alive "$p" || { CODE=2 die "pid $PPID 的祖先里没有活会话"; }
+  local c; c=$(reg "$p" .cwd)
+  role_of "$c" && return 0
+  [[ $c == "$ROOT"/* || $c == "$ROOT_REAL"/* ]] && { CODE=6 die "pid $p 的 cwd '$c' 是 $ROOT 下的非角色目录(代码仓 / issues / 未登记子目录不是线;PROTOCOL §1)"; }
+  CODE=2 die "pid $p 的 cwd '$c' 不映射到任何角色"; }
+
+case ${1-} in
+  "") echo '# role(不是地址) | pid | mode | state | addr(SendMessage 的 to 用这列或 --addr <role>;⛔ 不写角色名) | transcript KB/u/a/idle | name'   # v4.33 B95:第一列是角色,曾被当收件人
+      live_here | sort | while read -r r p; do printf '%s | %s | %s | %s | uds:%s | %s | %s%s\n' "$r" "$p" "$(perm "$p")" "$(st=$(reg "$p" .status); echo "${st:-?}")" "$(sock_of "$p")" "$(transcript "$p")" "$(reg "$p" .name)" "$(continued_to "$p" && echo '   (continued-in 未生效:后继无对话,本进程仍是正主)')"; done
+      stale_here | sort | while read -r r p sp; do printf '%s | %s | STALE→%s | uds:%s | %s | %s   ← 空壳(已续接走),不算活;`sessions-here --reap` 清\n' "$r" "$p" "$sp" "$(sock_of "$p")" "$(transcript "$p")" "$(reg "$p" .name)"; done ;;
+  --list) [[ $# -eq 1 ]] || usage
+    LH=$(live_here)   # v4.100:活会话只算一遍(旧做法每个角色各跑一遍 live_here,维护者平台工作区 13 个角色 ≈ 8 s;输出逐字相同)
+    for ((ri = 0; ri < ${#ROLES[@]}; ri++)); do r=${ROLES[ri]}; c=(); while IFS= read -r x; do [[ -n $x ]] && c+=("$x"); done < <(awk -v r="$r" '$1==r{print $2}' <<<"$LH")
+      case ${#c[@]} in 0) printf '%s | - | - | %s | -\n' "$r" "${DIRV[ri]}" ;;
+        1) printf '%s | %s | %s | %s | %s\n' "$r" "${c[0]}" "$(perm "${c[0]}")" "$(reg "${c[0]}" .cwd)" "$(reg "${c[0]}" .name)" ;;
+        *) printf '%s | %s | AMBIGUOUS | %s | -\n' "$r" "$(IFS=,; echo "${c[*]}")" "${DIRV[ri]}" ;; esac; done ;;
+  --addr) [[ $# -eq 2 ]] || usage; resolve "$2"; echo "uds:$(sock_of "$PID")" ;;
+  --pid)  [[ $# -eq 2 ]] || usage; resolve "$2"; echo "$PID" ;;
+  --dir)  [[ $# -eq 2 ]] || usage   # 角色 → 目录(不看活性;别名取第一个);相对式下未登记但目录存在的新线也给
+    if dirs_has "$2"; then echo "${DIRV[DI]%% *}"
+    elif [[ $MODE == relative && -d $ROOT/$2 ]]; then echo "$ROOT/$2"
+    elif [[ $MODE == table ]] && grep -qE '^#[[:space:]]*layout:[[:space:]]*lines[[:space:]]*$' "$BEACONS/roles.tsv"; then   # B218:lines 布局的区,根上手建的目录不算工位
+      CODE=4 die "角色 '$2' 未知:这个区是 lines 布局,线要先登记 —— $(dirname "$_me")/lines-layout --add $ROOT $2(工位建在 $(cs_lines_dir "$ROOT")/$2/,不在根上)"
+    else CODE=4 die "角色 '$2' 未知(表式:不在 roles.tsv;相对式:$ROOT/$2 不存在)"; fi ;;
+  --new-dir) [[ $# -eq 2 && $2 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage   # B214 第二步:建新工位的三处(branch-line / lines-layout --add / 人手)都问这里,布局开关只在这一处读
+    if dirs_has "$2"; then echo "${DIRV[DI]%% *}"
+    elif [[ $MODE == table ]] && grep -qE '^#[[:space:]]*layout:[[:space:]]*lines[[:space:]]*$' "$BEACONS/roles.tsv"; then echo "$ROOT/$(cs_lines_name "$BEACONS/roles.tsv")/$2"   # B222:容器名问 _lines.sh
+    else echo "$ROOT/$2"; fi ;;
+  --json) [[ $# -eq 2 ]] || usage; resolve "$2"
+    jq -cn --arg role "$2" --argjson pid "$PID" --arg socket "$(sock_of "$PID")" --arg sid "$(reg "$PID" .sessionId)" --arg cwd "$(reg "$PID" .cwd)" \
+      --arg name "$(reg "$PID" .name)" --arg kind "$(reg "$PID" .kind)" --arg perm "$(perm "$PID")" --arg tr "$(transcript "$PID")" --arg beacons "$BEACONS" --arg state "$(reg "$PID" .status)" \
+      '{role:$role,pid:$pid,socket:$socket,session_id:$sid,cwd:$cwd,name:$name,kind:$kind,permission:$perm,transcript:$tr,state:$state,beacons:$beacons}' ;;
+  --role-of) [[ $# -eq 2 ]] || usage; _d=$(cd "$2" 2>/dev/null && pwd) || CODE=4 die "目录不存在:$2"   # B233:同 role_of,花名册与 dispatch 等角色都用它
+    role_of "$_d" || CODE=4 die "$_d 不属于任何角色" ;;
+  --idle) [[ $# -eq 1 ]] || usage   # v4.100 便宜入口:活会话一行一条「角色<TAB>pid<TAB>闲置分钟<TAB>会话名」;闲置与 transcript 列 idle<N>m 同口径(无对话记录 ⇒ 空),不算权限 / 消息条数
+    live_here | while read -r r p; do f=$(transcript_path "$p"); im=""; [[ -f $f ]] && { im=$(conv_idle "$f"); im=${im%~}; im=${im%m}; }
+      printf '%s\t%s\t%s\t%s\n' "$r" "$p" "$im" "$(reg "$p" .name)"; done ;;
+  --whoami) [[ $# -eq 1 ]] || usage; whoami_role ;;
+  --selfcheck) echo "ok: root=$ROOT beacons=$BEACONS mode=$MODE roles=${ROLES[*]-} reg=$REG socks=$SOCKS" ;;
+  --reap) [[ $# -le 2 && ( $# -eq 1 || $2 == --check ) ]] || usage; reap "${2-}" ;;
+  -h|--help) usage ;; *) usage ;;
+esac

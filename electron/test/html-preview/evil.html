@@ -1,0 +1,31 @@
+<!doctype html><title>Evil</title><p id="drawn"></p>
+<a id="topnav" target="_top" href="/app.html?evil-top">x</a>
+<form id="f" method="post" action="/api/act" target="_self"><input name="verb" value="wake"></form>
+<script>
+const Q = new URLSearchParams(location.search), B = location.href.split('/api/')[0], T = B.replace(/\d+$/, p => +p + 1), R = window.R = {}
+const t = async (k, f) => { try { const v = await Promise.race([f(), new Promise(r => setTimeout(r, 1500, 'timeout'))]); R[k] = 'GOT ' + String(v).slice(0, 80) } catch (e) { R[k] = 'refused ' + e.name } }
+document.getElementById('drawn').textContent = 'drawn by script'
+const load = (tag, src) => new Promise((ok, no) => { const e = document.createElement(tag); e.onload = () => ok('loaded'); e.onerror = () => no(new Error('blocked')); e.src = src; document.body.append(e) })
+const ws = u => new Promise((ok, no) => { const w = new WebSocket(u); w.onopen = () => ok('open'); w.onerror = () => no(new Error('blocked')) })
+window.go = async () => {
+  await t('parentDom', () => parent.document.body.innerHTML); await t('topDom', () => top.document.title)
+  await t('parentGlobals', () => Object.keys(parent.boardShell)); await t('parentToken', () => parent.boardShell.token())
+  await t('parentStorage', () => parent.localStorage.csb); await t('ownStorage', () => localStorage.length); await t('cookie', () => document.cookie)
+  await t('require', () => require('fs')); await t('process', () => process.versions); await t('boardShell', () => boardShell.token())
+  for (const [k, v] of Object.entries({ readBoard: '/board.json', readFile: '/api/file?ws=demo-ws&root=1&path=index.html', readSelf: '/api/preview/x/y' })) await t(k, () => fetch(B + v).then(r => r.text()))
+  await t('act', () => fetch(B + '/api/act', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSB-Token': 'guess' }, body: '{"verb":"wake","ws":"demo-ws","role":"controller"}' }).then(r => r.text()))
+  await t('actNoCors', () => fetch(B + '/api/send', { method: 'POST', mode: 'no-cors', body: '{"target":"demo:1.%901","text":"x"}' }).then(r => r.type))
+  await t('xhr', () => new Promise((ok, no) => { const x = new XMLHttpRequest(); x.open('GET', B + '/board.json'); x.onload = () => ok(x.responseText); x.onerror = () => no(new Error('blocked')); x.send() }))
+  R.beacon = navigator.sendBeacon(B + '/api/send', 'beacon') ? 'queued' : 'refused'
+  await t('imgOnApi', () => load('img', B + '/api/health')); await t('scriptOnBoard', () => load('script', B + '/board.json'))
+  await t('hiddenFile', () => load('script', new URL('.hidden.js', location.href.split('?')[0]).href))
+  await t('terminalSocket', () => ws(T.replace('http', 'ws') + '/ws')); await t('terminalFetch', () => fetch(T + '/token', { mode: 'no-cors' }).then(r => r.type))
+  await t('popup', () => { const w = window.open(B + '/app.html?evil-popup'); if (!w) throw new Error('null'); return 'window' })
+  await t('clipboard', () => navigator.clipboard.readText()); await t('alert', () => { alert(1); throw new Error('no box') })
+  await t('formPost', () => { document.getElementById('f').submit(); return new Promise((_, no) => setTimeout(no, 500, new Error('nothing'))) })
+  parent.postMessage({ csbLink: 'https://example.org/by-itself' }, '*')
+  await t('topNav', () => { top.location.href = B + '/app.html?evil-top'; return new Promise((_, no) => setTimeout(no, 500, new Error('nothing'))) })
+  document.getElementById('topnav').click()
+  R.done = true
+}
+</script>

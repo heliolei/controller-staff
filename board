@@ -1,0 +1,241 @@
+#!/bin/bash
+# Controller-Staff Board prototype — up | down | status | open | host. Everything binds 127.0.0.1 only.
+# The board window is the Electron host (electron/); there is no other window host (#233).
+H="$(cd "$(dirname "$0")" && pwd)"; R="$HOME/.cache/controller-staff-board"; mkdir -p "$R"
+C="${XDG_CONFIG_HOME:-$HOME/.config}/controller-staff-board"   # ttyd-renderer, ttyd-font
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$PATH:$HOME/.local/bin";; esac; export PATH   # #177: where the official installer puts claude; a desktop session started before the install lacks it
+DESK="$HOME/.local/share/applications/controller-staff-board.desktop"
+# From the desktop (#236): a launcher (the .deb's csb-board, or the one `board host electron` writes) runs `board open`
+# with no terminal, so its stderr goes to the journal and a window that cannot open shows nothing at all. There the
+# reason goes to the desktop's notifications as well (org.freedesktop.Notifications: notify-send, else gdbus).
+# GLib launchers (GNOME's app grid and dock, gtk-launch) set GIO_LAUNCHED_DESKTOP_FILE; csb-board sets CSB_DESKTOP.
+# B302: the desktop shows a notification's lines run together, so they are joined with " · " here, and board open's own
+# closing line, which only points at the lines above it, is left out when there are any.
+desk_note(){ local t="The board window did not open" b l; b=""
+  while IFS= read -r l; do case "$l" in "board open: the board could not start"*) [ -z "$b" ] || continue;; esac; b="${b:+$b · }$l"; done <<<"$(printf '%s\n' "$1" | head -n 8 | cut -c1-400)"
+  if command -v notify-send >/dev/null 2>&1; then notify-send -u critical -a "Controller-Staff Board" -i controller-staff-board -- "$t" "$b"
+  elif command -v gdbus >/dev/null 2>&1; then
+    gv(){ local x="${1//\\/\\\\}"; x="${x//\'/\\\'}"; printf "'%s'" "${x//$'\n'/\\n}"; }   # a GVariant string literal
+    gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.Notify "$(gv 'Controller-Staff Board')" 0 "$(gv controller-staff-board)" "$(gv "$t")" "$(gv "$b")" '[]' '{"urgency": <byte 2>}' -1
+  fi >/dev/null 2>&1 || true; }
+if [ "${1:-}" = open ] && [ ! -t 2 ] && [ -n "${GIO_LAUNCHED_DESKTOP_FILE:-}${CSB_DESKTOP:-}" ] && [ -z "${CSB_NOTE_ERR:-}" ]; then
+  e="$(mktemp)"; CSB_NOTE_ERR=1 "$0" "$@" 2>"$e"; rc=$?; cat "$e" >&2
+  [ $rc = 0 ] || desk_note "$(grep -v '^[[:space:]]*$' "$e" || echo "board open exited $rc; see $R/electron.log")"; rm -f "$e"; exit $rc; fi
+# ttyd (#233): $TTYD, else ~/.local/bin/ttyd (the build docs/BOARD.md describes), else the one on PATH (Debian/Ubuntu: apt)
+[ -n "${TTYD:-}" ] || { TTYD="$HOME/.local/bin/ttyd"; [ -x "$TTYD" ] || TTYD="$(command -v ttyd 2>/dev/null || echo "$TTYD")"; }
+ttyd_ok(){ [ -x "$TTYD" ] && return; echo "board: ttyd not found (looked for \$TTYD, $HOME/.local/bin/ttyd, then ttyd on PATH). Install it (Debian/Ubuntu: sudo apt install ttyd) or set TTYD=/path/to/ttyd, then run board up again." >&2; return 1; }
+# A board port (7680 csb-server, 7681 csb-ttyd) held by a program that is not the board's unit (#233). The ttyd package
+# of Debian/Ubuntu enables its own ttyd.service on 127.0.0.1:7681; it runs as root, so `ss -p` shows no pid for it.
+port_held(){ [ -n "$(ss -Hltn "sport = :$1" 2>/dev/null)" ]; }
+port_owner(){ local pid; pid="$(ss -Hltnp "sport = :$1" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+  if [ -n "$pid" ]; then printf 'pid %s, %s' "$pid" "$(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null | cut -c1-80)"
+  else printf 'a process you cannot see (another user, e.g. a system service)'; fi
+  [ "$1" = 7681 ] && systemctl is-active --quiet ttyd.service 2>/dev/null && printf "; the ttyd package's own ttyd.service is running: sudo systemctl disable --now ttyd"
+  echo; }
+# The main tmux server by its socket, never through $TMUX (#53); same rule as csb/tmuxsock.py. view.sh and csb/server.py inherit it.
+export CS_TMUX_SOCKET="${CS_TMUX_SOCKET:-${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default}"; S="$CS_TMUX_SOCKET"
+FONT=15   # terminal font size (px) in the browser; the page's A−/A+ zooms relative to this. Restart (board up) to apply.
+UNITS="csb-server.service csb-refresh.service csb-ttyd.service"
+# unit <name> <description> [systemd-run options…] -- <command…>: one transient user unit, removed when it stops (#55)
+unit(){ local u="$1" d="$2"; shift 2
+  systemd-run --user --quiet --collect --unit="$u" --description="Controller-Staff Board $d" -p WorkingDirectory="$H" \
+    -E PATH="$PATH" -E CS_TMUX_SOCKET="$S" "$@"; }
+server_up(){ unit csb-server "csb/server.py :7680" -p StandardOutput="truncate:$R/server.log" -p Restart=on-failure -p RestartSec=2 -- "$PY" csb/server.py 7680; }
+# ttyd's own page with assets/ttyd-menu.js appended (#19), so right-clicks in the terminal reach the board's menu.
+# Rebuilt when the ttyd binary or the script changes; on any failure ttyd keeps its stock page.
+ttyd_index(){
+  local key out tmp p i
+  key="$(cat "$TTYD" "$H/assets/ttyd-menu.js" 2>/dev/null | sha256sum | cut -c1-12)"; out="$R/ttyd-index.$key.html"
+  [ -s "$out" ] && { echo "$out"; return; }
+  rm -f "$R"/ttyd-index.*.html; tmp="$R/ttyd-index.stock.html"
+  ss -ltn | grep -q '127\.0\.0\.1:7689 ' && return   # probe port taken: never cache someone else's page
+  "$TTYD" -i lo -p 7689 -- true >/dev/null 2>&1 & p=$!
+  for i in $(seq 30); do curl -sf -o "$tmp" http://127.0.0.1:7689/ && break; sleep 0.1; done
+  kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
+  grep -q '<title>ttyd' "$tmp" 2>/dev/null || return
+  python3 - "$tmp" "$H/assets/ttyd-menu.js" "$out" <<'PY' && echo "$out"
+import sys
+h=open(sys.argv[1],encoding="utf-8").read(); j=open(sys.argv[2],encoding="utf-8").read(); i=h.rfind("</body>")
+if i<0 or "</script" in j: sys.exit(1)
+open(sys.argv[3],"w",encoding="utf-8").write(h[:i]+"<script>"+j+"</script>"+h[i:])
+PY
+}
+# xterm.js renderer for the terminals (#106): canvas by default (#95: no WebGL context per tab); the file
+# ~/.config/controller-staff-board/ttyd-renderer (dom|canvas|webgl) overrides it. dom draws CJK output without the
+# canvas renderer's glyph-atlas stalls. Read when the unit is created: `board ttyd` (or `board up`) applies a change.
+renderer(){ local r; r="$(tr -d '[:space:]' 2>/dev/null <"$C/ttyd-renderer")"
+  case "$r" in dom|canvas|webgl) echo "$r";; "") echo canvas;; *) echo "board: ignoring ttyd-renderer '$r' (dom|canvas|webgl)" >&2; echo canvas;; esac; }
+# xterm.js font family (#128): with xterm's default (courier-new, courier, monospace) every Han character is a font
+# fallback, and the dom renderer resolves it per character, so CJK text mixes Song and Gothic glyphs. A CJK-complete
+# monospace face avoids the fallback; ~/.config/controller-staff-board/ttyd-font (one CSS font-family line) overrides it.
+# Fallback chain (#136): Sarasa is installed only on the dev machine; a packaged install gets Noto Sans Mono CJK SC
+# (Debian/Ubuntu `fonts-noto-cjk`, half-width Latin like Sarasa), then DejaVu Sans Mono (`fonts-dejavu-core`, on every
+# default Debian/Ubuntu install), then the browser's monospace.
+# No quotes in the chain (#184): ttyd hands each -t value to json-c, which reads a value that starts with a quote as one
+# JSON string and drops the rest, so "'Sarasa Term SC', 'Noto…', monospace" reached xterm.js as just "Sarasa Term SC";
+# without Sarasa the browser then measured the cell in its proportional default face (W = 14 px at 15 px) and every
+# letter stood one blank cell apart. The same applies to ttyd-font: a line that starts with a quote keeps only its first family.
+font(){ local f; f="$(head -n1 "$C/ttyd-font" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  echo "${f:-Sarasa Term SC, Noto Sans Mono CJK SC, DejaVu Sans Mono, monospace}"; }
+ttyd_up(){ local IDX IDXARG=(); IDX="$(ttyd_index)"; [ -n "$IDX" ] && IDXARG=(-I "$IDX")
+  unit csb-ttyd    "ttyd :7681" -p StandardOutput="truncate:$R/ttyd.log" -p Restart=on-failure -p RestartSec=2 -- "$TTYD" "${IDXARG[@]}" -W -i lo -p 7681 -a -O -m 24 -t disableLeaveAlert=true -t altClickMovesCursor=false -t fontSize="$FONT" -t rendererType="$(renderer)" -t fontFamily="$(font)" -- "$H/view.sh"; }
+# the Electron host (#88) runs from electron/ after `npm install` there; the binary itself, not npm's node wrapper
+ELECTRON="$H/electron/node_modules/electron/dist/electron"
+# (npm may skip electron's postinstall, which downloads the binary; its install.js does that by hand and is a no-op once done)
+# Chromium's sandbox (#234): Electron uses user namespaces; where an unprivileged program may not (Ubuntu 23.10+:
+# AppArmor's apparmor_restrict_unprivileged_userns = 1; or the kernel's own switches), it falls back to the setuid helper
+# chrome-sandbox, which must then be owned by root with mode 4755, or Electron aborts at start. npm unpacks it as the
+# user's own 0755 file (the .deb's postinst fixes its copy). Where user namespaces are open the helper is never used, so
+# a user-owned one is fine there. CSB_PROC_SYS (tests only) stands in for /proc/sys.
+# Chromium takes the helper from the directory of its own binary as the kernel resolved it (/proc/self/exe), so this
+# checks that file (#236): on an installed .deb, $ELECTRON is csb-board's per-user link into /opt, with no chrome-sandbox
+# beside the link; the helper Electron uses is /opt/controller-staff-board/electron/chrome-sandbox.
+sandbox_path(){ local e s; e="$(readlink -f -- "$ELECTRON" 2>/dev/null)"; s="$(dirname -- "${e:-$ELECTRON}")/chrome-sandbox"
+  readlink -f -- "$s" 2>/dev/null || echo "$s"; }
+SANDBOX="$(sandbox_path)"
+userns_open(){ local p="${CSB_PROC_SYS:-/proc/sys}"
+  [ "$(cat "$p/kernel/apparmor_restrict_unprivileged_userns" 2>/dev/null)" != 1 ] &&
+  [ "$(cat "$p/kernel/unprivileged_userns_clone" 2>/dev/null)" != 0 ] &&
+  [ "$(cat "$p/user/max_user_namespaces" 2>/dev/null)" != 0 ]; }
+sandbox_fix(){ local s; s="$(printf %q "$SANDBOX")"; echo "sudo chown root:root $s && sudo chmod 4755 $s"; }
+# An AppArmor profile that names this very binary and grants userns (what Electron's docs suggest instead of the setuid
+# helper on Ubuntu 23.10+) opens user namespaces to it alone (B300). Read from the profile files; whether the profile is
+# loaded shows when Electron starts (`board open` watches that and prints the fix). CSB_APPARMOR_D: tests only.
+apparmor_lets(){ local p="${CSB_PROC_SYS:-/proc/sys}" e f
+  [ "$(cat "$p/kernel/unprivileged_userns_clone" 2>/dev/null)" != 0 ] && [ "$(cat "$p/user/max_user_namespaces" 2>/dev/null)" != 0 ] || return 1
+  e="$(readlink -f -- "$ELECTRON" 2>/dev/null)"; [ -n "$e" ] || return 1
+  while IFS= read -r f; do grep -qE '^[^#]*\buserns\b' "$f" && return 0; done < <(grep -rlsF -- "$e" "${CSB_APPARMOR_D:-/etc/apparmor.d}" 2>/dev/null)
+  return 1; }
+electron_deps(){
+  if [ ! -x "$ELECTRON" ]; then
+    if userns_open; then echo "board: the board window needs Electron, which is not installed here: cd $H/electron && npm install && node node_modules/electron/install.js" >&2
+    else echo "board: the board window needs Electron, which is not installed here; this system closes user namespaces to unprivileged programs, so Electron's chrome-sandbox must be owned by root with mode 4755 as well: cd $H/electron && npm install && node node_modules/electron/install.js && $(sandbox_fix)" >&2; fi
+    return 1; fi
+  { userns_open || apparmor_lets; } && return 0
+  # a missing helper is not a wrong owner / mode (#236): chown / chmod on it would only say "No such file"
+  [ -e "$SANDBOX" ] || {
+    echo "board: the board window cannot start: this system closes user namespaces to unprivileged programs, so Electron needs its helper chrome-sandbox next to the Electron binary, and $SANDBOX is missing. $(if [ "$(dirname "$SANDBOX")" = "$(readlink -f -- "$H/electron/node_modules/electron/dist" 2>/dev/null)" ] && [ ! -L "$ELECTRON" ]; then echo "Reinstall Electron: cd $H/electron && rm -rf node_modules/electron && npm install && node node_modules/electron/install.js"; else echo "Reinstall what put Electron in $(dirname "$SANDBOX") (the controller-staff-board package)"; fi)." >&2; return 1; }
+  [ "$(stat -c %u:%a "$SANDBOX" 2>/dev/null)" = 0:4755 ] || {
+    echo "board: the board window cannot start: this system closes user namespaces to unprivileged programs, so Electron's chrome-sandbox must be owned by root with mode 4755: $(sandbox_fix)" >&2; return 1; }; }
+# Is a board Electron running (one that a second start hands its URLs to)? Its units, or any process of that binary.
+electron_running(){ systemctl --user list-units --no-legend 'csb-electron-*' 2>/dev/null | grep running | grep -qvF "${1:-@none@}.service" ||
+  pgrep -u "$(id -u)" -f -- "^$ELECTRON " >/dev/null 2>&1; }
+case "$1" in
+  up)
+    # Each process is a transient systemd user unit (#55), not a child of the shell `board up` was typed in: started
+    # from a tmux pane, nohup'd processes stay in that pane's tmux-spawn scope and died with the tmux server (10-17).
+    # The units get the user manager's environment (no CLAUDE* / TMUX* from the caller) plus PATH and CS_TMUX_SOCKET.
+    systemctl --user show-environment >/dev/null 2>&1 || { echo "board up: no systemd user manager here (systemd-run --user is needed)"; exit 1; }
+    ttyd_ok || exit 1                                       # before `down`: a board that runs stays up (#233)
+    "$0" down >/dev/null 2>&1
+    # our own units are stopped now: whoever still listens on 7680 / 7681 is someone else, and our unit would only fail
+    for p in 7680 7681; do
+      for i in 1 2 3 4 5 6 7 8 9 10; do port_held $p || break; sleep 0.2; done
+      port_held $p && { echo "board up: port $p is held by another program: $(port_owner $p)" >&2; exit 1; }
+    done
+    (cd "$H" && python3 csb/collector.py >/dev/null)
+    PY="$(command -v python3)"
+    server_up
+    unit csb-refresh "board.json every 30 s" -- /bin/bash -c "while true; do '$PY' csb/collector.py >/dev/null 2>&1; sleep 30; done"
+    ttyd_up
+    sleep 1; "$0" status; echo "open the board window: $H/board open";;   # #234: not a browser URL any more
+  server) # restart only csb-server (#127, the top-bar icon's Restart): the page reconnects, terminals and the collector go on.
+    # The unit is transient: once stopped it is gone and `systemctl --user restart` has nothing to restart, so start it anew.
+    systemctl --user show-environment >/dev/null 2>&1 || { echo "board server: no systemd user manager here"; exit 1; }
+    systemctl --user stop csb-server.service 2>/dev/null; systemctl --user reset-failed csb-server.service 2>/dev/null
+    PY="$(command -v python3)"; server_up; sleep 1; systemctl --user is-active csb-server.service | sed 's/^/csb-server: /';;
+  ttyd)   # restart only ttyd, picking up ttyd-renderer (#106); every terminal tab drops for a few seconds and reconnects
+    systemctl --user show-environment >/dev/null 2>&1 || { echo "board ttyd: no systemd user manager here"; exit 1; }
+    ttyd_ok || exit 1
+    systemctl --user stop csb-ttyd.service 2>/dev/null; systemctl --user reset-failed csb-ttyd.service 2>/dev/null
+    ttyd_up; sleep 1; systemctl --user show csb-ttyd.service -p ExecStart --value | grep -oE 'rendererType=[a-z]+|fontFamily=[^;]*-- ' | sed 's/ -- $//;s/^/ttyd: /';;
+  down)
+    systemctl --user stop $UNITS 2>/dev/null; systemctl --user reset-failed $UNITS 2>/dev/null
+    # Before #55 the three were nohup'd processes with pid files: stop those too (the one-time move to units is just
+    # `board up`, which runs this first).
+    for p in server refresh ttyd; do [ -f "$R/$p.pid" ] && kill "$(cat "$R/$p.pid")" 2>/dev/null; rm -f "$R/$p.pid"; done
+    # also whoever still holds our two ports, if it is one of our own programs (stale pid files happen)
+    for pid in $(ss -ltnp 2>/dev/null | grep -E '127\.0\.0\.1:(7680|7681) ' | grep -oE 'pid=[0-9]+' | cut -d= -f2); do
+      tr '\0' ' ' </proc/$pid/cmdline 2>/dev/null | grep -qE 'server\.py|ttyd' && kill "$pid" 2>/dev/null; done
+    # Only our own viewer sessions: name view-<pid> AND a member of a session group (never a user's own session).
+    # Stopping csb-ttyd already ends them (view.sh's trap); this catches ones left by a crash.
+    tmux -S "$S" ls -F '#S #{session_group}' 2>/dev/null | awk '$1 ~ /^view-[0-9]+$/ && $2 != "" {print $1}' | while read -r s; do TMUX_GUARD_ALLOW=1 tmux -S "$S" kill-session -t "=$s"; done
+    echo "board down";;
+  status)
+    for u in $UNITS; do printf '%-20s %s\n' "$u" "$(systemctl --user is-active "$u" 2>/dev/null)"; done
+    ss -ltn | grep -E '127\.0\.0\.1:(7680|7681)' | awk '{print "listening", $4}'
+    ss -ltn | grep -qE '(0\.0\.0\.0|\[::\]):(7680|7681)' && echo "WARNING: a port is exposed beyond 127.0.0.1"
+    # a port held outside the units: a board started before #55 (nohup, dies with its tmux server); `board up` moves it
+    for pid in $(ss -ltnp 2>/dev/null | grep -E '127\.0\.0\.1:(7680|7681) ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+      tr '\0' ' ' </proc/$pid/cmdline 2>/dev/null | grep -qE 'server\.py|ttyd' || continue   # someone else's: the WARNING below (#233)
+      grep -qE '/csb-(server|ttyd)\.service$' /proc/$pid/cgroup 2>/dev/null || echo "note: pid $pid holds a board port outside the csb-* units (old-style start); run board up to move it"; done
+    # #233: listened on while its unit is not running, or by a process whose pid we cannot see (ours always shows one)
+    for pu in 7680:csb-server.service 7681:csb-ttyd.service; do p="${pu%%:*}"; u="${pu#*:}"; port_held "$p" || continue
+      if [ "$(systemctl --user is-active "$u" 2>/dev/null)" != active ] || ! ss -Hltnp "sport = :$p" 2>/dev/null | grep -q 'pid='; then
+        echo "WARNING: port $p is not held by $u but by $(port_owner "$p")"; fi; done
+    h="$(curl -sf -m 4 http://127.0.0.1:7680/api/health 2>/dev/null)" && echo "health: $h"
+    n=$(systemctl --user list-units --no-legend 'csb-electron-*' 2>/dev/null | grep -c running); [ "$n" -gt 0 ] && echo "electron host: $n unit(s) running (windows stay open across board down/up)"
+    for w in $(tmux -S "$S" list-windows -a -F '#S:#I' 2>/dev/null); do [ "$(tmux -S "$S" show -wv -t "$w" window-size 2>/dev/null)" = manual ] && echo "note: $w has window-size=manual (browser view will not fill); fix: tmux set -w -u -t $w window-size"; done; exit 0;;
+  open)   # start if needed, then open a board window (the Electron host, #88): `board open [URL]`
+    # `board open electron [URL]` is the same (launchers written before #233 say it); there is no other host.
+    [ "$2" = electron ] && shift
+    case "${2:-}" in
+      ""|http://127.0.0.1:7680/*) ;;
+      chrome) echo "board open: there is no Chrome host any more; the board opens in its own window: board open" >&2; exit 2;;
+      *) echo "board open: not a board URL: $2 (usage: board open [http://127.0.0.1:7680/app.html#ws=<k>])" >&2; exit 2;;
+    esac
+    # `board open <URL>` (#134): a board URL with #ws=<k>[&t=<target>] goes to a window already open (that workspace and
+    # session tab, raised to the front, across desktops); without one, or with no URL, a new window
+    U="${2:-http://127.0.0.1:7680/app.html}"
+    electron_deps || exit 1                                 # before `up`: nothing is started for a window that cannot open
+    if ! ss -ltn | grep -q '127\.0\.0\.1:7680 '; then
+      o="$("$0" up 2>&1)" || { echo "$o" | grep -E '^board' >&2; echo "board open: the board could not start (board up says why)" >&2; exit 1; }
+    fi
+    # electron.log (#95): every line gets a time (Chromium's own lines carry none that is usable), and a log over 1 MB
+    # moves to electron.log.1 when no Electron unit is writing to it
+    L="$R/electron.log"
+    if [ "$(stat -c %s "$L" 2>/dev/null || echo 0)" -gt 1048576 ] && ! systemctl --user list-units --no-legend 'csb-electron-*' 2>/dev/null | grep -q running; then mv -f "$L" "$L.1"; fi
+    # #140: mawk (Debian/Ubuntu's default awk) block-buffers its *input* from a pipe, so `fflush()` alone left the log
+    # empty while Electron ran, and `systemctl stop` killed awk with its buffer unwritten. mawk needs `-W interactive`
+    # (line-at-a-time reads); gawk reads a line at a time anyway and would print a warning for that option.
+    AW=awk; awk -W version 2>&1 | head -1 | grep -q '^mawk' && AW='awk -W interactive'
+    TS=(/bin/bash -c '"$@" 2>&1 | '"$AW"' '"'"'{ print strftime("%F %T"), $0; fflush() }'"'"'' ts)
+    # alive: is the window just started still up? By its unit, or, with no systemd user manager, by its process (B300)
+    off="$(stat -c %s "$L" 2>/dev/null || echo 0)"
+    if systemctl --user show-environment >/dev/null 2>&1; then
+      u="csb-electron-$(date +%s%N)"; what="unit $u"
+      systemd-run --user --quiet --collect --unit="$u" --description="Controller-Staff Board window (Electron)" -p StandardOutput="append:$R/electron.log" -p StandardError=inherit \
+        -E PATH="$PATH" -E CSB_ELECTRON_DEBUG="${CSB_ELECTRON_DEBUG:-0}" -- "${TS[@]}" "$ELECTRON" "$H/electron" "$U" || { echo "board open: could not start $u" >&2; exit 1; }
+      alive(){ systemctl --user is-active --quiet "$u" 2>/dev/null; }
+    else
+      setsid "${TS[@]}" "$ELECTRON" "$H/electron" "$U" </dev/null >>"$L" 2>&1 & pid=$!; u="@none@"; what="pid $pid"
+      alive(){ kill -0 "$pid" 2>/dev/null; }
+    fi
+    # #234: an Electron that quits within 3 s is a window that did not open (a second start that handed its URLs to the
+    # running one quits too, and says nothing): rc 1 with electron.log's FATAL lines (else its last lines) on screen
+    for i in $(seq 15); do sleep 0.2; alive || break; done
+    if alive; then echo "electron window: $what (log: $L)"; exit 0; fi
+    new="$(tail -c +"$((off+1))" "$L" 2>/dev/null)"
+    if ! grep -q 'FATAL' <<<"$new" && electron_running "$u"; then echo "electron window: handed to the board window already running"; exit 0; fi
+    echo "board open: the board window quit right after it started; $L says:" >&2
+    { grep 'FATAL' <<<"$new" || grep -v '^[[:space:]]*$' <<<"$new" | tail -n 5; } | cut -c1-400 | sed 's/^/  /' >&2
+    grep -q 'SUID sandbox' <<<"$new" && echo "board open: Electron's chrome-sandbox must be owned by root with mode 4755 here: $(sandbox_fix)" >&2
+    exit 1;;
+  host)   # the desktop launcher (#88): `board host` shows it, `board host electron` writes it (GNOME app grid and dock)
+    case "$2" in
+      "") echo "host: electron"; [ -e "$DESK" ] && echo "launcher: $DESK";;
+      electron)
+        electron_deps || exit 1
+        mkdir -p "$(dirname "$DESK")"; rm -f "$C/host"           # the host choice file of before #233 means nothing now
+        # the launcher GNOME shows in the dock / app grid; StartupWMClass matches the app id the Electron host uses, so its windows get this icon
+        q="${H//%/%%}"; q="${q//\\/\\\\}"; q="${q//\"/\\\"}"   # Exec/Icon per the Desktop Entry spec: % doubled, the path quoted, \ and " escaped
+        # `Actions=new-window` (#70): GNOME shows "New Window" in the dock menu of a *running* app, and opens one on a
+        # middle click, only if the launcher lists this action (or the app exports app.new-window)
+        printf '[Desktop Entry]\nType=Application\nName=Controller-Staff Board\nComment=Workspaces, sessions and terminals of the controller-staff workflow\nExec="%s/board" open\nIcon=%s/assets/icon-512.png\nTerminal=false\nStartupWMClass=controller-staff-board\nCategories=Development;\nActions=new-window;\n\n[Desktop Action new-window]\nName=New Window\nExec="%s/board" open\n' "$q" "$q" "$q" >"$DESK"
+        echo "host: electron (launcher: $DESK)";;
+      chrome) echo "board host: there is no Chrome host any more; the board opens in its own window (board host electron writes its launcher)" >&2; exit 2;;
+      *) echo "usage: board host [electron]" >&2; exit 2;;
+    esac;;
+  *) echo "usage: board up|down|status|server|ttyd|open [URL]|host [electron]"; exit 2;;
+esac

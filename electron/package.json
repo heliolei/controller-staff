@@ -1,0 +1,14 @@
+{
+  "name": "controller-staff-board-electron",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Controller-Staff Board in a frameless Electron window (#88): the host side of HOST.md",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "44.9.3"
+  }
+}
