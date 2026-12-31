@@ -113,3 +113,4 @@ the same app as in A: go on from its step 3 (the skills are already installed). 
 ## License
 
 controller-staff is free and open source under the [MIT License](LICENSE).
+The third-party software the package carries is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

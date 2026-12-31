@@ -71,6 +71,8 @@ echo "skills: skill/ @ $SKILL_REF ($SKILL_SHA)"
 echo "rebuilding web/dist: npm --prefix web run build"
 npm --prefix "$R/web" run build >&2 || { echo "web build failed" >&2; exit 1; }
 [ -s "$R/web/dist/index.html" ] || { echo "web build produced no web/dist/index.html" >&2; exit 1; }
+# the licenses of what the package carries must be those of this bundle (tools/third-party-notices)
+"$R/tools/third-party-notices" --check >&2 || { echo "THIRD-PARTY-NOTICES.md does not fit this checkout (above)" >&2; exit 1; }
 # web/dist is tracked in git: a diff after the rebuild means the committed bundle was stale (the package uses the fresh one)
 DISTDIFF="$(git -C "$R" status --short -- web/dist)"
 [ -z "$DISTDIFF" ] || echo "WARNING: rebuilt web/dist differs from the committed one ($(printf '%s\n' "$DISTDIFF" | grep -c .) path(s)); commit it on main" >&2
@@ -106,6 +108,8 @@ install -m 644 "$R/assets/icon-192.png" "$B/usr/share/icons/hicolor/192x192/apps
 install -m 644 "$R/README.md" "$B/usr/share/doc/$PKG/README.md"
 install -m 644 "$P/README.md" "$B/usr/share/doc/$PKG/PACKAGING.md"
 install -m 644 "$R/CHANGELOG.md" "$B/usr/share/doc/$PKG/changelog"
+install -m 644 "$R/LICENSE" "$B/usr/share/doc/$PKG/copyright"
+install -m 644 "$R/THIRD-PARTY-NOTICES.md" "$B/usr/share/doc/$PKG/THIRD-PARTY-NOTICES.md"
 install -m 644 "$EL/LICENSE" "$B/usr/share/doc/$PKG/copyright.electron"
 install -m 755 "$P/postinst" "$B/DEBIAN/postinst"
 install -m 755 "$P/prerm" "$B/DEBIAN/prerm"
@@ -113,6 +117,8 @@ install -m 755 "$P/postrm" "$B/DEBIAN/postrm"
 find "$B" -type d -exec chmod 755 {} +
 
 ELV="$(cat "$EL/version")"; TTV="$("$TTYD" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+grep -qF "| ttyd | $TTV |" "$R/THIRD-PARTY-NOTICES.md" || echo "WARNING: THIRD-PARTY-NOTICES.md is not about ttyd $TTV: update packaging/third-party/ before handing this package out" >&2
+grep -qF "Electron $ELV," "$R/THIRD-PARTY-NOTICES.md" || echo "WARNING: THIRD-PARTY-NOTICES.md is not about Electron $ELV" >&2
 case "$HOMEPAGE" in https://*) HP=(-e "s|@HOMEPAGE@|$HOMEPAGE|");; *) HP=(-e '/^Homepage: @HOMEPAGE@$/d');; esac
 sed -e "s/@VERSION@/$VER/" -e "s/@SIZE@/$(du -sk --exclude=DEBIAN "$B" | cut -f1)/" -e "s/@ELECTRON@/$ELV/" -e "s/@TTYD@/$TTV/" -e "s|@MAINTAINER@|$MAINTAINER|" "${HP[@]}" \
   "$P/control.in" > "$B/DEBIAN/control"

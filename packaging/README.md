@@ -28,6 +28,10 @@ Guards (since 2026-11-05): the script refuses to build unless the checkout is a 
 dependencies: without `web/node_modules` it stops and points at `npm --prefix web ci`. Since `web/dist` is tracked,
 a rebuild that differs from the committed bundle prints a warning (the committed bundle was stale).
 
+`THIRD-PARTY-NOTICES.md` lists the third-party software in the package with its licenses. `tools/third-party-notices`
+writes it: the npm packages from the build itself, ttyd and its libraries from `packaging/third-party/`, kept by hand.
+`build.sh` stops when the file is out of date, and warns when the ttyd or Electron it packs is another version.
+
 ## Platform interface
 
 The files the board reads from the controller-staff platform at run time. Field names only; none of these is in
@@ -57,7 +61,7 @@ read and the health rows are simply absent.
 | `/opt/controller-staff-board/bin/ttyd` | static ttyd binary |
 | `/usr/bin/csb-board` | launcher (below) |
 | `/usr/share/applications/controller-staff-board.desktop` + icons | the menu entry: `Exec=csb-board` |
-| `/usr/share/doc/controller-staff-board/` | README, PACKAGING, changelog, Electron license |
+| `/usr/share/doc/controller-staff-board/` | README, PACKAGING, changelog, `copyright` (this project's license), `THIRD-PARTY-NOTICES.md`, Electron license |
 
 The package carries a read-only copy of the workflow skills in `app-root/skill-bundle/`; it reaches `~/.claude`
 **only** when the user clicks Install (or an update) on the start page, which runs that `install.sh` after showing its

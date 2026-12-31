@@ -23,3 +23,9 @@ node tools/term-latency.mjs --host chromium,electron --tabs 6 --busy --out /tmp/
   (`CHROME=`) for the Chromium host; `Xvfb` and `electron/node_modules` for the Electron host.
 - Xvfb has no GPU (Electron reports `gpu_compositing: disabled_software`): it cannot reproduce Wayland / GPU
   compositing effects, only the renderer's own cost.
+
+## third-party-notices
+
+Writes `THIRD-PARTY-NOTICES.md`, the licenses of the third-party software in the package. Run it after a change to
+`web/package-lock.json`, `electron/package-lock.json` or `packaging/third-party/`; `--check` only tells whether the file is
+up to date (`packaging/build.sh` runs that). Needs `npm --prefix web ci` first.

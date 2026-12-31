@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""third-party-notices: write THIRD-PARTY-NOTICES.md, the licenses of the third-party software the package carries.
+
+usage: tools/third-party-notices            write the file
+       tools/third-party-notices --check    exit 1 if the file is not what would be written; writes nothing
+
+Three sources: the packages Vite really puts into web/dist (its own license list, from a build into a temporary folder; needs
+web/node_modules) plus Tailwind, whose base styles end up in the CSS; electron/package-lock.json for Electron's version, whose
+license files are in the package already; and packaging/third-party/components.tsv, kept by hand, for ttyd with what it links
+in, the KaTeX fonts and the sources copied from shadcn/ui. A component without a license or a text stops the script (exit 2).
+"""
+import json, os, subprocess, sys, tempfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+OUT = os.path.join(REPO, "THIRD-PARTY-NOTICES.md")
+WEB = os.path.join(REPO, "web")
+KEPT = os.path.join(REPO, "packaging", "third-party")
+# packages without a license file of their own: name -> the package whose license text (same author, same license) is shown
+SAME_TEXT = {"react-remove-scroll-bar": "react-remove-scroll"}
+BUILD = """import { build } from './node_modules/vite/dist/node/index.js'
+await build({ logLevel: 'error', build: { outDir: process.argv[1], emptyOutDir: true, license: { fileName: 'license.json' } } })"""
+HEAD = """# Third-party notices
+
+controller-staff itself is under the MIT License (LICENSE). The board's package also carries the software below, each under
+its own license. This file is written by `tools/third-party-notices`; do not edit it by hand.
+
+"""
+
+
+def die(msg): print("third-party-notices: " + msg, file=sys.stderr); sys.exit(2)
+
+
+def read(*p):
+    with open(os.path.join(*p), encoding="utf-8") as f: return f.read()
+
+
+def bundled():
+    """(name, version, license, text) of every npm package in the built page"""
+    if not os.path.isdir(os.path.join(WEB, "node_modules")): die("no web/node_modules: run 'npm --prefix web ci' first")
+    with tempfile.TemporaryDirectory() as t:
+        if subprocess.run(["node", "--input-type=module", "-e", BUILD, t], cwd=WEB).returncode: die("the web build failed")
+        got = [(x["name"], x["version"], x.get("identifier"), x.get("text")) for x in json.loads(read(t, "license.json"))]
+    tw = os.path.join(WEB, "node_modules", "tailwindcss"); j = json.loads(read(tw, "package.json"))
+    got.append((j["name"], j["version"], j["license"], read(tw, "LICENSE")))
+    texts = {n: t for n, _, _, t in got}
+    return sorted((n, v, l, t or texts.get(SAME_TEXT.get(n))) for n, v, l, t in got)
+
+
+def kept(where):
+    rows = [l.split("\t") for l in read(KEPT, "components.tsv").splitlines() if l and not l.startswith("#")]
+    return [(n, v, l, read(KEPT, f)) for n, v, l, f, w in rows if w == where]
+
+
+def notices():
+    electron = json.loads(read(REPO, "electron", "package-lock.json"))["packages"]["node_modules/electron"]["version"]
+    web, ttyd = bundled() + kept("web"), kept("ttyd")
+    lacking = [n for n, _, l, t in web + ttyd if not l or not (t or "").strip()]
+    if lacking: die("no license or no license text for: " + ", ".join(lacking))
+    texts = []                                      # each text once; components point at it by number
+    def table(rows):
+        out = "| component | version | license | text |\n|---|---|---|---|\n"
+        for n, v, l, t in rows:
+            t = "\n".join(x.rstrip() for x in t.strip("\n").splitlines())
+            if t not in texts: texts.append(t)
+            out += "| %s | %s | %s | %d |\n" % (n, v, l, texts.index(t) + 1)
+        return out + "\n"
+    s = HEAD + "## Electron runtime\n\nElectron %s, MIT License: `/usr/share/doc/controller-staff-board/copyright.electron`. " % electron
+    s += "Chromium, Node.js, FFmpeg and\nthe other components inside it: `/opt/controller-staff-board/electron/LICENSES.chromium.html`.\n\n"
+    s += "## In the board's page (`web/dist`)\n\n" + table(web)
+    s += "## In the ttyd binary (`bin/ttyd`)\n\n" + table(ttyd)
+    s += "## License texts\n"
+    for i, t in enumerate(texts, 1): s += "\n### Text %d\n\n%s\n" % (i, "\n".join(("    " + x).rstrip() for x in t.split("\n")))
+    return s
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--check"]): die(__doc__.split("\n\n")[1])
+    new = notices()
+    old = read(OUT) if os.path.isfile(OUT) else ""
+    if new == old: print("THIRD-PARTY-NOTICES.md is up to date"); return
+    if sys.argv[1:]: print("THIRD-PARTY-NOTICES.md is out of date: run tools/third-party-notices", file=sys.stderr); sys.exit(1)
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: f.write(new); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, OUT); print("wrote THIRD-PARTY-NOTICES.md")
+
+
+main()
