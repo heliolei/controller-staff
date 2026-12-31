@@ -1,17 +1,23 @@
 # Third-party software in the package that no npm lockfile of this repository lists: component, version, license, text (file here), where it is.
 # The ttyd rows are what ttyd 1.7.7 links in and bundles (its scripts/cross-build.sh, html/package.json and html/yarn.lock at that tag);
-# another ttyd needs its own rows. musl's version is not in the binary: 1.2.2 is the release current when ttyd's toolchain was
-# built (2021-11-23). Read by tools/third-party-notices.
+# another ttyd needs its own rows. musl and libgcc come from the toolchain that script downloads (tsl0922/musl-toolchains,
+# 2021-11-23): its libc.so names the musl commit, its gcc the snapshot, and compiled code of both was found in the binary.
+# sixel, xterm-wasm-parts and inwasm are bundled in @xterm/addon-image: its source map has the very files of these npm versions.
+# The prose of the notices is in electron.md and ttyd.md. Read by tools/third-party-notices.
 ttyd	1.7.7	MIT	ttyd.txt	ttyd
 zlib	1.3.1	Zlib	zlib.txt	ttyd
 json-c	0.17	MIT	json-c.txt	ttyd
 Mbed TLS	2.28.5	Apache-2.0	mbedtls.txt	ttyd
-libuv	1.44.2	MIT, parts BSD-2-Clause, BSD-3-Clause, ISC	libuv.txt	ttyd
+libuv	1.44.2	MIT, parts BSD-2-Clause, ISC	libuv.txt	ttyd
 libwebsockets	4.3.3	MIT, parts BSD-2-Clause, BSD-3-Clause, Apache-2.0	libwebsockets.txt	ttyd
-musl	1.2.2	MIT, parts BSD and others	musl.txt	ttyd
+musl	1.2.2-git-50-gb76f37fd	MIT	musl.txt	ttyd
+libgcc (part of GCC)	11.2.1 20211120	GPL-3.0-or-later WITH GCC-exception-3.1	gcc-runtime-exception.txt	ttyd
 @xterm/addon-canvas	0.6.0	MIT	xterm-addon-canvas.txt	ttyd
 @xterm/addon-fit	0.9.0	MIT	xterm-addon-fit.txt	ttyd
 @xterm/addon-image	0.7.0	MIT	xterm-addon-image.txt	ttyd
+sixel (in @xterm/addon-image)	0.16.0	MIT	sixel.txt	ttyd
+xterm-wasm-parts (in @xterm/addon-image)	0.1.0	MIT	xterm-wasm-parts.txt	ttyd
+inwasm (in @xterm/addon-image)	0.0.13	MIT	inwasm.txt	ttyd
 @xterm/addon-unicode11	0.7.0	MIT	xterm-addon-unicode11.txt	ttyd
 @xterm/addon-web-links	0.10.0	MIT	xterm-addon-web-links.txt	ttyd
 @xterm/addon-webgl	0.17.0	MIT	xterm-addon-webgl.txt	ttyd

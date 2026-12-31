@@ -3,10 +3,32 @@
 controller-staff itself is under the MIT License (LICENSE). The board's package also carries the software below, each under
 its own license. This file is written by `tools/third-party-notices`; do not edit it by hand.
 
+It was put together from the projects' own files, but no lawyer has reviewed it. If something is missing or wrong, please open
+an issue.
+
 ## Electron runtime
 
 Electron 44.9.3, MIT License: `/usr/share/doc/controller-staff-board/copyright.electron`. Chromium, Node.js, FFmpeg and
 the other components inside it: `/opt/controller-staff-board/electron/LICENSES.chromium.html`.
+
+**FFmpeg.** Electron 44.9.3 comes with FFmpeg as a separate shared library, `/opt/controller-staff-board/electron/libffmpeg.so`.
+FFmpeg is used under the GNU Lesser General Public License, version 2.1 or later; the library itself reports that license, and
+its build has the GPL and non-free parts off. The license text is in the FFmpeg entry of `LICENSES.chromium.html`.
+
+- The file is the one from Electron's own release; controller-staff did not change or rebuild it.
+- Its source is Chromium's copy of FFmpeg at revision `2b68d2babae73714846961fb0ee47e3b3d2e39a9` (FFmpeg version string
+  `git-2026-07-15-db0156ccfb`), the one named by Chromium 152.0.7977.167, which Electron 44.9.3 is built from:
+  <https://chromium.googlesource.com/chromium/third_party/ffmpeg.git/+/2b68d2babae73714846961fb0ee47e3b3d2e39a9>, as an archive
+  <https://chromium.googlesource.com/chromium/third_party/ffmpeg.git/+archive/2b68d2babae73714846961fb0ee47e3b3d2e39a9.tar.gz>.
+- Electron's one patch to it changes only the macOS build. The patch and the build settings are in Electron's repository:
+  <https://github.com/electron/electron/tree/v44.9.3/patches/ffmpeg>,
+  <https://github.com/electron/electron/blob/v44.9.3/build/args/release.gn>.
+- You may replace the file with your own compatible build. Nothing in controller-staff's license forbids changing the package
+  for your own use, or reverse engineering it to debug such changes.
+
+**Other parts under the LGPL.** `LICENSES.chromium.html` also has LGPL texts for other parts, WebKit (Blink) among them. It is
+Chromium's list; which of those parts are in the Linux build was not checked one by one. Their source is Chromium's, at
+<https://chromium.googlesource.com/chromium/src/+/refs/tags/152.0.7977.167>, with the changes in Electron's `patches` directory.
 
 ## In the board's page (`web/dist`)
 
@@ -49,45 +71,60 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 | react | 19.3.0 | MIT | 9 |
 | react-dom | 19.3.0 | MIT | 9 |
 | react-remove-scroll | 2.7.2 | MIT | 3 |
-| react-remove-scroll-bar | 2.3.8 | MIT | 3 |
+| react-remove-scroll-bar | 2.3.8 | MIT | 10 |
 | react-style-singleton | 2.2.3 | MIT | 3 |
 | scheduler | 0.28.0 | MIT | 9 |
-| tailwind-merge | 3.7.0 | MIT | 10 |
-| tailwindcss | 4.3.3 | MIT | 11 |
-| tslib | 2.8.1 | 0BSD | 12 |
+| tailwind-merge | 3.7.0 | MIT | 11 |
+| tailwindcss | 4.3.3 | MIT | 12 |
+| tslib | 2.8.1 | 0BSD | 13 |
 | use-callback-ref | 1.3.3 | MIT | 3 |
 | use-sidecar | 1.1.3 | MIT | 3 |
-| zustand | 5.0.15 | MIT | 13 |
-| KaTeX fonts | as in katex | OFL-1.1 | 14 |
-| shadcn/ui (copied source: `web/src/components/ui`, `web/src/lib/cn.ts`) | - | MIT | 15 |
+| zustand | 5.0.15 | MIT | 14 |
+| KaTeX fonts | as in katex | OFL-1.1 | 15 |
+| shadcn/ui (copied source: `web/src/components/ui`, `web/src/lib/cn.ts`) | - | MIT | 16 |
 
 ## In the ttyd binary (`bin/ttyd`)
 
+The file is ttyd's own release binary for x86_64; controller-staff did not change or rebuild it. It is linked statically, so the
+C library (musl) and GCC's support library (libgcc) are inside it.
+
+**libgcc.** It is under the GNU General Public License, version 3 or later, with the GCC Runtime Library Exception 3.1 (text
+below). As we read it, the exception lets a program compiled with GCC be passed on under its own terms with libgcc in it, so
+ttyd stays under the MIT License. What was found of libgcc in this binary is one function, the 128-bit division `__udivti3`.
+ttyd's build used GCC 11.2.1, snapshot 20211120. Its source is GCC's repository at revision
+`c2079b9a7879ec4da5632f7282fa5732404af8c5`, for example in the mirror
+<https://github.com/gcc-mirror/gcc/tree/c2079b9a7879ec4da5632f7282fa5732404af8c5/libgcc>. The GPL itself is at
+<https://www.gnu.org/licenses/gpl-3.0.html>, and on Debian in `/usr/share/common-licenses/GPL-3`.
+
 | component | version | license | text |
 |---|---|---|---|
-| ttyd | 1.7.7 | MIT | 16 |
-| zlib | 1.3.1 | Zlib | 17 |
-| json-c | 0.17 | MIT | 18 |
-| Mbed TLS | 2.28.5 | Apache-2.0 | 19 |
-| libuv | 1.44.2 | MIT, parts BSD-2-Clause, BSD-3-Clause, ISC | 20 |
-| libwebsockets | 4.3.3 | MIT, parts BSD-2-Clause, BSD-3-Clause, Apache-2.0 | 21 |
-| musl | 1.2.2 | MIT, parts BSD and others | 22 |
-| @xterm/addon-canvas | 0.6.0 | MIT | 23 |
-| @xterm/addon-fit | 0.9.0 | MIT | 24 |
-| @xterm/addon-image | 0.7.0 | MIT | 25 |
-| @xterm/addon-unicode11 | 0.7.0 | MIT | 24 |
-| @xterm/addon-web-links | 0.10.0 | MIT | 23 |
-| @xterm/addon-webgl | 0.17.0 | MIT | 26 |
-| @xterm/xterm | 5.4.0 | MIT | 27 |
-| decko | 1.2.0 | MIT | 28 |
-| file-saver | 2.0.5 | MIT | 29 |
-| preact | 10.19.6 | MIT | 30 |
-| trzsz | 1.1.5 | MIT | 31 |
-| whatwg-fetch | 3.6.20 | MIT | 32 |
-| zmodem.js | 0.1.10 | Apache-2.0 | 33 |
-| crc-32 | 1.2.0 | Apache-2.0 | 34 |
-| exit-on-epipe | 1.0.1 | Apache-2.0 | 35 |
-| printj | 1.1.2 | Apache-2.0 | 36 |
+| ttyd | 1.7.7 | MIT | 17 |
+| zlib | 1.3.1 | Zlib | 18 |
+| json-c | 0.17 | MIT | 19 |
+| Mbed TLS | 2.28.5 | Apache-2.0 | 20 |
+| libuv | 1.44.2 | MIT, parts BSD-2-Clause, ISC | 21 |
+| libwebsockets | 4.3.3 | MIT, parts BSD-2-Clause, BSD-3-Clause, Apache-2.0 | 22 |
+| musl | 1.2.2-git-50-gb76f37fd | MIT | 23 |
+| libgcc (part of GCC) | 11.2.1 20211120 | GPL-3.0-or-later WITH GCC-exception-3.1 | 24 |
+| @xterm/addon-canvas | 0.6.0 | MIT | 25 |
+| @xterm/addon-fit | 0.9.0 | MIT | 26 |
+| @xterm/addon-image | 0.7.0 | MIT | 27 |
+| sixel (in @xterm/addon-image) | 0.16.0 | MIT | 28 |
+| xterm-wasm-parts (in @xterm/addon-image) | 0.1.0 | MIT | 29 |
+| inwasm (in @xterm/addon-image) | 0.0.13 | MIT | 30 |
+| @xterm/addon-unicode11 | 0.7.0 | MIT | 26 |
+| @xterm/addon-web-links | 0.10.0 | MIT | 25 |
+| @xterm/addon-webgl | 0.17.0 | MIT | 31 |
+| @xterm/xterm | 5.4.0 | MIT | 32 |
+| decko | 1.2.0 | MIT | 33 |
+| file-saver | 2.0.5 | MIT | 34 |
+| preact | 10.19.6 | MIT | 35 |
+| trzsz | 1.1.5 | MIT | 36 |
+| whatwg-fetch | 3.6.20 | MIT | 37 |
+| zmodem.js | 0.1.10 | Apache-2.0 | 38 |
+| crc-32 | 1.2.0 | Apache-2.0 | 39 |
+| exit-on-epipe | 1.0.1 | Apache-2.0 | 40 |
+| printj | 1.1.2 | Apache-2.0 | 41 |
 
 ## License texts
 
@@ -489,7 +526,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 
     MIT License
 
-    Copyright (c) 2021 Dany Castillo
+    Copyright (c) 2025 Anton Korzunov <thekashey@gmail.com>
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
@@ -513,7 +550,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 
     MIT License
 
-    Copyright (c) Tailwind Labs, Inc.
+    Copyright (c) 2021 Dany Castillo
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
@@ -535,6 +572,30 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 
 ### Text 12
 
+    MIT License
+
+    Copyright (c) Tailwind Labs, Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+### Text 13
+
     Copyright (c) Microsoft Corporation.
 
     Permission to use, copy, modify, and/or distribute this software for any
@@ -548,7 +609,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
     PERFORMANCE OF THIS SOFTWARE.
 
-### Text 13
+### Text 14
 
     MIT License
 
@@ -572,7 +633,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 14
+### Text 15
 
     Copyright (c) 2009-2010, Design Science, Inc. (<www.mathjax.org>)
     Copyright (c) 2014-2018 Khan Academy (<www.khanacademy.org>),
@@ -623,7 +684,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 
     THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.
 
-### Text 15
+### Text 16
 
     MIT License
 
@@ -647,7 +708,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 16
+### Text 17
 
     MIT License
 
@@ -671,7 +732,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 17
+### Text 18
 
     Copyright notice:
 
@@ -696,7 +757,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
       Jean-loup Gailly        Mark Adler
       jloup@gzip.org          madler@alumni.caltech.edu
 
-### Text 18
+### Text 19
 
     Copyright (c) 2009-2012 Eric Haszlakiewicz
 
@@ -740,7 +801,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 19
+### Text 20
 
                                      Apache License
                                Version 2.0, January 2004
@@ -944,7 +1005,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
        See the License for the specific language governing permissions and
        limitations under the License.
 
-### Text 20
+### Text 21
 
     libuv is licensed for use as follows:
 
@@ -1013,7 +1074,87 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
       - pthread-fixes.c, copyright Google Inc. and Sony Mobile Communications AB.
         Three clause BSD license.
 
-### Text 21
+    ----
+
+    The notices of the parts named above, copied from the libuv 1.44.2 source files (added by controller-staff; stdint-msvc2008.h
+    is for Windows and pthread-fixes.c for Android and z/OS, so neither is in this binary).
+
+    include/uv/tree.h:
+
+
+    Copyright 2002 Niels Provos <provos@citi.umich.edu>
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions
+    are met:
+    1. Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+    2. Redistributions in binary form must reproduce the above copyright
+       notice, this list of conditions and the following disclaimer in the
+       documentation and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+    IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+    OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+    IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+    INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+    NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+    THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+    src/inet.c:
+
+    Copyright (c) 2004 by Internet Systems Consortium, Inc. ("ISC")
+    Copyright (c) 1996-1999 by Internet Software Consortium.
+
+    Permission to use, copy, modify, and distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS.  IN NO EVENT SHALL ISC BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+    OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+    src/idna.c:
+
+    Copyright (c) 2011, 2018 Ben Noordhuis <info@bnoordhuis.nl>
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+    src/queue.h, src/heap-inl.h, src/unix/spinlock.h, src/unix/atomic-ops.h:
+
+    Copyright (c) 2013, Ben Noordhuis <info@bnoordhuis.nl>
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+### Text 22
 
     Libwebsockets and included programs are provided under the terms of the
     MIT license shown below, with the exception that some sources are under
@@ -1226,7 +1367,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
         Affirmer understands and acknowledges that Creative Commons is not a party to this document and has no duty or obligation with respect to this CC0 or use of the Work.
     ```
 
-### Text 22
+### Text 23
 
     musl as a whole is licensed under the following standard MIT license:
 
@@ -1422,7 +1563,107 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     permissive licensing, and of not having licensing issues being an
     obstacle to adoption, that text has been removed.
 
-### Text 23
+    ----
+
+    The notice of src/stdlib/qsort.c, copied from the source file (added by controller-staff). Of the parts named above that have
+    their own notice, only this file and the x86_64 files (standard MIT terms) were found compiled in this binary.
+
+    Copyright (C) 2011 by Valentin Ochs
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.
+
+### Text 24
+
+    GCC RUNTIME LIBRARY EXCEPTION
+
+    Version 3.1, 31 March 2009
+
+    Copyright (C) 2009 Free Software Foundation, Inc. <http://fsf.org/>
+
+    Everyone is permitted to copy and distribute verbatim copies of this
+    license document, but changing it is not allowed.
+
+    This GCC Runtime Library Exception ("Exception") is an additional
+    permission under section 7 of the GNU General Public License, version
+    3 ("GPLv3"). It applies to a given file (the "Runtime Library") that
+    bears a notice placed by the copyright holder of the file stating that
+    the file is governed by GPLv3 along with this Exception.
+
+    When you use GCC to compile a program, GCC may combine portions of
+    certain GCC header files and runtime libraries with the compiled
+    program. The purpose of this Exception is to allow compilation of
+    non-GPL (including proprietary) programs to use, in this way, the
+    header files and runtime libraries covered by this Exception.
+
+    0. Definitions.
+
+    A file is an "Independent Module" if it either requires the Runtime
+    Library for execution after a Compilation Process, or makes use of an
+    interface provided by the Runtime Library, but is not otherwise based
+    on the Runtime Library.
+
+    "GCC" means a version of the GNU Compiler Collection, with or without
+    modifications, governed by version 3 (or a specified later version) of
+    the GNU General Public License (GPL) with the option of using any
+    subsequent versions published by the FSF.
+
+    "GPL-compatible Software" is software whose conditions of propagation,
+    modification and use would permit combination with GCC in accord with
+    the license of GCC.
+
+    "Target Code" refers to output from any compiler for a real or virtual
+    target processor architecture, in executable form or suitable for
+    input to an assembler, loader, linker and/or execution
+    phase. Notwithstanding that, Target Code does not include data in any
+    format that is used as a compiler intermediate representation, or used
+    for producing a compiler intermediate representation.
+
+    The "Compilation Process" transforms code entirely represented in
+    non-intermediate languages designed for human-written code, and/or in
+    Java Virtual Machine byte code, into Target Code. Thus, for example,
+    use of source code generators and preprocessors need not be considered
+    part of the Compilation Process, since the Compilation Process can be
+    understood as starting with the output of the generators or
+    preprocessors.
+
+    A Compilation Process is "Eligible" if it is done using GCC, alone or
+    with other GPL-compatible software, or if it is done without using any
+    work based on GCC. For example, using non-GPL-compatible Software to
+    optimize any GCC intermediate representations would not qualify as an
+    Eligible Compilation Process.
+
+    1. Grant of Additional Permission.
+
+    You have permission to propagate a work of Target Code formed by
+    combining the Runtime Library with Independent Modules, even if such
+    propagation would otherwise violate the terms of GPLv3, provided that
+    all Target Code was generated by Eligible Compilation Processes. You
+    may then convey such a combination under terms of your choice,
+    consistent with the licensing of the Independent Modules.
+
+    2. No Weakening of GCC Copyleft.
+
+    The availability of this Exception does not imply any general
+    presumption that third-party software is unaffected by the copyleft
+    requirements of the license of GCC.
+
+### Text 25
 
     Copyright (c) 2017, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -1444,7 +1685,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
-### Text 24
+### Text 26
 
     Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -1466,7 +1707,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
-### Text 25
+### Text 27
 
     Copyright (c) 2019, 2020, 2021, 2022, 2023 The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -1488,7 +1729,73 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
-### Text 26
+### Text 28
+
+    Copyright (c) 2019, Joerg Breitbart
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+### Text 29
+
+    Copyright (c) 2023-2026, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+### Text 30
+
+    Copyright (c) 2022, 2026 Joerg Breitbart
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+### Text 31
 
     Copyright (c) 2018, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -1510,7 +1817,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
-### Text 27
+### Text 32
 
     Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
     Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
@@ -1534,7 +1841,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 
-### Text 28
+### Text 33
 
     The MIT License (MIT)
 
@@ -1557,7 +1864,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
     CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-### Text 29
+### Text 34
 
     The MIT License
 
@@ -1571,7 +1878,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
 
       [1]: http://eligrey.com
 
-### Text 30
+### Text 35
 
     The MIT License (MIT)
 
@@ -1595,7 +1902,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 31
+### Text 36
 
     MIT License
 
@@ -1619,7 +1926,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-### Text 32
+### Text 37
 
     Copyright (c) 2014-2023 GitHub, Inc.
 
@@ -1642,7 +1949,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
     OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
     WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-### Text 33
+### Text 38
 
                                      Apache License
                                Version 2.0, January 2004
@@ -1846,7 +2153,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
        See the License for the specific language governing permissions and
        limitations under the License.
 
-### Text 34
+### Text 39
 
     Copyright (C) 2014-present  SheetJS
 
@@ -1862,7 +2169,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
        See the License for the specific language governing permissions and
        limitations under the License.
 
-### Text 35
+### Text 40
 
     Copyright (C) 2015-present SheetJS
 
@@ -1878,7 +2185,7 @@ the other components inside it: `/opt/controller-staff-board/electron/LICENSES.c
        See the License for the specific language governing permissions and
        limitations under the License.
 
-### Text 36
+### Text 41
 
     Copyright (C) 2016-present  SheetJS
 

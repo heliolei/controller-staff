@@ -32,6 +32,19 @@ a rebuild that differs from the committed bundle prints a warning (the committed
 writes it: the npm packages from the build itself, ttyd and its libraries from `packaging/third-party/`, kept by hand.
 `build.sh` stops when the file is out of date, and warns when the ttyd or Electron it packs is another version.
 
+**Handing a package out: FFmpeg's source goes with it.** The Electron runtime contains FFmpeg (`libffmpeg.so`), which is under
+the LGPL 2.1 or later. Put its source next to the `.deb`, in the same release:
+
+```
+REV=2b68d2babae73714846961fb0ee47e3b3d2e39a9    # for Electron 44.9.3; kept in packaging/third-party/electron.md
+curl -fLo ffmpeg-source-${REV:0:12}.tar.gz https://chromium.googlesource.com/chromium/third_party/ffmpeg.git/+archive/$REV.tar.gz
+```
+
+After an Electron upgrade `tools/third-party-notices` stops until `electron.md` is about the new version. The revision is
+`ffmpeg_revision` in Chromium's `DEPS`, at the `chromium_version` in Electron's `DEPS`. Check it: the version in
+`chromium/config/Chrome/linux/x64/libavutil/ffversion.h` there is the one `strings libffmpeg.so | grep 'FFmpeg version'`
+prints, and Electron's `patches/ffmpeg` still changes nothing for Linux.
+
 ## Platform interface
 
 The files the board reads from the controller-staff platform at run time. Field names only; none of these is in
